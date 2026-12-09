@@ -148,7 +148,7 @@ const AVFrame *Compositor::still(const Clip &clip) {
         std::snprintf(buf, sizeof buf, "T|%.4f|%.3f|%d%d%d|%08x%08x%.2f%d%d%08x%08x%d|", opt_.scale * clip.xf.scale,
                       s.size, s.bold, s.italic, s.align, s.color, s.outline, s.outline_width, s.shadow, s.box,
                       s.box_color, s.accent, s.padding);
-        key = buf + s.font + "|" + s.text;
+        key = buf + s.font + "|" + std::to_string(s.even_lines) + std::to_string(s.wrap) + "|" + s.text;
     } else {
         auto it = image_sizes_.find(clip.path);
         if (it == image_sizes_.end()) {
@@ -319,7 +319,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             ++b;
             continue;
         }
-        const Clip &c = *project_.clip(in.clip);
+        const Clip &c = clip_of(in.clip);
         const AVRational sar{in.x, in.y};
         std::snprintf(buf, sizeof buf,
                       "buffer@in%zu=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d[s%zu];", i, in.w,
@@ -544,13 +544,29 @@ Compositor::Graph *Compositor::graph_for(const std::vector<Layer> &layers) {
 
 std::string Compositor::describe(Micros t) {
     now_ = t;
-    return graph_for(usable(project_.layers_at(t)))->text;
+    return graph_for(usable(with_views(project_.layers_at(t))))->text;
+}
+
+const Clip &Compositor::clip_of(int id) const {
+    auto it = views_.find(id);
+    return it != views_.end() ? it->second : *project_.clip(id);
+}
+
+std::vector<Layer> Compositor::with_views(std::vector<Layer> layers) {
+    views_.clear();  // only this frame's layers point at views
+    for (auto &l : layers)
+        if (l.track && l.track->captions && l.clip->kind == ClipKind::Text) {
+            Clip &v = views_[l.clip->id];
+            v = caption_view(project_, *l.track, *l.clip);
+            l.clip = &v;
+        }
+    return layers;
 }
 
 FramePtr Compositor::render(Micros t) {
     times_ = RenderTimes{};
     now_ = t;
-    const auto layers = usable(project_.layers_at(t));
+    const auto layers = usable(with_views(project_.layers_at(t)));
     Graph *g = nullptr;
     try {
         g = graph_for(layers);
@@ -606,12 +622,12 @@ FramePtr Compositor::render(Micros t) {
                 }
             }
             f = in.solid.get();
-            const Clip *inc = project_.clip(in.dip_for);
+            const Clip *inc = &clip_of(in.dip_for);
             fill_alpha(inc ? int(std::lround(project_.dip_alpha(*inc, t) * 255)) : 0, 1.0);
         } else if (in.clip == 0) {
             f = black_.get();
         } else {
-            const Clip &c = *project_.clip(in.clip);
+            const Clip &c = clip_of(in.clip);
             if (in.still) {
                 try {
                     f = still(c);

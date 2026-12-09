@@ -580,6 +580,16 @@ void Inspector::build_text_tab() {
         });
     });
     tc.pack_start(*words, Gtk::PACK_SHRINK);
+    words_card_ = words;
+    // Captions take their look from the captions track.
+    caption_card_.body().pack_start(
+        *dim_text("All captions share one style and sit centred at the bottom (or top) of the picture. "
+                  "Each line shows as typed; long lines wrap.", true),
+        Gtk::PACK_SHRINK);
+    auto *cs = glyph::button("title", "Font, size, colours and position for every caption", "Caption Style\u2026", "ghost");
+    cs->signal_clicked().connect([this] { signal_caption_style.emit(); });
+    caption_card_.body().pack_start(*cs, Gtk::PACK_SHRINK);
+    tc.pack_start(caption_card_, Gtk::PACK_SHRINK);
 
     // Look presets and colour swatches.
     auto *look = Gtk::manage(new Card("Look"));
@@ -925,7 +935,8 @@ void Inspector::sync() {
         const double fps = p.fps();
         clip_times_.set_text("Starts " + format_time(c->start, fps) + "   \u00b7   Length " + format_time(c->duration(), fps));
 
-        size_card_.set_visible(!audio);
+        const bool caption = t->captions;
+        size_card_.set_visible(!audio && !caption);
         const bool text = c->kind == ClipKind::Text;
         fit_seg_.set_visible(!text);
         fit_seg_.set_active(c->fit && !text ? (c->fill ? "fill" : "fit") : "custom");
@@ -936,7 +947,7 @@ void Inspector::sync() {
         rot_->set_value(c->xf.rotation);
         opacity_.set_value(c->xf.opacity * 100);
 
-        anim_card_.set_visible(true);
+        anim_card_.set_visible(!caption);
         sync_anim();
         // Animated opacity / volume: the plain controls would only change
         // the resting value nobody sees; point at the Animate card instead.
@@ -987,6 +998,9 @@ void Inspector::sync() {
     text_controls_.set_visible(text);
     if (text) {
         text_controls_.set_sensitive(!locked);
+        const bool caption = p.track_of(id)->captions;
+        for (Gtk::Widget *w : text_controls_.get_children())
+            w->set_visible(w == words_card_ ? true : w == &caption_card_ ? caption : !caption);
         const TextStyle &s = c->text;
         if (shown_clip_ != id || (text_.get_buffer()->get_text() != s.text && !text_.has_focus()))
             text_.get_buffer()->set_text(s.text);

@@ -59,6 +59,12 @@ FramePtr surface_to_frame(cairo_surface_t *s) {
 }
 
 std::string text_markup(const TextStyle &style) {
+    if (style.even_lines) {
+        gchar *all = g_markup_escape_text(style.text.c_str(), -1);
+        std::string m = std::string("<span weight=\"") + (style.bold ? "bold" : "normal") + "\">" + all + "</span>";
+        g_free(all);
+        return m;
+    }
     std::string first = style.text, rest;
     const auto nl = style.text.find('\n');
     if (nl != std::string::npos) {
@@ -82,11 +88,16 @@ struct Geometry {
     int tw = 0, th = 0;
     double pad = 0, bar = 0, outline = 0, shadow = 0;
     int w = 2, h = 2;
+    int wrap = 0;  // pixels
 };
 
 void setup_layout(PangoLayout *layout, const TextStyle &style, const Geometry &g) {
     pango_layout_set_font_description(layout, g.desc);
     pango_layout_set_markup(layout, g.markup.c_str(), -1);
+    if (g.wrap > 0) {
+        pango_layout_set_width(layout, g.wrap * PANGO_SCALE);
+        pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+    }
     pango_layout_set_alignment(layout, style.align == 1   ? PANGO_ALIGN_CENTER
                                        : style.align == 2 ? PANGO_ALIGN_RIGHT
                                                           : PANGO_ALIGN_LEFT);
@@ -98,11 +109,29 @@ Geometry measure(const TextStyle &style, double scale) {
     pango_font_description_set_size(g.desc, std::max(1, int(std::lround(style.size * scale * PANGO_SCALE))));
     pango_font_description_set_style(g.desc, style.italic ? PANGO_STYLE_ITALIC : PANGO_STYLE_NORMAL);
     g.markup = style.text.empty() ? std::string(" ") : text_markup(style);
+    g.wrap = style.wrap > 0 ? std::max(1, int(std::lround(style.wrap * scale))) : 0;
     cairo_surface_t *probe = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
     cairo_t *pcr = cairo_create(probe);
     PangoLayout *layout = pango_cairo_create_layout(pcr);
     setup_layout(layout, style, g);
     pango_layout_get_pixel_size(layout, &g.tw, &g.th);
+    if (g.wrap > 0) {
+        // Wrapped text is laid out in the whole wrap width; shrink the
+        // layout to the widest line so centring stays inside the picture.
+        PangoRectangle ink, logical;
+        pango_layout_get_pixel_extents(layout, &ink, &logical);
+        g.tw = std::max(1, logical.width);
+        int widest = 1;
+        for (GSList *l = pango_layout_get_lines_readonly(layout); l; l = l->next) {
+            PangoRectangle li, ll;
+            pango_layout_line_get_pixel_extents(static_cast<PangoLayoutLine *>(l->data), &li, &ll);
+            widest = std::max(widest, ll.width);
+        }
+        g.wrap = widest + 1;
+        g.tw = widest;
+        setup_layout(layout, style, g);
+        pango_layout_get_pixel_size(layout, nullptr, &g.th);
+    }
     g_object_unref(layout);
     cairo_destroy(pcr);
     cairo_surface_destroy(probe);
@@ -117,6 +146,29 @@ Geometry measure(const TextStyle &style, double scale) {
 }
 
 }  // namespace
+
+Clip caption_view(const Project &p, const Track &t, const Clip &c) {
+    Clip v = c;
+    v.text = t.caption_style;
+    v.text.text = c.text.text;
+    v.text.even_lines = true;
+    v.text.anim_in = v.text.anim_out = TextAnim::None;
+    v.text.wrap = int(p.width * 0.84);
+    // Caption sizes are for a 1080-line frame; other sizes scale to match.
+    const double k = p.height > 0 ? p.height / 1080.0 : 1.0;
+    v.text.size = std::max(4.0, v.text.size * k);
+    v.text.padding = int(std::lround(v.text.padding * k));
+    v.text.outline_width *= k;
+    v.fit = false;
+    v.xf = Transform{};
+    v.keys.clear();
+    int w = 0, h = 0;
+    text_size(v.text, 1.0, w, h);
+    const double margin = p.height * 0.06;
+    v.xf.x = std::round((p.width - w) / 2.0);
+    v.xf.y = std::round(t.caption_place == 1 ? margin : p.height - h - margin);
+    return v;
+}
 
 void text_size(const TextStyle &style, double scale, int &w, int &h) {
     Geometry g = measure(style, scale);

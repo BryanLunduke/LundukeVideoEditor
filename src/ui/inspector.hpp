@@ -23,6 +23,7 @@ public:
     sigc::signal<void(bool)> signal_compare;  // Before / After
     sigc::signal<void(lve::TransitionType)> signal_transition;  // "Starts with" picked
     sigc::signal<void()> signal_freeze;                         // "Freeze Frame" pressed
+    sigc::signal<void()> signal_caption_style;                  // "Caption Style…" pressed
     // Add an effect to the selected clip (menus use it too).
     void add_effect(const std::string &type);
 
@@ -96,6 +97,8 @@ private:
     Gtk::Box text_box_{Gtk::ORIENTATION_VERTICAL, 10};
     Gtk::Label text_empty_;
     Gtk::Box text_controls_{Gtk::ORIENTATION_VERTICAL, 10};
+    Gtk::Widget *words_card_ = nullptr;
+    Card caption_card_{"Caption"};
     Gtk::TextView text_;
     Gtk::ComboBoxText font_;
     Gtk::SpinButton *size_ = nullptr, *outline_w_ = nullptr, *pad_ = nullptr, *tx_ = nullptr, *ty_ = nullptr;

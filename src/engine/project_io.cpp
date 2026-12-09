@@ -152,6 +152,9 @@ int fold_volume_effects(Project &p) {
 
 int project_format_needed(const Project &p) {
     for (const auto &t : p.tracks)
+        if (t.captions)
+            return 2;
+    for (const auto &t : p.tracks)
         for (const auto &c : t.clips)
             if (c.speed != 1.0 || c.hold > 0 || !c.keys.empty())
                 return 2;
@@ -174,7 +177,15 @@ std::string project_to_xml(const Project &p, const std::string &base) {
     for (const auto &t : p.tracks) {
         x += "  <track" + attr_i("id", t.id) + attr("kind", std::string(kind_name(t.kind))) + attr("name", t.name) +
              attr("volume", t.volume) + attr_i("muted", t.muted) + attr_i("solo", t.solo) + attr_i("locked", t.locked) +
-             attr_i("hidden", t.hidden) + ">\n";
+             attr_i("hidden", t.hidden) + (t.captions ? attr_i("captions", 1) + attr_i("caption-place", t.caption_place) : std::string()) +
+             ">\n";
+        if (t.captions) {
+            const TextStyle &s = t.caption_style;
+            x += "    <caption-style" + attr("font", s.font) + attr("size", s.size) + attr_i("bold", s.bold) +
+                 attr_i("italic", s.italic) + attr("color", hex(s.color)) + attr("outline", hex(s.outline)) +
+                 attr("outline-width", s.outline_width) + attr_i("shadow", s.shadow) + attr_i("box", s.box) +
+                 attr("box-color", hex(s.box_color)) + attr_i("padding", s.padding) + "/>\n";
+        }
         for (const auto &c : t.clips) {
             x += "    <clip" + attr_i("id", c.id) + attr("kind", std::string(clip_kind_name(c.kind))) +
                  attr("name", c.name);
@@ -342,6 +353,8 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
         t.solo = get_i(n, v, "solo", 0) != 0;
         t.locked = get_i(n, v, "locked", 0) != 0;
         t.hidden = get_i(n, v, "hidden", 0) != 0;
+        t.captions = t.kind == TrackKind::Overlay && get_i(n, v, "captions", 0) != 0;
+        t.caption_place = int(std::clamp<long long>(get_i(n, v, "caption-place", 0), 0, 1));
         st.max_id = std::max(st.max_id, t.id);
         p.tracks.push_back(t);
         st.track = &p.tracks.back();
@@ -380,6 +393,19 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
         st.max_id = std::max(st.max_id, c.id);
         st.track->clips.push_back(c);
         st.clip = &st.track->clips.back();
+    } else if (std::strcmp(el, "caption-style") == 0 && st.track && !st.clip) {
+        TextStyle &s = st.track->caption_style;
+        s.font = get_s(n, v, "font", s.font);
+        s.size = std::clamp(get_d(n, v, "size", s.size), 6.0, 400.0);
+        s.bold = get_i(n, v, "bold", s.bold) != 0;
+        s.italic = get_i(n, v, "italic", s.italic) != 0;
+        s.color = get_color(n, v, "color", s.color);
+        s.outline = get_color(n, v, "outline", s.outline);
+        s.outline_width = std::clamp(get_d(n, v, "outline-width", s.outline_width), 0.0, 40.0);
+        s.shadow = get_i(n, v, "shadow", s.shadow) != 0;
+        s.box = get_i(n, v, "box", s.box) != 0;
+        s.box_color = get_color(n, v, "box-color", s.box_color);
+        s.padding = int(std::clamp<long long>(get_i(n, v, "padding", s.padding), 0, 200));
     } else if (std::strcmp(el, "text") == 0 && st.clip) {
         TextStyle &s = st.clip->text;
         s.font = get_s(n, v, "font", s.font);

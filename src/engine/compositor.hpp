@@ -138,6 +138,11 @@ private:
     RenderTimes times_;
     int graphs_built_ = 0;
     Micros now_ = 0;  // the time being rendered (zoom keyframes)
+    // Captions draw as a view of their clip in the track's style (see
+    // caption_view); clip_of finds the view, or the clip itself.
+    std::map<int, Clip> views_;
+    std::vector<Layer> with_views(std::vector<Layer> layers);
+    const Clip &clip_of(int id) const;
     // A clip's zoom keyframe value now, in steps of 0.2 % (graphs are
     // rebuilt as it changes).
     double zoom_of(const Clip &c) const;

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "main_window.hpp"
 
+#include "engine/captions.hpp"
+
 #include "engine/effects.hpp"
 #include "engine/overlay_render.hpp"
 #include "engine/project_io.hpp"
@@ -178,6 +180,7 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     });
     inspector_->signal_transition.connect([this](TransitionType type) { cmd_transition(type); });
     inspector_->signal_freeze.connect([this] { cmd_freeze(); });
+    inspector_->signal_caption_style.connect([this] { cmd_caption_style(); });
     bin_->signal_activate.connect([this](const std::string &id) { place_from_bin(id); });
     bin_->signal_locate.connect([this](const std::string &path) {
         if (locate_media(path)) {
@@ -328,6 +331,23 @@ void MainWindow::build_actions() {
     add_action("redo", [this] { editor_.redo(); });
     add_action("split", [this] { cmd_split(); });
     add_action("freeze", [this] { cmd_freeze(); });
+    add_action("captions-import", [this] { cmd_captions_import(); });
+    add_action("captions-export", [this] { cmd_captions_export(); });
+    add_action("caption-add", [this] { cmd_caption_add(); });
+    add_action("caption-style", [this] { cmd_caption_style(); });
+    add_action("captions-toggle", [this] {
+        const int ct = caption_track(editor_.project);
+        if (!ct)
+            return;
+        bool now = false;
+        editor_.edit("Show captions", [&](Project &p) {
+            Track *t = p.track(ct);
+            t->hidden = !t->hidden;
+            now = !t->hidden;
+            return true;
+        });
+        hint(now ? "Captions shown (and burned into exports)" : "Captions hidden (left out of exports)");
+    });
     for (int pc : {25, 50, 75, 100, 150, 200, 400})
         add_action("speed-" + std::to_string(pc), [this, pc] { cmd_speed(pc / 100.0); });
     add_action("delete", [this] { cmd_delete(false); });
@@ -532,6 +552,14 @@ void MainWindow::build_menu() {
     sep(*clip);
     item(*clip, "Add _Text", "add-text", "t");
     item(*clip, "Reset _Placement", "reset-placement");
+
+    auto *caps = top(menubar_, "C_aptions");
+    item(*caps, "_Import Captions (SRT)\u2026", "captions-import");
+    item(*caps, "_Add Caption at Playhead", "caption-add", "<Shift>c");
+    item(*caps, "Caption _Style\u2026", "caption-style");
+    item(*caps, "Show / _Hide Captions", "captions-toggle");
+    sep(*caps);
+    item(*caps, "_Export Captions (SRT)\u2026", "captions-export");
 
     auto *track = top(menubar_, "_Track");
     item(*track, "Add _Video Track", "add-video-track");
@@ -739,6 +767,10 @@ void MainWindow::update_actions() {
     enable("duplicate", any);
     enable("paste", !editor_.clipboard.empty());
     enable("split", p.duration() > 0);
+    const bool has_captions = caption_track(p) != 0;
+    enable("captions-export", has_captions && !caption_cues(p).empty());
+    enable("caption-style", has_captions);
+    enable("captions-toggle", has_captions);
     const bool timed = editable && c->kind == ClipKind::Media;
     enable("freeze", p.duration() > 0);  // uses the clip under the playhead
     for (int pc : {25, 50, 75, 100, 150, 200, 400})
@@ -1261,6 +1293,222 @@ void MainWindow::cmd_freeze() {
     }
 }
 
+void MainWindow::cmd_captions_import() {
+    Gtk::FileChooserDialog d(*this, "Import Captions", Gtk::FILE_CHOOSER_ACTION_OPEN);
+    d.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
+    d.add_button("_Import", Gtk::RESPONSE_ACCEPT);
+    auto srt = Gtk::FileFilter::create();
+    srt->set_name("SubRip captions (.srt)");
+    srt->add_pattern("*.srt");
+    srt->add_pattern("*.SRT");
+    srt->add_mime_type("application/x-subrip");
+    d.add_filter(srt);
+    auto all = Gtk::FileFilter::create();
+    all->set_name("All files");
+    all->add_pattern("*");
+    d.add_filter(all);
+    d.set_current_folder(start_folder(editor_.path()));
+    if (d.run() != Gtk::RESPONSE_ACCEPT)
+        return;
+    const std::string path = d.get_filename();
+    d.hide();
+    std::string text;
+    try {
+        text = Glib::file_get_contents(path);
+    } catch (const Glib::Error &e) {
+        message(*this, "Couldn't read the captions", e.what());
+        return;
+    }
+    if (!g_utf8_validate(text.data(), gssize(text.size()), nullptr)) {
+        // Old files are often Windows-1252.
+        try {
+            text = Glib::convert(text, "UTF-8", "WINDOWS-1252");
+        } catch (const Glib::Error &) {
+            message(*this, "Couldn't read the captions", "The file is not UTF-8 text.");
+            return;
+        }
+    }
+    int skipped = 0;
+    const auto cues = parse_srt(text, &skipped);
+    if (cues.empty()) {
+        message(*this, "No captions found", Glib::path_get_basename(path) + " has no captions this editor can read.");
+        return;
+    }
+    int added = 0;
+    editor_.edit("Import captions", [&](Project &p) {
+        added = import_captions(p, cues);
+        return added > 0;
+    });
+    if (added < 0) {
+        message(*this, "No room for a captions track", "Remove a title track (there can be 4) and try again.");
+        return;
+    }
+    std::string h = "Imported " + std::to_string(added) + " caption(s) from " + Glib::path_get_basename(path);
+    if (skipped || added < int(cues.size()))
+        h += " (" + std::to_string(int(cues.size()) - added + skipped) + " skipped: unreadable or no room)";
+    hint(h);
+    if (const int ct = caption_track(editor_.project))
+        if (!editor_.project.track(ct)->clips.empty())
+            editor_.select(editor_.project.track(ct)->clips.front().id);
+}
+
+void MainWindow::cmd_captions_export() {
+    const auto cues = caption_cues(editor_.project);
+    if (cues.empty()) {
+        hint("No captions to export");
+        return;
+    }
+    Gtk::FileChooserDialog d(*this, "Export Captions", Gtk::FILE_CHOOSER_ACTION_SAVE);
+    d.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
+    d.add_button("_Save", Gtk::RESPONSE_ACCEPT);
+    d.set_do_overwrite_confirmation(true);
+    d.set_current_folder(start_folder(editor_.path()));
+    std::string base = editor_.path().empty() ? "Captions" : Glib::path_get_basename(editor_.path());
+    if (base.size() > 4 && base.substr(base.size() - 4) == ".lve")
+        base.resize(base.size() - 4);
+    d.set_current_name(base + ".srt");
+    if (d.run() != Gtk::RESPONSE_ACCEPT)
+        return;
+    std::string path = d.get_filename();
+    d.hide();
+    if (path.size() < 4 || g_ascii_strcasecmp(path.c_str() + path.size() - 4, ".srt") != 0)
+        path += ".srt";
+    try {
+        Glib::file_set_contents(path, write_srt(cues));
+    } catch (const Glib::Error &e) {
+        message(*this, "Couldn't save the captions", e.what());
+        return;
+    }
+    hint("Saved " + std::to_string(cues.size()) + " caption(s) to " + Glib::path_get_basename(path));
+}
+
+void MainWindow::cmd_caption_add() {
+    const Micros t = editor_.project.frame_floor(editor_.playhead());
+    int made = 0;
+    editor_.edit("Add caption", [&](Project &p) {
+        int ct = caption_track(p);
+        if (!ct) {
+            if (p.count_tracks(TrackKind::Overlay) >= Project::kMaxOverlayTracks)
+                return false;
+            ct = p.add_track_sorted(TrackKind::Overlay, "Captions");
+            if (!ct)
+                return false;
+            p.track(ct)->captions = true;
+        }
+        // As long as the gap allows, up to 2.5 s.
+        Micros len = 2500000;
+        for (const auto &k : p.track(ct)->clips) {
+            if (k.covers(t))
+                return false;
+            if (k.start > t)
+                len = std::min(len, k.start - t);
+        }
+        if (len < p.frame_time(1))
+            return false;
+        made = p.add_clip(ct, make_caption("Caption", t, len));
+        return made != 0;
+    });
+    if (made) {
+        editor_.select(made);
+        inspector_->show_text_tab();
+        hint("Type the caption in the inspector");
+    } else {
+        hint("No room for a caption at the playhead");
+    }
+}
+
+void MainWindow::cmd_caption_style() {
+    const int ct = caption_track(editor_.project);
+    if (!ct)
+        return;
+    const Track &tr = *editor_.project.track(ct);
+    TextStyle s = tr.caption_style;
+    Gtk::Dialog d("Caption Style", *this, true);
+    d.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
+    d.add_button("_Apply", Gtk::RESPONSE_OK);
+    auto *g = Gtk::manage(new Gtk::Grid());
+    g->set_row_spacing(8);
+    g->set_column_spacing(10);
+    g->set_border_width(14);
+    Gtk::FontButton font;
+    font.set_use_size(false);
+    font.set_show_size(false);
+    font.set_font_name(s.font + (s.bold ? " Bold" : "") + (s.italic ? " Italic" : "") + " 12");
+    auto size_adj = Gtk::Adjustment::create(s.size, 12, 160, 1, 10);
+    Gtk::SpinButton size(size_adj, 1, 0);
+    Gtk::ColorButton color, box_color, outline;
+    auto rgba = [](std::uint32_t argb) {
+        Gdk::RGBA c;
+        c.set_rgba(((argb >> 16) & 255) / 255.0, ((argb >> 8) & 255) / 255.0, (argb & 255) / 255.0, (argb >> 24) / 255.0);
+        return c;
+    };
+    auto argb = [](const Gdk::RGBA &c) {
+        auto b = [](double v) { return std::uint32_t(std::lround(std::clamp(v, 0.0, 1.0) * 255)); };
+        return (b(c.get_alpha()) << 24) | (b(c.get_red()) << 16) | (b(c.get_green()) << 8) | b(c.get_blue());
+    };
+    color.set_rgba(rgba(s.color));
+    box_color.set_use_alpha(true);
+    box_color.set_rgba(rgba(s.box_color));
+    outline.set_rgba(rgba(s.outline));
+    Gtk::CheckButton box("Box behind the words"), shadow("Drop shadow");
+    box.set_active(s.box);
+    shadow.set_active(s.shadow);
+    auto ow_adj = Gtk::Adjustment::create(s.outline_width, 0, 12, 0.5, 1);
+    Gtk::SpinButton ow(ow_adj, 0.5, 1);
+    Gtk::ComboBoxText place;
+    place.append("0", "Bottom");
+    place.append("1", "Top");
+    place.set_active_id(std::to_string(tr.caption_place));
+    int row = 0;
+    auto add = [&](const char *label, Gtk::Widget &w) {
+        auto *l = Gtk::manage(new Gtk::Label(label));
+        l->set_xalign(0);
+        g->attach(*l, 0, row);
+        g->attach(w, 1, row);
+        ++row;
+    };
+    add("Font", font);
+    add("Size (at 1080p)", size);
+    add("Text colour", color);
+    add("Outline", outline);
+    add("Outline width", ow);
+    g->attach(box, 1, row++);
+    add("Box colour", box_color);
+    g->attach(shadow, 1, row++);
+    add("Position", place);
+    auto *note = Gtk::manage(new Gtk::Label("Applies to every caption. Sizes scale with the project's frame size."));
+    note->get_style_context()->add_class("dim-label");
+    note->set_xalign(0);
+    g->attach(*note, 0, row++, 2, 1);
+    d.get_content_area()->pack_start(*g);
+    d.show_all();
+    if (d.run() != Gtk::RESPONSE_OK)
+        return;
+    {
+        Pango::FontDescription fd(font.get_font_name());
+        s.font = fd.get_family().empty() ? "Sans" : std::string(fd.get_family());
+        s.bold = fd.get_weight() >= Pango::WEIGHT_SEMIBOLD;
+        s.italic = fd.get_style() != Pango::STYLE_NORMAL;
+    }
+    s.size = size.get_value();
+    s.color = argb(color.get_rgba());
+    s.box_color = argb(box_color.get_rgba());
+    s.outline = argb(outline.get_rgba());
+    s.outline_width = ow.get_value();
+    s.box = box.get_active();
+    s.shadow = shadow.get_active();
+    const int pl = place.get_active_id() == "1" ? 1 : 0;
+    editor_.edit("Caption style", [&](Project &p) {
+        Track *t = p.track(ct);
+        if (!t)
+            return false;
+        t->caption_style = s;
+        t->caption_place = pl;
+        p.touch();
+        return true;
+    });
+}
+
 void MainWindow::cmd_copy(bool cut) {
     const auto ids = editor_.selection();
     if (ids.empty()) {
@@ -1511,7 +1759,7 @@ void MainWindow::cmd_add_text(const std::string &preset) {
         Clip c = ui::title_preset(preset, p, t);
         int track = 0;
         for (const auto &tr : p.tracks)
-            if (tr.kind == TrackKind::Overlay && !tr.locked && p.is_free(tr.id, c.start, c.duration())) {
+            if (tr.kind == TrackKind::Overlay && !tr.locked && !tr.captions && p.is_free(tr.id, c.start, c.duration())) {
                 track = tr.id;
                 break;
             }
@@ -1792,7 +2040,12 @@ bool MainWindow::on_key_press_event(GdkEventKey *e) {
         case GDK_KEY_t: case GDK_KEY_T: cmd_add_text("Lower third"); return true;
         case GDK_KEY_n: case GDK_KEY_N: snap_->set_active(!snap_->get_active()); return true;
         case GDK_KEY_v: case GDK_KEY_V: tool_select_->set_active(true); return true;
-        case GDK_KEY_c: case GDK_KEY_C: tool_razor_->set_active(true); return true;
+        case GDK_KEY_c: case GDK_KEY_C:
+            if (shift)
+                cmd_caption_add();
+            else
+                tool_razor_->set_active(true);
+            return true;
         case GDK_KEY_equal: case GDK_KEY_plus: case GDK_KEY_KP_Add: timeline_->set_zoom(timeline_->zoom() * 1.5); return true;
         case GDK_KEY_minus: case GDK_KEY_KP_Subtract: timeline_->set_zoom(timeline_->zoom() / 1.5); return true;
         case GDK_KEY_backslash: timeline_->zoom_to_fit(); return true;
@@ -1908,7 +2161,7 @@ void MainWindow::build_overlays() {
         {{"Space", "Play / pause"}, {"J K L", "Shuttle back / stop / forward"}, {"\u2190 \u2192", "One frame (Shift: 10)"},
          {"\u2191 \u2193", "Previous / next cut"}, {"Home End", "Start / end"}, {"I O", "In / out point"},
          {"M", "Add a marker"}, {"F11", "Fullscreen preview"}, {"Tab", "Focus mode"}},
-        {{"S", "Split at the playhead"}, {"F", "Freeze frame (2 s hold)"}, {"Del", "Delete clip"}, {"Shift Del", "Delete and close the gap"},
+        {{"S", "Split at the playhead"}, {"F", "Freeze frame (2 s hold)"}, {"Shift C", "Add a caption at the playhead"}, {"Del", "Delete clip"}, {"Shift Del", "Delete and close the gap"},
          {"V C", "Select / razor tool"}, {"N", "Snapping on / off"}, {"Alt \u2190 \u2192", "Nudge the clip"},
          {"T", "Add a title"}, {"= - \\", "Zoom in / out / fit"}, {"Ctrl L", "Link / unlink audio"}},
         {{"Ctrl C X V", "Copy / cut / paste clips"}, {"Ctrl D", "Duplicate"}, {"Ctrl A", "Select all"},

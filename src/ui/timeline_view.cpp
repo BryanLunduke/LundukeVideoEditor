@@ -317,6 +317,8 @@ std::string TimelineView::short_name(const Track &t) const {
         if (x.id == t.id)
             break;
     }
+    if (t.captions)
+        return "CC";
     const char *prefix = t.kind == TrackKind::Audio ? "A" : t.kind == TrackKind::Overlay ? "T" : "V";
     return prefix + std::to_string(n);
 }

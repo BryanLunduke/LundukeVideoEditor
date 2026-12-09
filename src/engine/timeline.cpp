@@ -26,6 +26,26 @@ std::atomic<std::uint64_t> g_revision{0};
 
 }  // namespace
 
+TextStyle default_caption_style() {
+    TextStyle s;
+    s.font = "Sans";
+    s.size = 40;
+    s.bold = false;
+    s.align = 1;
+    s.color = 0xffffffff;
+    s.outline = 0xff000000;
+    s.outline_width = 0;
+    s.shadow = true;
+    s.box = true;
+    s.box_color = 0xa0000000;
+    s.accent = 0;
+    s.padding = 10;
+    s.anim_in = TextAnim::None;
+    s.anim_out = TextAnim::None;
+    s.even_lines = true;
+    return s;
+}
+
 const std::vector<std::string> &key_properties() {
     static const std::vector<std::string> props = {"opacity", "x", "y", "scale", "volume"};
     return props;
@@ -167,6 +187,8 @@ bool Project::editable(int clip_id) const {
 }
 
 bool Project::fits(const Track &track, const Clip &clip, int ignore_id, int ignore_id2) const {
+    if (track.captions && clip.kind != ClipKind::Text)
+        return false;  // a captions track holds only captions
     if (clip.start < 0 || clip.duration() <= 0)
         return false;
     if (clip.kind == ClipKind::Media && (clip.in < 0 || (clip.source_length > 0 && clip.out > clip.source_length)))

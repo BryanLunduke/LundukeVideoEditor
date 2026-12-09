@@ -274,7 +274,7 @@ bool PreviewPanel::nudge(int dx, int dy) {
     const int id = editor_.selected();
     const Clip *c = editor_.project.clip(id);
     if (!c || !editor_.project.editable(id) || (c->fit && c->kind != ClipKind::Text) ||
-        !c->covers(editor_.playhead()))
+        !c->covers(editor_.playhead()) || editor_.project.track_of(id)->captions)
         return false;
     editor_.edit("Nudge on preview", [=](Project &p) {
         Clip *cl = p.clip(id);
@@ -480,8 +480,11 @@ bool PreviewPanel::picture_rect(double &x, double &y, double &w, double &h) cons
     return true;
 }
 
-bool PreviewPanel::clip_box(const Clip &c, Box &out) {
+bool PreviewPanel::clip_box(const Clip &c0, Box &out) {
     const Project &p = editor_.project;
+    // Captions sit where their track puts them, in its style.
+    const Track *ct = p.track_of(c0.id);
+    const Clip c = ct && ct->captions && c0.kind == ClipKind::Text ? caption_view(p, *ct, c0) : c0;
     if (c.kind == ClipKind::Text) {
         int w = 0, h = 0;
         text_size(c.text, c.xf.scale, w, h);
@@ -598,7 +601,7 @@ bool PreviewPanel::on_overlay_draw(const Cairo::RefPtr<Cairo::Context> &cr) {
     const Clip *c = p.clip(editor_.selected());
     if (!c || !c->covers(editor_.playhead()) || p.track_of(c->id)->kind == TrackKind::Audio)
         return false;
-    const bool movable = !c->fit || c->kind == ClipKind::Text;
+    const bool movable = (!c->fit || c->kind == ClipKind::Text) && !p.track_of(c->id)->captions;
     if (safe_area_) {
         // Title-safe (90%) guide, from the View menu.
         std::vector<double> dash = {4, 4};
@@ -682,7 +685,8 @@ bool PreviewPanel::on_press(GdkEventButton *e) {
         return true;
     editor_.select(id);
     const Clip *c = editor_.project.clip(id);
-    if (!c || !editor_.project.editable(id) || (c->fit && c->kind != ClipKind::Text))
+    if (!c || !editor_.project.editable(id) || (c->fit && c->kind != ClipKind::Text) ||
+        editor_.project.track_of(id)->captions)
         return true;
     if (!clip_box(*c, drag_box_))
         return true;

@@ -43,6 +43,7 @@ engine_lib = static_library(
     'src/engine/analyzer.cpp',
     'src/engine/media.cpp',
     'src/engine/overlay_render.cpp',
+    'src/engine/captions.cpp',
     'src/engine/compositor.cpp',
     'src/engine/audio_mixer.cpp',
     'src/engine/writer.cpp',
@@ -183,6 +184,15 @@ test_compat = executable(
   install: false,
 )
 test('compat', test_compat, args: [meson.current_source_dir() / 'tests' / 'data'])
+
+# Captions: .srt in and out, drawing, burn-in.
+test_captions = executable(
+  'test_captions',
+  files('tests/test_captions.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('captions', test_captions, timeout: 120)
 
 test_history = executable(
   'test_history',

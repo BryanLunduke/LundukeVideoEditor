@@ -70,7 +70,14 @@ struct TextStyle {
     int padding = 18;
     TextAnim anim_in = TextAnim::Fade;
     TextAnim anim_out = TextAnim::Fade;
+    // Not saved with a clip; set for captions: every line the same size
+    // (no title line) and wrapped at this width (project pixels, 0 = none).
+    bool even_lines = false;
+    int wrap = 0;
 };
+
+// The look new caption tracks start with.
+TextStyle default_caption_style();
 
 // A filter on a clip. `type` is a key from effects.hpp; parameters missing
 // from `params` take the effect's default.
@@ -182,6 +189,12 @@ struct Track {
     bool locked = false;
     bool hidden = false;
     std::vector<Clip> clips;  // sorted by start, never overlapping
+    // A captions track (an overlay track of text clips, one per caption):
+    // every caption takes this style and sits centred at the bottom (or top).
+    // Sizes in the style are for a 1080-line frame and scale with the project.
+    bool captions = false;
+    TextStyle caption_style = default_caption_style();
+    int caption_place = 0;  // 0 bottom, 1 top
 
     bool picture() const { return kind != TrackKind::Audio; }
 };
