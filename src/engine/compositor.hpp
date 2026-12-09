@@ -49,6 +49,8 @@ struct CompositorOptions {
     // before compositing (FW1).
     int depth = 8;
     int chroma = 420;
+    // A .cube LUT applied last to the whole picture (PW1), "" = none.
+    std::string output_lut;
 };
 
 // A solid colour frame (0xRRGGBB) in a working format (BT.709 limited).
@@ -95,6 +97,7 @@ private:
         int clip = 0;  // 0 = black background
         bool outgoing = false;
         bool still = false;
+        bool adjust = false;  // an adjustment layer: no input, a grade on the composite
         ColourTags tags;  // media layers: what the source is converted from
         AVFilterContext *src = nullptr;
         AVFilterContext *alpha = nullptr;  // gray plane input, media layers with changing opacity

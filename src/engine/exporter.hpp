@@ -27,6 +27,9 @@ struct ExportSettings {
     // Encoder pixel format ("" = yuv420p). 10-bit and 4:2:2 / 4:4:4 formats
     // composite in that precision and chroma (FW4).
     std::string pix_fmt;
+    // Output LUT on the whole picture (PW1). Starts as the project's.
+    std::string lut;
+    bool lut_from_project = true;  // use Project::output_lut when lut is empty
     int crf = 20;
     int audio_bitrate = 192000;
     bool loudnorm = false;  // to -14 LUFS (YouTube)

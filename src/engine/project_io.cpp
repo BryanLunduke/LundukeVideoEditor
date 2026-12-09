@@ -54,6 +54,8 @@ const char *clip_kind_name(ClipKind k) {
         return "image";
     case ClipKind::Text:
         return "text";
+    case ClipKind::Adjust:
+        return "adjust";
     }
     return "media";
 }
@@ -151,8 +153,15 @@ int fold_volume_effects(Project &p) {
 }
 
 int project_format_needed(const Project &p) {
-    if (p.precision != 8)
+    if (p.precision != 8 || !p.output_lut.empty())
         return 3;
+    for (const auto &t : p.tracks)
+        if (!t.lut.empty())
+            return 3;
+    for (const auto &t : p.tracks)
+        for (const auto &c : t.clips)
+            if (c.kind == ClipKind::Adjust || c.grade != Grade())
+                return 3;
     for (const auto &t : p.tracks)
         for (const auto &c : t.clips)
             if (c.interp.any())
@@ -172,7 +181,10 @@ std::string project_to_xml(const Project &p, const std::string &base) {
     x += "<lve" + attr_i("version", project_format_needed(p)) + attr_i("width", p.width) + attr_i("height", p.height) +
          attr("fps", std::to_string(p.fps_num) + "/" + std::to_string(p.fps_den)) + attr_i("rate", p.sample_rate) +
          attr_i("next-id", p.next_id()) + attr_i("in", p.in_point) + attr_i("out", p.out_point) +
-         (p.precision != 8 ? attr_i("precision", p.precision) : std::string()) + ">\n";
+         (p.precision != 8 ? attr_i("precision", p.precision) : std::string()) +
+         (!p.output_lut.empty() ? attr("output-lut", p.output_lut) + attr("output-lut-rel", relative_path(p.output_lut, base))
+                                : std::string()) +
+         ">\n";
     for (const auto &m : p.media) {
         x += "  <media" + attr("path", m.path) + attr("rel", relative_path(m.path, base)) + attr("name", m.name) +
              attr("type", std::string(media_type_name(m.type))) + attr_i("duration", m.duration) +
@@ -185,6 +197,7 @@ std::string project_to_xml(const Project &p, const std::string &base) {
         x += "  <track" + attr_i("id", t.id) + attr("kind", std::string(kind_name(t.kind))) + attr("name", t.name) +
              attr("volume", t.volume) + attr_i("muted", t.muted) + attr_i("solo", t.solo) + attr_i("locked", t.locked) +
              attr_i("hidden", t.hidden) + (t.captions ? attr_i("captions", 1) + attr_i("caption-place", t.caption_place) : std::string()) +
+             (t.lut.empty() ? std::string() : attr("lut", t.lut) + attr("lut-rel", relative_path(t.lut, base))) +
              ">\n";
         if (t.captions) {
             const TextStyle &s = t.caption_style;
@@ -218,6 +231,26 @@ std::string project_to_xml(const Project &p, const std::string &base) {
                      attr_i("anim-in", int(s.anim_in)) + attr_i("anim-out", int(s.anim_out)) + ">" + esc(s.text) +
                      "</text>\n";
             }
+            const Grade &gd = c.grade;
+            if (gd != Grade()) {
+                auto four = [](const double *v) {
+                    return num(v[0]) + " " + num(v[1]) + " " + num(v[2]) + " " + num(v[3]);
+                };
+                x += "      <grade" + attr_i("enabled", gd.enabled) +
+                     (gd.lut.empty() ? std::string() : attr("lut", gd.lut) + attr("lut-rel", relative_path(gd.lut, base))) +
+                     attr("lut-mix", gd.lut_mix) + attr("lift", four(gd.lift)) + attr("gamma", four(gd.gamma)) +
+                     attr("gain", four(gd.gain)) + attr("temperature", gd.temperature) + attr("tint", gd.tint) +
+                     attr("contrast", gd.contrast) + attr("pivot", gd.pivot) + attr("saturation", gd.saturation) + ">";
+                for (int ch = 0; ch < 4; ++ch) {
+                    if (gd.curves[ch].empty())
+                        continue;
+                    std::string pts;
+                    for (const auto &pt : gd.curves[ch])
+                        pts += (pts.empty() ? "" : " ") + num(pt.first) + "," + num(pt.second);
+                    x += "<curve" + attr_i("ch", ch) + attr("pts", pts) + "/>";
+                }
+                x += "</grade>\n";
+            }
             if (c.interp.any())
                 x += "      <interpret" + attr_i("space", c.interp.space) + attr_i("range", c.interp.range) +
                      attr("fps", c.interp.fps) + attr_i("field", c.interp.field) + "/>\n";
@@ -249,6 +282,7 @@ struct ParseState {
     Clip *clip = nullptr;
     Effect *effect = nullptr;
     bool in_text = false;
+    bool in_grade = false;
     bool seen_root = false;
     int max_id = 0;
 };
@@ -324,6 +358,8 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
         p.fps_den = den;
         p.sample_rate = int(get_i(n, v, "rate", 48000));
         p.precision = get_i(n, v, "precision", 8) > 8 ? 10 : 8;
+        if (get(n, v, "output-lut") || get(n, v, "output-lut-rel"))
+            p.output_lut = resolve(st, get_s(n, v, "output-lut"), get_s(n, v, "output-lut-rel"));
         p.set_next_id(int(get_i(n, v, "next-id", 1)));
         p.in_point = get_i(n, v, "in", -1);
         p.out_point = get_i(n, v, "out", -1);
@@ -366,6 +402,8 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
         t.hidden = get_i(n, v, "hidden", 0) != 0;
         t.captions = t.kind == TrackKind::Overlay && get_i(n, v, "captions", 0) != 0;
         t.caption_place = int(std::clamp<long long>(get_i(n, v, "caption-place", 0), 0, 1));
+        if (get(n, v, "lut") || get(n, v, "lut-rel"))
+            t.lut = resolve(st, get_s(n, v, "lut"), get_s(n, v, "lut-rel"));
         st.max_id = std::max(st.max_id, t.id);
         p.tracks.push_back(t);
         st.track = &p.tracks.back();
@@ -377,7 +415,10 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
         Clip c;
         c.id = int(get_i(n, v, "id", 0));
         const std::string kind = get_s(n, v, "kind", "media");
-        c.kind = kind == "text" ? ClipKind::Text : kind == "image" ? ClipKind::Image : ClipKind::Media;
+        c.kind = kind == "text"     ? ClipKind::Text
+                 : kind == "image"  ? ClipKind::Image
+                 : kind == "adjust" ? ClipKind::Adjust
+                                    : ClipKind::Media;
         c.name = get_s(n, v, "name");
         if (get(n, v, "path") || get(n, v, "rel"))
             c.path = resolve(st, get_s(n, v, "path"), get_s(n, v, "rel"));
@@ -458,6 +499,46 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
             return;
         k.push_back({get_i(n, v, "t", 0), val});
         std::stable_sort(k.begin(), k.end(), [](const Key &a, const Key &b) { return a.t < b.t; });
+    } else if (std::strcmp(el, "grade") == 0 && st.clip) {
+        Grade &gd = st.clip->grade;
+        gd.enabled = get_i(n, v, "enabled", 1) != 0;
+        if (get(n, v, "lut") || get(n, v, "lut-rel"))
+            gd.lut = resolve(st, get_s(n, v, "lut"), get_s(n, v, "lut-rel"));
+        auto fin = [](double x, double lo, double hi, double d) { return std::isfinite(x) ? std::clamp(x, lo, hi) : d; };
+        gd.lut_mix = fin(get_d(n, v, "lut-mix", 1), 0, 1, 1);
+        auto four = [&](const char *key, double *out, double lim) {
+            const std::string t = get_s(n, v, key);
+            gchar **parts = g_strsplit(t.c_str(), " ", 4);
+            for (int i = 0; i < 4 && parts && parts[i]; ++i)
+                out[i] = fin(g_ascii_strtod(parts[i], nullptr), -lim, lim, 0);
+            g_strfreev(parts);
+        };
+        four("lift", gd.lift, 1);
+        four("gamma", gd.gamma, 1);
+        four("gain", gd.gain, 1);
+        gd.temperature = fin(get_d(n, v, "temperature", 0), -100, 100, 0);
+        gd.tint = fin(get_d(n, v, "tint", 0), -100, 100, 0);
+        gd.contrast = fin(get_d(n, v, "contrast", 1), 0, 2, 1);
+        gd.pivot = fin(get_d(n, v, "pivot", 0.435), 0, 1, 0.435);
+        gd.saturation = fin(get_d(n, v, "saturation", 1), 0, 2, 1);
+        st.in_grade = true;
+    } else if (std::strcmp(el, "curve") == 0 && st.clip && st.in_grade) {
+        const int ch = int(get_i(n, v, "ch", -1));
+        if (ch < 0 || ch > 3)
+            return;
+        auto &cv = st.clip->grade.curves[ch];
+        cv.clear();
+        gchar **pts = g_strsplit(get_s(n, v, "pts").c_str(), " ", 64);
+        for (int i = 0; pts && pts[i]; ++i) {
+            gchar *comma = std::strchr(pts[i], ',');
+            if (!comma)
+                continue;
+            const double px = g_ascii_strtod(pts[i], nullptr), py = g_ascii_strtod(comma + 1, nullptr);
+            if (std::isfinite(px) && std::isfinite(py))
+                cv.push_back({std::clamp(px, 0.0, 1.0), std::clamp(py, 0.0, 1.0)});
+        }
+        g_strfreev(pts);
+        std::sort(cv.begin(), cv.end());
     } else if (std::strcmp(el, "interpret") == 0 && st.clip) {
         Interpret &in = st.clip->interp;
         in.space = int(std::clamp<long long>(get_i(n, v, "space", 0), 0, 5));
@@ -481,6 +562,8 @@ void on_end(GMarkupParseContext *, const gchar *el, gpointer data, GError **) {
         st.effect = nullptr;
     } else if (std::strcmp(el, "effect") == 0) {
         st.effect = nullptr;
+    } else if (std::strcmp(el, "grade") == 0) {
+        st.in_grade = false;
     } else if (std::strcmp(el, "text") == 0) {
         st.in_text = false;
     }

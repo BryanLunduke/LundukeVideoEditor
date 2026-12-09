@@ -21,7 +21,9 @@ using Micros = std::int64_t;
 constexpr Micros kSecond = 1000000;
 
 enum class TrackKind { Video, Overlay, Audio };
-enum class ClipKind { Media, Image, Text };
+// Adjust: an adjustment layer (PW2) on an overlay track; it has no picture
+// of its own and applies its grade to everything under it while it lasts.
+enum class ClipKind { Media, Image, Text, Adjust };
 
 // Where a picture goes in the project frame. x and y are the top-left corner
 // in project pixels; scale is relative to the project width for a media clip
@@ -116,6 +118,33 @@ struct Interpret {
     }
 };
 
+// A primary colour grade (PW2) and an input LUT (PW1). Applied in
+// full-range BT.709 RGB, in this order: LUT (mixed by lut_mix), white
+// balance (temperature, tint), lift / gamma / gain (master plus a colour
+// wheel each), contrast around a pivot, saturation, curves.
+struct Grade {
+    std::string lut;        // .cube file, "" = none
+    double lut_mix = 1.0;   // 0..1
+    // Wheels: [0..2] colour offset as a point in the wheel (x, y in -1..1,
+    // [2] unused), [3] master. Lift -0.5..0.5, gamma -1..1, gain -1..1.
+    double lift[4] = {0, 0, 0, 0};
+    double gamma[4] = {0, 0, 0, 0};
+    double gain[4] = {0, 0, 0, 0};
+    double temperature = 0;  // -100 (cool) .. 100 (warm)
+    double tint = 0;         // -100 (green) .. 100 (magenta)
+    double contrast = 1.0;   // 0..2
+    double pivot = 0.435;    // 0..1 (mid grey in BT.709 gamma)
+    double saturation = 1.0;  // 0..2
+    // Curves through (x, y) points, 0..1, sorted by x: master, red, green,
+    // blue. Empty = straight.
+    std::vector<std::pair<double, double>> curves[4];
+    bool enabled = true;
+    bool identity() const;    // changes nothing (LUT included)
+    bool grade_identity() const;  // the grade part changes nothing
+    bool operator==(const Grade &o) const;
+    bool operator!=(const Grade &o) const { return !(*this == o); }
+};
+
 struct Clip {
     int id = 0;
     ClipKind kind = ClipKind::Media;
@@ -147,6 +176,7 @@ struct Clip {
     // Keyframes per property, sorted by time.
     std::map<std::string, std::vector<Key>> keys;
     Interpret interp;  // FW2
+    Grade grade;       // PW1 LUT, PW2 colour grade (media, image and adjustment clips)
 
     Micros duration() const {
         if (hold > 0)
@@ -208,6 +238,9 @@ struct Track {
     // every caption takes this style and sits centred at the bottom (or top).
     // Sizes in the style are for a 1080-line frame and scale with the project.
     bool captions = false;
+    // A LUT on every clip of this (picture) track, after each clip's own
+    // grade (PW1). "" = none.
+    std::string lut;
     TextStyle caption_style = default_caption_style();
     int caption_place = 0;  // 0 bottom, 1 top
 
@@ -282,6 +315,9 @@ public:
     // gradients and grades smooth for 10-bit masters; the preview uses it
     // at Full quality, export always (and 10-bit export formats force it).
     int precision = 8;
+    // A LUT on the whole picture, last (PW1): a show look or a display
+    // transform. Preview and export both use it. "" = none.
+    std::string output_lut;
     // Picture tracks are drawn in vector order: the first is the bottom.
     std::vector<Track> tracks;
     std::vector<Marker> markers;  // sorted by time

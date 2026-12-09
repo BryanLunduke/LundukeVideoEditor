@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "grade.hpp"
+
+#include "analyzer.hpp"
+#include "colour.hpp"
+
+#include <glib.h>
+#include <glib/gstdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <sstream>
+
+namespace lve {
+
+// ---------------------------------------------------------------- Grade
+
+bool Grade::grade_identity() const {
+    for (int i = 0; i < 4; ++i)
+        if (lift[i] != 0 || gamma[i] != 0 || gain[i] != 0 || !curves[i].empty())
+            return false;
+    return temperature == 0 && tint == 0 && contrast == 1.0 && saturation == 1.0;
+}
+
+bool Grade::identity() const { return !enabled || ((lut.empty() || lut_mix <= 0) && grade_identity()); }
+
+bool Grade::operator==(const Grade &o) const {
+    for (int i = 0; i < 4; ++i)
+        if (lift[i] != o.lift[i] || gamma[i] != o.gamma[i] || gain[i] != o.gain[i] || curves[i] != o.curves[i])
+            return false;
+    return lut == o.lut && lut_mix == o.lut_mix && temperature == o.temperature && tint == o.tint &&
+           contrast == o.contrast && pivot == o.pivot && saturation == o.saturation && enabled == o.enabled;
+}
+
+// ---------------------------------------------------------------- .cube
+
+void Lut3D::apply(const double in[3], double out[3]) const {
+    double p[3];
+    for (int c = 0; c < 3; ++c) {
+        const double span = dmax[c] - dmin[c];
+        p[c] = span > 0 ? std::clamp((in[c] - dmin[c]) / span, 0.0, 1.0) : in[c];
+    }
+    if (size1 > 1) {
+        for (int c = 0; c < 3; ++c) {
+            const double f = p[c] * (size1 - 1);
+            const int i0 = std::min(size1 - 2, int(f));
+            const double t = f - i0;
+            out[c] = table1[std::size_t(i0) * 3 + c] * (1 - t) + table1[std::size_t(i0 + 1) * 3 + c] * t;
+        }
+        return;
+    }
+    if (size < 2) {
+        for (int c = 0; c < 3; ++c)
+            out[c] = in[c];
+        return;
+    }
+    const int n = size;
+    int i0[3];
+    double t[3];
+    for (int c = 0; c < 3; ++c) {
+        const double f = p[c] * (n - 1);
+        i0[c] = std::min(n - 2, int(f));
+        t[c] = f - i0[c];
+    }
+    auto at = [&](int r, int g, int b, int c) { return rgb[(std::size_t(b) * n * n + std::size_t(g) * n + r) * 3 + c]; };
+    for (int c = 0; c < 3; ++c) {
+        double v = 0;
+        for (int k = 0; k < 8; ++k) {
+            const int dr = k & 1, dg = (k >> 1) & 1, db = (k >> 2) & 1;
+            const double w = (dr ? t[0] : 1 - t[0]) * (dg ? t[1] : 1 - t[1]) * (db ? t[2] : 1 - t[2]);
+            v += w * at(i0[0] + dr, i0[1] + dg, i0[2] + db, c);
+        }
+        out[c] = v;
+    }
+}
+
+bool load_cube(const std::string &path, Lut3D &out, std::string *error) {
+    auto fail = [&](const std::string &why) {
+        if (error)
+            *error = why;
+        return false;
+    };
+    std::ifstream in(path);
+    if (!in)
+        return fail("cannot read " + path);
+    Lut3D l;
+    std::string line;
+    std::vector<float> vals;
+    while (std::getline(in, line)) {
+        const auto hash = line.find('#');
+        if (hash != std::string::npos)
+            line.erase(hash);
+        std::istringstream ss(line);
+        std::string key;
+        if (!(ss >> key))
+            continue;
+        if (key == "TITLE")
+            continue;
+        if (key == "LUT_3D_SIZE") {
+            ss >> l.size;
+            if (l.size < 2 || l.size > 256)
+                return fail("unsupported LUT size");
+        } else if (key == "LUT_1D_SIZE") {
+            ss >> l.size1;
+            if (l.size1 < 2 || l.size1 > 65536)
+                return fail("unsupported 1D LUT size");
+        } else if (key == "DOMAIN_MIN") {
+            ss >> l.dmin[0] >> l.dmin[1] >> l.dmin[2];
+        } else if (key == "DOMAIN_MAX") {
+            ss >> l.dmax[0] >> l.dmax[1] >> l.dmax[2];
+        } else if (key == "LUT_1D_INPUT_RANGE" || key == "LUT_3D_INPUT_RANGE") {
+            float a = 0, b = 1;
+            ss >> a >> b;
+            for (int c = 0; c < 3; ++c) {
+                l.dmin[c] = a;
+                l.dmax[c] = b;
+            }
+        } else {
+            // A data row: three numbers.
+            float r = 0, g = 0, b = 0;
+            std::istringstream row(line);
+            if (!(row >> r >> g >> b))
+                continue;  // unknown keyword
+            vals.push_back(r);
+            vals.push_back(g);
+            vals.push_back(b);
+        }
+    }
+    if (l.size > 0) {
+        if (vals.size() != std::size_t(l.size) * l.size * l.size * 3)
+            return fail("the LUT has the wrong number of entries");
+        l.rgb = std::move(vals);
+        l.size1 = 0;
+    } else if (l.size1 > 0) {
+        if (vals.size() != std::size_t(l.size1) * 3)
+            return fail("the LUT has the wrong number of entries");
+        l.table1 = std::move(vals);
+    } else {
+        return fail("not a .cube LUT (no LUT_3D_SIZE)");
+    }
+    out = std::move(l);
+    return true;
+}
+
+std::shared_ptr<const Lut3D> cached_cube(const std::string &path, std::string *error) {
+    static std::mutex m;
+    static std::map<std::string, std::pair<std::string, std::shared_ptr<const Lut3D>>> cache;
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0) {
+        if (error)
+            *error = "cannot find " + path;
+        return nullptr;
+    }
+    const std::string stamp = std::to_string((long long)st.st_mtime) + "|" + std::to_string((long long)st.st_size);
+    std::lock_guard<std::mutex> lock(m);
+    auto it = cache.find(path);
+    if (it != cache.end() && it->second.first == stamp)
+        return it->second.second;
+    auto l = std::make_shared<Lut3D>();
+    if (!load_cube(path, *l, error))
+        return nullptr;
+    cache[path] = {stamp, l};
+    return l;
+}
+
+// ---------------------------------------------------------------- grade
+
+double curve_eval(const std::vector<std::pair<double, double>> &in, double x) {
+    if (in.empty())
+        return x;
+    std::vector<std::pair<double, double>> p = in;
+    std::sort(p.begin(), p.end());
+    if (p.front().first > 1e-6)
+        p.insert(p.begin(), {0.0, 0.0});
+    if (p.back().first < 1 - 1e-6)
+        p.push_back({1.0, 1.0});
+    const std::size_t n = p.size();
+    if (x <= p.front().first)
+        return p.front().second;
+    if (x >= p.back().first)
+        return p.back().second;
+    // Fritsch-Carlson monotone cubic.
+    std::vector<double> d(n - 1), m(n);
+    for (std::size_t i = 0; i + 1 < n; ++i) {
+        const double h = std::max(1e-9, p[i + 1].first - p[i].first);
+        d[i] = (p[i + 1].second - p[i].second) / h;
+    }
+    m[0] = d[0];
+    m[n - 1] = d[n - 2];
+    for (std::size_t i = 1; i + 1 < n; ++i)
+        m[i] = d[i - 1] * d[i] <= 0 ? 0 : (d[i - 1] + d[i]) / 2;
+    for (std::size_t i = 0; i + 1 < n; ++i) {
+        if (d[i] == 0) {
+            m[i] = m[i + 1] = 0;
+            continue;
+        }
+        const double a = m[i] / d[i], b = m[i + 1] / d[i], s = a * a + b * b;
+        if (s > 9) {
+            const double t = 3 / std::sqrt(s);
+            m[i] = t * a * d[i];
+            m[i + 1] = t * b * d[i];
+        }
+    }
+    std::size_t i = 0;
+    while (i + 2 < n && x > p[i + 1].first)
+        ++i;
+    const double h = p[i + 1].first - p[i].first, t = (x - p[i].first) / h;
+    const double t2 = t * t, t3 = t2 * t;
+    return (2 * t3 - 3 * t2 + 1) * p[i].second + (t3 - 2 * t2 + t) * h * m[i] + (-2 * t3 + 3 * t2) * p[i + 1].second +
+           (t3 - t2) * h * m[i + 1];
+}
+
+namespace {
+
+// A wheel's colour offset: the point (x, y) in the wheel as a zero-sum RGB
+// offset (hue = angle, strength = distance).
+void wheel_rgb(const double w[4], double out[3]) {
+    const double r = std::min(1.0, std::hypot(w[0], w[1]));
+    const double a = std::atan2(w[1], w[0]);
+    for (int c = 0; c < 3; ++c)
+        out[c] = r * std::cos(a - c * 2.0 * M_PI / 3.0);
+}
+
+}  // namespace
+
+void grade_rgb(const Grade &g, const Lut3D *lut, double v[3]) {
+    if (lut && g.lut_mix > 0) {
+        double o[3];
+        lut->apply(v, o);
+        for (int c = 0; c < 3; ++c)
+            v[c] = v[c] + (o[c] - v[c]) * std::clamp(g.lut_mix, 0.0, 1.0);
+    }
+    if (g.grade_identity())
+        return;
+    // White balance: warm raises red and lowers blue; tint moves green.
+    const double t = g.temperature / 100.0, n = g.tint / 100.0;
+    v[0] *= 1 + 0.18 * t;
+    v[2] *= 1 - 0.18 * t;
+    v[1] *= 1 - 0.12 * n;
+    double lw[3], gw[3], kw[3];
+    wheel_rgb(g.lift, lw);
+    wheel_rgb(g.gamma, gw);
+    wheel_rgb(g.gain, kw);
+    for (int c = 0; c < 3; ++c) {
+        const double lift = g.lift[3] + 0.25 * lw[c];
+        const double gain = 1 + g.gain[3] + 0.5 * kw[c];
+        const double gam = g.gamma[3] + 0.5 * gw[c];
+        double x = lift + (gain - lift) * v[c];
+        x = std::max(0.0, x);
+        x = std::pow(x, std::pow(2.0, -gam));
+        x = (x - g.pivot) * g.contrast + g.pivot;
+        v[c] = x;
+    }
+    const double y = 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+    for (int c = 0; c < 3; ++c)
+        v[c] = y + (v[c] - y) * g.saturation;
+    for (int c = 0; c < 3; ++c) {
+        double x = std::clamp(v[c], 0.0, 1.0);
+        if (!g.curves[0].empty())
+            x = curve_eval(g.curves[0], x);
+        if (!g.curves[c + 1].empty())
+            x = curve_eval(g.curves[c + 1], x);
+        v[c] = x;
+    }
+    for (int c = 0; c < 3; ++c)
+        v[c] = std::clamp(v[c], 0.0, 1.0);
+}
+
+bool write_cube(const std::string &path, int n, const std::function<void(double rgb[3])> &fn) {
+    std::string s;
+    s.reserve(std::size_t(n) * n * n * 28 + 64);
+    s += "# Lunduke Video Editor grade\nLUT_3D_SIZE " + std::to_string(n) + "\n";
+    char buf[96];
+    for (int b = 0; b < n; ++b)
+        for (int g = 0; g < n; ++g)
+            for (int r = 0; r < n; ++r) {
+                double v[3] = {double(r) / (n - 1), double(g) / (n - 1), double(b) / (n - 1)};
+                fn(v);
+                std::snprintf(buf, sizeof buf, "%.6f %.6f %.6f\n", v[0], v[1], v[2]);
+                s += buf;
+            }
+    const std::string tmp = path + ".part";
+    if (!g_file_set_contents(tmp.c_str(), s.data(), gssize(s.size()), nullptr))
+        return false;
+    return g_rename(tmp.c_str(), path.c_str()) == 0;
+}
+
+std::string bake_grade(const Grade &g, std::string *error) {
+    if (g.identity())
+        return {};
+    std::shared_ptr<const Lut3D> lut;
+    std::string id = "g2|";
+    if (!g.lut.empty() && g.lut_mix > 0) {
+        lut = cached_cube(g.lut, error);
+        if (!lut && g.grade_identity())
+            return {};
+        // A missing LUT leaves the rest of the grade working.
+        struct stat st {};
+        ::stat(g.lut.c_str(), &st);
+        id += g.lut + "|" + std::to_string((long long)st.st_mtime) + "|";
+    }
+    char buf[512];
+    std::snprintf(buf, sizeof buf, "%.6f|%.6f %.6f %.6f %.6f|%.6f %.6f %.6f %.6f|%.6f %.6f %.6f %.6f|%.4f %.4f %.4f %.4f %.4f",
+                  g.lut_mix, g.lift[0], g.lift[1], g.lift[2], g.lift[3], g.gamma[0], g.gamma[1], g.gamma[2], g.gamma[3],
+                  g.gain[0], g.gain[1], g.gain[2], g.gain[3], g.temperature, g.tint, g.contrast, g.pivot, g.saturation);
+    id += buf;
+    for (const auto &c : g.curves) {
+        id += "|";
+        for (const auto &pt : c)
+            id += std::to_string(pt.first) + "," + std::to_string(pt.second) + ";";
+    }
+    gchar *sum = g_compute_checksum_for_string(G_CHECKSUM_SHA1, id.c_str(), -1);
+    const std::string path = cache_dir("grades") + "/" + std::string(sum).substr(0, 24) + ".cube";
+    g_free(sum);
+    if (g_file_test(path.c_str(), G_FILE_TEST_EXISTS))
+        return path;
+    const Lut3D *lp = lut.get();
+    // Written aside and renamed, so a preview and an export baking the same
+    // grade at once never read half a file.
+    static std::atomic<unsigned> serial{0};
+    const std::string tmp = path + ".tmp" + std::to_string(::getpid()) + "-" + std::to_string(serial++);
+    if (!write_cube(tmp, 33, [&](double v[3]) { grade_rgb(g, lp, v); }) || g_rename(tmp.c_str(), path.c_str()) != 0) {
+        g_unlink(tmp.c_str());
+        if (error)
+            *error = "cannot write " + path;
+        return {};
+    }
+    return path;
+}
+
+std::string graph_escape(const std::string &v) {
+    // Two levels: the option parser (\, ', :) and the graph parser
+    // (\, ', [, ], ',', ;).
+    std::string a;
+    for (char ch : v) {
+        if (ch == '\\' || ch == '\'' || ch == ':')
+            a += '\\';
+        a += ch;
+    }
+    std::string b;
+    for (char ch : a) {
+        if (ch == '\\' || ch == '\'' || ch == '[' || ch == ']' || ch == ',' || ch == ';')
+            b += '\\';
+        b += ch;
+    }
+    return b;
+}
+
+std::string lut_filter(const std::string &cube, AVPixelFormat work) {
+    if (cube.empty())
+        return {};
+    // A LUT that cannot be read is left out (and said once), rather than
+    // taking the whole picture offline.
+    std::string err;
+    std::shared_ptr<const Lut3D> l = cached_cube(cube, &err);
+    if (!l) {
+        static std::mutex m;
+        static std::set<std::string> said;
+        std::lock_guard<std::mutex> lk(m);
+        if (said.insert(cube).second)
+            std::fprintf(stderr, "lunduke-video-editor: LUT not used: %s (%s)\n", cube.c_str(), err.c_str());
+        return {};
+    }
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(work);
+    const bool deep = d && d->comp[0].depth > 8;
+    const std::string apply = l->size1 > 0 ? "lut1d=file=" + graph_escape(cube) + ":interp=linear"
+                                           : "lut3d=file=" + graph_escape(cube) + ":interp=tetrahedral";
+    return working_to_rgb() + ",format=" + (deep ? "gbrp16le" : "gbrp") + "," + apply + "," + rgb_to_working() +
+           ",format=" + av_get_pix_fmt_name(work);
+}
+
+std::string grade_filter(const Grade &g, AVPixelFormat work) {
+    if (g.identity())
+        return {};
+    // A LUT on its own goes to lut3d as it is.
+    if (g.grade_identity() && g.lut_mix >= 1.0)
+        return lut_filter(g.lut, work);
+    const std::string baked = bake_grade(g);
+    return lut_filter(baked, work);
+}
+
+}  // namespace lve

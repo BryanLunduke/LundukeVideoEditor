@@ -140,6 +140,7 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
             if (co.out_format == AV_PIX_FMT_NONE)
                 throw AvError("unknown pixel format " + s.pix_fmt);
             export_working_space(project, s, co.depth, co.chroma);
+            co.output_lut = !s.lut.empty() ? s.lut : s.lut_from_project ? project.output_lut : std::string();
             co.keep_window = kSecond / 2;  // export only goes forward
             comp = std::make_unique<Compositor>(project, co);
             r.width = comp->width();

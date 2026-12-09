@@ -2,6 +2,7 @@
 
 #include "compositor.hpp"
 
+#include "grade.hpp"
 #include "overlay_render.hpp"
 
 #include <algorithm>
@@ -228,10 +229,15 @@ std::vector<Layer> Compositor::usable(const std::vector<Layer> &layers) {
             offline_clips_.erase(off);
         }
         try {
-            if (c.kind == ClipKind::Media)
+            if (c.kind == ClipKind::Adjust) {
+                // No picture of its own; nothing to grade under nothing.
+                if (!opt_.effects || c.grade.identity())
+                    continue;
+            } else if (c.kind == ClipKind::Media) {
                 source(c);
-            else
+            } else {
                 still(c);
+            }
             out.push_back(l);
         } catch (const std::exception &e) {
             offline_clips_[c.id] = c.path;
@@ -279,7 +285,8 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
     for (std::size_t li = 0; li < layers.size(); ++li) {
         const Layer &l = layers[li];
         const Clip &c = *l.clip;
-        if (!l.outgoing && li > 0 && layers[li - 1].outgoing && layers[li - 1].track == l.track && c.transition > 0 &&
+        if (c.kind != ClipKind::Adjust && !l.outgoing && li > 0 && layers[li - 1].outgoing &&
+            layers[li - 1].track == l.track && c.transition > 0 &&
             is_dip(c.transition_type)) {
             // The dip's solid layer covers the incoming clip's box.
             LayerInput d;
@@ -310,6 +317,11 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
         LayerInput in;
         in.clip = c.id;
         in.outgoing = l.outgoing;
+        if (c.kind == ClipKind::Adjust) {
+            in.adjust = true;
+            g->inputs.push_back(std::move(in));
+            continue;
+        }
         AVRational sar{1, 1};
         if (c.kind == ClipKind::Media) {
             FrameSource &src = source(c);
@@ -346,6 +358,18 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
     for (std::size_t i = first; i < g->inputs.size(); ++i) {
         LayerInput &in = g->inputs[i];
         const std::string si = std::to_string(i);
+        if (in.adjust) {
+            // An adjustment layer grades everything composited so far.
+            const std::string f = grade_filter(clip_of(in.clip).grade, work_);
+            if (!f.empty()) {
+                std::snprintf(buf, sizeof buf, "[b%d]", b);
+                desc += buf + f;
+                std::snprintf(buf, sizeof buf, "[b%d];", b + 1);
+                desc += buf;
+                ++b;
+            }
+            continue;
+        }
         if (in.dip_for) {
             std::snprintf(buf, sizeof buf,
                           "buffer@in%zu=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=1/1[s%zu];"
@@ -423,6 +447,15 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             const std::string cs = to_working(in.tags, work_);
             if (!cs.empty())
                 parts.push_back(cs);
+            if (opt_.effects) {
+                // The clip's LUT and grade (PW1, PW2), then its track's LUT.
+                const std::string gr = grade_filter(c.grade, work_);
+                if (!gr.empty())
+                    parts.push_back(gr);
+                const Track *tr = project_.track_of(c.id);
+                if (tr && !tr->lut.empty())
+                    parts.push_back(lut_filter(tr->lut, work_));
+            }
             // A picture that spills past the frame (Fill, or a big custom
             // size) is cut to what shows, so the overlay and padding never
             // reach outside the frame. Not one that moves: the overlay
@@ -516,6 +549,15 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
         in.sent_y = y;
         ++b;
     }
+    if (!opt_.output_lut.empty()) {
+        // The output LUT (PW1): a look or a display transform on the whole
+        // picture, last, in preview and export alike.
+        std::snprintf(buf, sizeof buf, "[b%d]", b);
+        desc += buf + lut_filter(opt_.output_lut, work_);
+        std::snprintf(buf, sizeof buf, "[b%d];", b + 1);
+        desc += buf;
+        ++b;
+    }
     const AVPixFmtDescriptor *od = av_pix_fmt_desc_get(opt_.out_format);
     if (od && (od->flags & AV_PIX_FMT_FLAG_RGB))
         // Show the picture the way players will: BT.709 limited to full-range
@@ -535,6 +577,8 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
     check(avfilter_graph_config(g->graph, nullptr), "configure graph " + desc);
 
     for (std::size_t i = 0; i < g->inputs.size(); ++i) {
+        if (g->inputs[i].adjust)
+            continue;
         std::snprintf(buf, sizeof buf, "buffer@in%zu", i);
         g->inputs[i].src = avfilter_graph_get_filter(g->graph, buf);
         if (!g->inputs[i].src)
@@ -640,6 +684,8 @@ FramePtr Compositor::render(Micros t) {
     std::vector<FramePtr> frames(g->inputs.size());
     for (std::size_t i = 0; i < g->inputs.size(); ++i) {
         LayerInput &in = g->inputs[i];
+        if (in.adjust)
+            continue;
         const AVFrame *f = nullptr;
         // Fill the alpha plane for opacity a (0..255) and a wipe (1 = none),
         // only when they changed since the last frame.
@@ -739,6 +785,8 @@ FramePtr Compositor::render(Micros t) {
     t0 = Clock::now();
     auto push_all = [&](std::int64_t pts) {
         for (std::size_t i = 0; i < g->inputs.size(); ++i) {
+            if (g->inputs[i].adjust)
+                continue;
             FramePtr f = ref_frame(frames[i].get());
             f->pts = pts;
             f->pict_type = AV_PICTURE_TYPE_NONE;

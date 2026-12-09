@@ -95,6 +95,7 @@ private:
     std::unique_ptr<Compositor> comp_;
     std::unique_ptr<Compositor> before_;
     int comp_depth_ = 8;
+    std::string comp_lut_;
 
     std::mutex mutex_;
     std::condition_variable cv_;

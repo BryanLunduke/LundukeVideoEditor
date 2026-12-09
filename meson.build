@@ -50,6 +50,7 @@ engine_lib = static_library(
     'src/engine/exporter.cpp',
     'src/engine/samples.cpp',
     'src/engine/colour.cpp',
+    'src/engine/grade.cpp',
   ),
   dependencies: [av_deps, pangocairo_dep, glib_dep, thread_dep],
 )
@@ -275,6 +276,15 @@ test_interpret = executable(
   install: false,
 )
 test('interpret', test_interpret, timeout: 120)
+
+# PW1 / PW2: LUTs and the colour grade.
+test_grade = executable(
+  'test_grade',
+  files('tests/test_grade.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('grade', test_grade, timeout: 300)
 
 test_export = executable(
   'test_export',
