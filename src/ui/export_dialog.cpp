@@ -307,6 +307,7 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
     done_detail_.set_justify(Gtk::JUSTIFY_CENTER);
     done_detail_.set_max_width_chars(60);
     done_detail_.set_selectable(true);
+    done_detail_.set_can_focus(false);  // selectable, but not selected-all on show
     done->pack_start(done_detail_, Gtk::PACK_SHRINK);
     auto *db = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8));
     db->set_halign(Gtk::ALIGN_CENTER);

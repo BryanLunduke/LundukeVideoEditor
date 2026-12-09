@@ -750,7 +750,7 @@ bool MainWindow::confirm_discard() {
     d.set_secondary_text("Your changes will be lost if you don't save them.");
     d.add_button("Do_n't Save", Gtk::RESPONSE_NO);
     d.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
-    d.add_button("_Save", Gtk::RESPONSE_YES);
+    d.add_button("_Save", Gtk::RESPONSE_YES)->get_style_context()->add_class("suggested-action");
     d.set_default_response(Gtk::RESPONSE_YES);
     const int r = d.run();
     d.hide();
