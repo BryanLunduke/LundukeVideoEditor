@@ -458,3 +458,12 @@ test_sequences = executable(
   install: false,
 )
 test('sequences', test_sequences, timeout: 120)
+
+# Switching sequences is not an undo step.
+test_sequence_switch = executable(
+  'test_sequence_switch',
+  files('tests/test_sequence_switch.cpp', 'src/editor.cpp'),
+  dependencies: [gtkmm_dep, engine_dep],
+  install: false,
+)
+test('sequence_switch', test_sequence_switch)

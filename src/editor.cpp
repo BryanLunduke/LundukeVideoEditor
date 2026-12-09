@@ -164,7 +164,14 @@ void Editor::undo() {
     bool ok;
     {
         std::lock_guard<std::mutex> lock(mutex);
+        const int view = project.sequence_id;
         ok = history.undo(project);
+        // Switching sequences isn't an edit: stay on the one showing.
+        if (ok && project.sequence_id != view) {
+            const auto ids = project.sequence_ids();
+            if (std::find(ids.begin(), ids.end(), view) != ids.end())
+                project.open_sequence(view);
+        }
     }
     if (!ok)
         return;
@@ -182,7 +189,14 @@ void Editor::redo() {
     bool ok;
     {
         std::lock_guard<std::mutex> lock(mutex);
+        const int view = project.sequence_id;
         ok = history.redo(project);
+        // Switching sequences isn't an edit: stay on the one showing.
+        if (ok && project.sequence_id != view) {
+            const auto ids = project.sequence_ids();
+            if (std::find(ids.begin(), ids.end(), view) != ids.end())
+                project.open_sequence(view);
+        }
     }
     if (!ok)
         return;
@@ -192,6 +206,29 @@ void Editor::redo() {
         selected_ = selection_.empty() ? 0 : selection_.back();
     signal_selection.emit();
     notify_changed();
+}
+
+bool Editor::switch_sequence(int id) {
+    if (dragging_)
+        end_drag();
+    if (id == project.sequence_id)
+        return true;
+    const bool clean = !dirty();
+    bool ok;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        ok = project.open_sequence(id);
+    }
+    if (!ok)
+        return false;
+    if (clean)
+        saved_revision_ = project.revision();
+    merge_key_.clear();
+    selection_.clear();
+    selected_ = 0;
+    signal_selection.emit();
+    notify_changed();
+    return true;
 }
 
 void Editor::prune_selection() {

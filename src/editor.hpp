@@ -50,6 +50,10 @@ public:
     // by begin_drag/end_drag around it).
     void undo();
     void redo();
+    // FW8: show another sequence on the timeline. Not an undo step (undo
+    // and redo keep the sequence that is showing), and a saved project
+    // stays saved.
+    bool switch_sequence(int id);
 
     // Selection: one or more clips (linked partners follow them). The
     // primary clip (the last one clicked) is the one the inspector shows.

@@ -1690,7 +1690,7 @@ void MainWindow::open_sequence_ui(int id) {
     preview_->pause();
     editor_.select(0);
     const std::string name = editor_.project.sequence_title(id);
-    if (editor_.edit("Open " + name, [&](Project &p) { return p.open_sequence(id); })) {
+    if (editor_.switch_sequence(id)) {
         preview_->seek(0);
         hint("Editing \u201c" + name + "\u201d");
     }
