@@ -204,17 +204,20 @@ void Inspector::build_clip_tab() {
 
     // Size and position.
     auto &sb = size_card_.body();
-    fit_seg_.add_item("fit", "Fill the frame", "Scale the picture to fill the video frame");
+    fit_seg_.add_item("fit", "Fit", "Show the whole picture; bars fill the rest of the frame if its shape differs");
+    fit_seg_.add_item("fill", "Fill", "Cover the whole frame with no bars; the edges that spill over are cut off");
     fit_seg_.add_item("custom", "Custom", "Place and size it yourself (or drag it on the preview)");
     fit_seg_.signal_changed.connect([this](const std::string &id) {
-        const bool on = id == "fit";
-        change(on ? "Fit to frame" : "Free placement", [on](Project &, Clip &c) {
+        const bool on = id != "custom";
+        const bool fill = id == "fill";
+        change(id == "fit" ? "Fit to frame" : fill ? "Fill the frame" : "Free placement", [on, fill](Project &, Clip &c) {
             if (c.fit && !on) {
                 c.xf.x = 0;
                 c.xf.y = 0;
                 c.xf.scale = 1;
             }
             c.fit = on;
+            c.fill = on && fill;
         });
     });
     sb.pack_start(fit_seg_, Gtk::PACK_SHRINK);
@@ -722,7 +725,7 @@ void Inspector::sync() {
         size_card_.set_visible(!audio);
         const bool text = c->kind == ClipKind::Text;
         fit_seg_.set_visible(!text);
-        fit_seg_.set_active(c->fit && !text ? "fit" : "custom");
+        fit_seg_.set_active(c->fit && !text ? (c->fill ? "fill" : "fit") : "custom");
         xf_grid_.set_visible(!c->fit || text);
         x_->set_value(c->xf.x);
         y_->set_value(c->xf.y);

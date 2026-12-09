@@ -130,6 +130,15 @@ test_rotation = executable(
 )
 test('rotation', test_rotation, timeout: 120)
 
+# Fit vs Fill (crop to fill, no bars).
+test_fill = executable(
+  'test_fill',
+  files('tests/test_fill.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('fill', test_fill, timeout: 120)
+
 test_history = executable(
   'test_history',
   files('tests/test_history.cpp'),

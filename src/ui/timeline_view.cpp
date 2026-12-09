@@ -1019,7 +1019,7 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
                 if (cw > tw + 60) {
                     char note[48];
                     if (c.fit)
-                        std::snprintf(note, sizeof note, "Full frame");
+                        std::snprintf(note, sizeof note, c.fill ? "Fills the frame" : "Fits the frame");
                     else
                         std::snprintf(note, sizeof note, "%d %% size", int(std::lround(c.xf.scale * 100)));
                     theme::text(cr, canvas_, x0 + tw + 14, y + hh + (h - hh) / 2, note, 7.5, false, 1, 1, 1, 0.8, 'l',

@@ -149,7 +149,7 @@ std::string project_to_xml(const Project &p, const std::string &base) {
                 x += attr("path", c.path) + attr("rel", relative_path(c.path, base));
             x += attr_i("in", c.in) + attr_i("out", c.out) + attr_i("start", c.start) +
                  attr_i("length", c.source_length) + attr_i("link", c.link) + attr_i("pair", c.pair) +
-                 attr_i("fit", c.fit) + attr("x", c.xf.x) + attr("y", c.xf.y) + attr("scale", c.xf.scale) +
+                 attr_i("fit", c.fit) + (c.fill ? attr_i("fill", 1) : std::string()) + attr("x", c.xf.x) + attr("y", c.xf.y) + attr("scale", c.xf.scale) +
                  attr("opacity", c.xf.opacity) + attr("rotation", c.xf.rotation) + attr("volume", c.volume) +
                  attr_i("transition", c.transition) +
                  (c.transition_type != TransitionType::Crossfade
@@ -327,6 +327,7 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
         c.link = int(get_i(n, v, "link", 0));
         c.pair = int(get_i(n, v, "pair", 0));
         c.fit = get_i(n, v, "fit", 1) != 0;
+        c.fill = get_i(n, v, "fill", 0) != 0;
         c.xf.x = get_d(n, v, "x", 0);
         c.xf.y = get_d(n, v, "y", 0);
         c.xf.scale = get_d(n, v, "scale", 1);

@@ -346,6 +346,7 @@ void MainWindow::build_actions() {
             if (!c || !p.editable(id) || c->kind == ClipKind::Text)
                 return false;
             c->fit = true;
+            c->fill = false;
             c->xf = Transform();
             return true;
         });

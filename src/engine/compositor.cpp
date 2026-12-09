@@ -68,7 +68,7 @@ Placement place_picture(const Project &p, const Clip &c, int sw, int sh, AVRatio
     const double da = std::max(1e-3, double(sw) * sa / std::max(1, sh));
     if (c.fit) {
         int w = cw, h = even(cw / da);
-        if (h > ch) {
+        if (c.fill ? h < ch : h > ch) {
             h = ch;
             w = even(ch * da);
         }
@@ -349,6 +349,21 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             pl = place_picture(project_, c, sw, sh, sar, opt_.scale, true);
             std::snprintf(buf, sizeof buf, "scale=%d:%d,setsar=1", pl.w, pl.h);
             parts.push_back(buf);
+            // A picture that spills past the frame (Fill, or a big custom
+            // size) is cut to what shows, so the overlay and padding never
+            // reach outside the frame.
+            if (!rotated(c) && (pl.x < 0 || pl.y < 0 || pl.x + pl.w > cw_ || pl.y + pl.h > ch_)) {
+                const int vx = std::max(0, -pl.x) & ~1, vy = std::max(0, -pl.y) & ~1;
+                const int vw = (std::min(pl.w, cw_ - pl.x) - vx) & ~1, vh = (std::min(pl.h, ch_ - pl.y) - vy) & ~1;
+                if (vw >= 2 && vh >= 2) {
+                    std::snprintf(buf, sizeof buf, "crop=%d:%d:%d:%d", vw, vh, vx, vy);
+                    parts.push_back(buf);
+                    pl.x += vx;
+                    pl.y += vy;
+                    pl.w = vw;
+                    pl.h = vh;
+                }
+            }
         }
         std::vector<std::string> fx;
         if (opt_.effects)

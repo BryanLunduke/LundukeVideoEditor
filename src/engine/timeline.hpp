@@ -91,6 +91,9 @@ struct Clip {
     int link = 0;  // id of the linked partner (video <-> audio), 0 = none
     int pair = 0;  // the partner it was imported with, kept after unlink (for the offset badge)
     bool fit = true;  // full-frame: scale the source to the project size
+    // With fit: cover the whole frame and crop what spills over (no bars)
+    // instead of fitting it all inside (bars on the sides or top).
+    bool fill = false;
     Transform xf;
     double volume = 1.0;  // audio clips
     TextStyle text;       // text clips
