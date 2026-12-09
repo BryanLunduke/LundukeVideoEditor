@@ -112,6 +112,15 @@ test_timeline = executable(
 )
 test('timeline', test_timeline)
 
+# Copy, cut, paste, duplicate and multi-select moves and deletes.
+test_clipboard = executable(
+  'test_clipboard',
+  files('tests/test_clipboard.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('clipboard', test_clipboard)
+
 test_history = executable(
   'test_history',
   files('tests/test_history.cpp'),

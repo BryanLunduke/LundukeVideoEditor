@@ -87,6 +87,11 @@ private:
     void cmd_marker();
     void cmd_set_in(bool in);
     void cmd_nudge(int frames);
+    // Clipboard and selection (Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+D, Ctrl+A).
+    void cmd_copy(bool cut);
+    void cmd_paste();
+    void cmd_duplicate();
+    void cmd_select_all();
     void cmd_fullscreen();
     void cmd_shortcuts();
     void cmd_about();

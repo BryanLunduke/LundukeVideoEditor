@@ -139,6 +139,20 @@ struct LayerState {
     double wipe = 1.0;
 };
 
+// Clips copied for the clipboard (copy, cut, paste, duplicate), each with
+// the track it came from.
+struct ClipBundle {
+    struct Item {
+        int track = 0;  // source track id
+        TrackKind kind = TrackKind::Video;
+        Clip clip;
+    };
+    std::vector<Item> items;
+    Micros origin = 0;  // the earliest start
+    Micros end = 0;     // the latest end
+    bool empty() const { return items.empty(); }
+};
+
 struct Marker {
     Micros time = 0;
     std::string name;
@@ -230,6 +244,28 @@ public:
     // The clip right before this one on its track, ending where it starts
     // (within one frame), or nullptr.
     const Clip *previous_adjacent(int clip_id) const;
+
+    // Several clips at once (multi-select). All or nothing: on failure the
+    // project is unchanged.
+    bool move_many(const std::vector<int> &ids, Micros delta, bool with_link = true);
+    // Removes every clip (and partners if with_link). With ripple, each gap
+    // closes, latest first. Returns how many were removed.
+    int remove_many(const std::vector<int> &ids, bool with_link = true, bool ripple = false);
+    // Copy clips (with linked partners if with_link), effects and all.
+    ClipBundle copy_clips(const std::vector<int> &ids, bool with_link = true) const;
+    // Paste a copy with its earliest clip at `at`. Each source track's clips
+    // go back on that track when there is room, else on another unlocked
+    // track of the same kind, else on a new track. Links inside the copy are
+    // kept. Returns the new clip ids (empty, and nothing changed, on failure).
+    std::vector<int> paste(const ClipBundle &bundle, Micros at);
+    // "Video 3", "Titles 2", "Audio 2": the next default name for a kind.
+    std::string default_track_name(TrackKind kind) const;
+    int max_tracks(TrackKind kind) const {
+        return kind == TrackKind::Audio ? kMaxAudioTracks : kind == TrackKind::Overlay ? kMaxOverlayTracks : kMaxVideoTracks;
+    }
+    // Adds a track of a kind where it belongs (video under overlays), or 0
+    // if there are already as many as allowed.
+    int add_track_sorted(TrackKind kind, const std::string &name = "");
 
     // Free space for a clip of length `dur` at `start` on a track.
     bool is_free(int track_id, Micros start, Micros dur, int ignore_id = 0) const;

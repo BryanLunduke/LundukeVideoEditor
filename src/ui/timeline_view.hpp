@@ -61,7 +61,7 @@ private:
         std::string short_name;
     };
     bool fit_pending_ = false;
-    enum class Drag { None, Scrub, Move, TrimIn, TrimOut, Volume };
+    enum class Drag { None, Scrub, Move, TrimIn, TrimOut, Volume, Box, MoveMany };
 
     void layout();
     void rebuild_headers();
@@ -155,6 +155,12 @@ private:
     guint thumb_tick_ = 0;
     double thumb_alpha(const std::string &path) const;
     lve::Micros drag_orig_start_ = -1;
+    // Drag box (rubber band) on empty space, in canvas pixels.
+    double box_x0_ = 0, box_y0_ = 0, box_x1_ = 0, box_y1_ = 0;
+    std::vector<int> box_before_;  // selection before the box (Ctrl adds to it)
+    void update_box_selection(guint state);
+    // Clips (not partners) moved together by a multi-select drag.
+    std::vector<int> drag_many_;
     int drag_orig_track_ = 0;
     std::string drag_bubble_;
     std::string drop_item_;  // payload of a bin drag over the canvas

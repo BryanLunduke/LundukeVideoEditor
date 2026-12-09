@@ -321,6 +321,11 @@ void MainWindow::build_actions() {
     add_action("delete", [this] { cmd_delete(false); });
     add_action("ripple-delete", [this] { cmd_delete(true); });
     add_action("select-none", [this] { editor_.select(0); });
+    add_action("select-all", [this] { cmd_select_all(); });
+    add_action("copy", [this] { cmd_copy(false); });
+    add_action("cut", [this] { cmd_copy(true); });
+    add_action("paste", [this] { cmd_paste(); });
+    add_action("duplicate", [this] { cmd_duplicate(); });
     add_action("toggle-link", [this] { cmd_toggle_link(); });
     add_action("detach-audio", [this] { cmd_detach_audio(); });
     add_action("crossfade", [this] { cmd_crossfade(true); });
@@ -464,6 +469,12 @@ void MainWindow::build_menu() {
     item(*edit, "_Delete", "delete", "Delete");
     item(*edit, "Ripple Dele_te", "ripple-delete", "<Shift>Delete");
     sep(*edit);
+    item(*edit, "Cu_t", "cut", "<Primary>x");
+    item(*edit, "_Copy", "copy", "<Primary>c");
+    item(*edit, "_Paste at Playhead", "paste", "<Primary>v");
+    item(*edit, "D_uplicate", "duplicate", "<Primary>d");
+    sep(*edit);
+    item(*edit, "Select _All", "select-all", "<Primary>a");
     item(*edit, "Select _None", "select-none", "Escape");
 
     auto *clip = top(menubar_, "_Clip");
@@ -682,8 +693,13 @@ void MainWindow::update_actions() {
     const bool editable = c && p.editable(id);
     enable("undo", editor_.history.can_undo());
     enable("redo", editor_.history.can_redo());
-    enable("delete", editable);
-    enable("ripple-delete", editable);
+    const bool any = !editor_.selection().empty();
+    enable("delete", editable || editor_.selection().size() > 1);
+    enable("ripple-delete", editable || editor_.selection().size() > 1);
+    enable("copy", any);
+    enable("cut", any);
+    enable("duplicate", any);
+    enable("paste", !editor_.clipboard.empty());
     enable("split", p.duration() > 0);
     enable("toggle-link", editable && (c->link || (c->pair && p.clip(c->pair))));
     enable("detach-audio", editable && c->link && p.track_of(id)->kind != TrackKind::Audio);
@@ -1166,7 +1182,91 @@ void MainWindow::cmd_split() {
            : "No clip under the playhead to split");
 }
 
+void MainWindow::cmd_copy(bool cut) {
+    const auto ids = editor_.selection();
+    if (ids.empty()) {
+        hint("Select one or more clips to copy");
+        return;
+    }
+    editor_.clipboard = editor_.project.copy_clips(ids, timeline_->linked);
+    const std::size_t n = editor_.clipboard.items.size();
+    if (!cut) {
+        hint("Copied " + std::to_string(n) + " clip(s). Ctrl+V pastes them at the playhead.");
+        update_actions();
+        return;
+    }
+    const bool linked = timeline_->linked;
+    int removed = 0;
+    editor_.edit("Cut", [&](Project &p) {
+        removed = p.remove_many(ids, linked, false);
+        return removed > 0;
+    });
+    hint("Cut " + std::to_string(n) + " clip(s). Ctrl+V pastes them at the playhead.");
+    update_actions();
+}
+
+void MainWindow::cmd_paste() {
+    if (editor_.clipboard.empty()) {
+        hint("Nothing to paste. Copy a clip first (Ctrl+C).");
+        return;
+    }
+    const Micros at = editor_.project.frame_floor(editor_.playhead());
+    std::vector<int> made;
+    const ClipBundle b = editor_.clipboard;
+    editor_.edit("Paste", [&](Project &p) {
+        made = p.paste(b, at);
+        return !made.empty();
+    });
+    if (made.empty()) {
+        hint("No room to paste there: every track of that kind is busy and no more tracks can be added.");
+        return;
+    }
+    editor_.select_set(made);
+    hint("Pasted " + std::to_string(made.size()) + " clip(s) at " + format_time(at, editor_.project.fps()));
+}
+
+void MainWindow::cmd_duplicate() {
+    const auto ids = editor_.selection();
+    if (ids.empty()) {
+        hint("Select one or more clips to duplicate");
+        return;
+    }
+    const ClipBundle b = editor_.project.copy_clips(ids, timeline_->linked);
+    std::vector<int> made;
+    editor_.edit("Duplicate", [&](Project &p) {
+        made = p.paste(b, b.end);
+        return !made.empty();
+    });
+    if (made.empty()) {
+        hint("No room for a copy right after the selection");
+        return;
+    }
+    editor_.select_set(made);
+    hint("Duplicated " + std::to_string(made.size()) + " clip(s)");
+}
+
+void MainWindow::cmd_select_all() {
+    std::vector<int> ids;
+    for (const auto &t : editor_.project.tracks)
+        for (const auto &c : t.clips)
+            ids.push_back(c.id);
+    editor_.select_set(ids);
+    hint(std::to_string(ids.size()) + " clip(s) selected");
+}
+
 void MainWindow::cmd_delete(bool ripple) {
+    if (editor_.selection().size() > 1) {
+        const auto ids = editor_.selection();
+        const bool linked = timeline_->linked;
+        const bool rip = ripple || timeline_->ripple;
+        int n = 0;
+        editor_.edit(rip ? "Ripple delete clips" : "Delete clips", [&](Project &p) {
+            n = p.remove_many(ids, linked, rip);
+            return n > 0;
+        });
+        hint("Deleted " + std::to_string(n) + " clip(s)");
+        return;
+    }
     const int id = editor_.selected();
     if (!editor_.project.editable(id))
         return;
@@ -1335,10 +1435,10 @@ void MainWindow::cmd_set_in(bool in) {
 
 void MainWindow::cmd_nudge(int frames) {
     // Alt+Left/Right moves the selected clip by frames.
-    const int id = editor_.selected();
+    const auto ids = editor_.selection();
     const Micros d = editor_.project.frame_time(std::abs(frames)) * (frames < 0 ? -1 : 1);
     const bool linked = timeline_->linked;
-    editor_.edit("Nudge", [=](Project &p) { return p.editable(id) && p.move(id, d, linked); }, "nudge");
+    editor_.edit("Nudge", [=](Project &p) { return p.move_many(ids, d, linked); }, "nudge");
 }
 
 void MainWindow::cmd_fullscreen() {
@@ -1357,9 +1457,15 @@ void MainWindow::cmd_fullscreen() {
 }
 
 void MainWindow::clip_menu(int clip, GdkEventButton *e) {
-    editor_.select(clip);
+    if (!editor_.is_selected(clip))
+        editor_.select(clip);
     for (auto *w : context_menu_.get_children())
         context_menu_.remove(*w);
+    item(context_menu_, "Cu_t", "cut", "<Primary>x");
+    item(context_menu_, "_Copy", "copy", "<Primary>c");
+    item(context_menu_, "_Paste at Playhead", "paste", "<Primary>v");
+    item(context_menu_, "D_uplicate", "duplicate", "<Primary>d");
+    sep(context_menu_);
     item(context_menu_, "_Split at Playhead", "split", "s");
     item(context_menu_, "_Delete", "delete", "Delete");
     item(context_menu_, "Ripple Dele_te", "ripple-delete", "<Shift>Delete");
@@ -1410,6 +1516,18 @@ bool MainWindow::on_key_press_event(GdkEventKey *e) {
     // Typing in a text field gets every key that has no Ctrl.
     if (is_text_widget(get_focus()) && !(mods & GDK_CONTROL_MASK))
         return Gtk::ApplicationWindow::on_key_press_event(e);
+    // Clip clipboard keys, unless a text field has the focus (it keeps its
+    // own copy and paste).
+    if (mods == GDK_CONTROL_MASK && !is_text_widget(get_focus()) && !palette_.get_visible()) {
+        switch (gdk_keyval_to_lower(e->keyval)) {
+        case GDK_KEY_c: cmd_copy(false); return true;
+        case GDK_KEY_x: cmd_copy(true); return true;
+        case GDK_KEY_v: cmd_paste(); return true;
+        case GDK_KEY_d: cmd_duplicate(); return true;
+        case GDK_KEY_a: cmd_select_all(); return true;
+        default: break;
+        }
+    }
     if (palette_.get_visible()) {
         if (e->keyval == GDK_KEY_Escape) {
             hide_overlays();
@@ -1597,7 +1715,8 @@ void MainWindow::build_overlays() {
         {{"S", "Split at the playhead"}, {"Del", "Delete clip"}, {"Shift Del", "Delete and close the gap"},
          {"V C", "Select / razor tool"}, {"N", "Snapping on / off"}, {"Alt \u2190 \u2192", "Nudge the clip"},
          {"T", "Add a title"}, {"= - \\", "Zoom in / out / fit"}, {"Ctrl L", "Link / unlink audio"}},
-        {{"Ctrl K", "Search commands"}, {"Ctrl Z", "Undo"}, {"Shift Ctrl Z", "Redo"}, {"Ctrl S", "Save"},
+        {{"Ctrl C X V", "Copy / cut / paste clips"}, {"Ctrl D", "Duplicate"}, {"Ctrl A", "Select all"},
+         {"Ctrl K", "Search commands"}, {"Ctrl Z", "Undo"}, {"Shift Ctrl Z", "Redo"}, {"Ctrl S", "Save"},
          {"Ctrl I", "Import"}, {"Ctrl E", "Export"}, {"?", "This list"}}};
     for (const auto &g : groups) {
         auto *c = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 5));
@@ -1608,7 +1727,8 @@ void MainWindow::build_overlays() {
     shortcuts_.pack_start(*cols, Gtk::PACK_SHRINK);
     shortcuts_.pack_start(*dim_text("On the timeline: drag a clip edge to trim (Shift closes the gap), Alt+drag moves "
                                     "one half of a linked clip, Ctrl+wheel zooms, drag the line in a sound clip to set "
-                                    "its volume. Double-click a divider to reset it."),
+                                    "its volume. Ctrl-click or Shift-click adds clips to the selection; drag on empty space for a box. "
+                                    "Double-click a divider to reset it."),
                           Gtk::PACK_SHRINK);
     window_overlay_.add_overlay(shortcuts_);
 

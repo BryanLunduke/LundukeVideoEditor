@@ -51,9 +51,18 @@ public:
     void undo();
     void redo();
 
-    // Selection: one clip (its linked partner follows it).
+    // Selection: one or more clips (linked partners follow them). The
+    // primary clip (the last one clicked) is the one the inspector shows.
     int selected() const { return selected_; }
+    const std::vector<int> &selection() const { return selection_; }
+    bool is_selected(int clip_id) const;
     void select(int clip_id);
+    // Ctrl-click: add or take away one clip.
+    void toggle_select(int clip_id);
+    // A whole set (Shift-click range, drag box, paste). `primary` 0 = the last.
+    void select_set(const std::vector<int> &ids, int primary = 0);
+    // The clipboard: clips copied or cut with Ctrl+C / Ctrl+X.
+    lve::ClipBundle clipboard;
     lve::Micros playhead() const { return playhead_; }
     void set_playhead(lve::Micros t, bool from_preview = false);
 
@@ -105,7 +114,9 @@ private:
     void on_analyzed();
     std::string autosave_file() const;
 
+    void prune_selection();
     int selected_ = 0;
+    std::vector<int> selection_;
     lve::Micros playhead_ = 0;
     std::string path_;
     std::uint64_t saved_revision_ = 0;

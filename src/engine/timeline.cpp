@@ -806,6 +806,176 @@ std::string Project::validate() const {
     return {};
 }
 
+bool Project::move_many(const std::vector<int> &ids, Micros delta, bool with_link) {
+    std::set<int> all;
+    for (int id : ids) {
+        const Clip *c = clip(id);
+        if (!c)
+            continue;
+        all.insert(id);
+        if (with_link && c->link)
+            all.insert(c->link);
+    }
+    if (all.empty())
+        return false;
+    if (delta == 0)
+        return true;
+    Project tmp = *this;
+    for (int id : all) {
+        if (!tmp.editable(id))
+            return false;
+        Clip *c = tmp.clip(id);
+        c->start += delta;
+        if (c->start < 0)
+            return false;
+    }
+    for (auto &t : tmp.tracks)
+        tmp.sort_track(t);
+    // A clip that now starts right after a different clip keeps no stale
+    // transition from a neighbour it left.
+    for (auto &t : tmp.tracks)
+        for (auto &k : t.clips)
+            if (k.transition > 0 && !tmp.previous_adjacent(k.id))
+                k.transition = 0;
+    if (!tmp.validate().empty())
+        return false;
+    tmp.touch();
+    *this = std::move(tmp);
+    return true;
+}
+
+int Project::remove_many(const std::vector<int> &ids, bool with_link, bool ripple) {
+    // Latest first, so each ripple closes its own gap.
+    std::vector<std::pair<Micros, int>> order;
+    for (int id : ids)
+        if (const Clip *c = clip(id))
+            order.push_back({c->start, id});
+    std::sort(order.begin(), order.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+    int n = 0;
+    for (const auto &o : order) {
+        if (!clip(o.second))
+            continue;  // went with a linked partner
+        if (remove(o.second, with_link, ripple))
+            ++n;
+    }
+    return n;
+}
+
+ClipBundle Project::copy_clips(const std::vector<int> &ids, bool with_link) const {
+    std::set<int> all;
+    for (int id : ids) {
+        const Clip *c = clip(id);
+        if (!c)
+            continue;
+        all.insert(id);
+        if (with_link && c->link)
+            all.insert(c->link);
+    }
+    ClipBundle b;
+    bool first = true;
+    for (const auto &t : tracks)
+        for (const auto &c : t.clips) {
+            if (!all.count(c.id))
+                continue;
+            b.items.push_back({t.id, t.kind, c});
+            b.origin = first ? c.start : std::min(b.origin, c.start);
+            b.end = first ? c.end() : std::max(b.end, c.end());
+            first = false;
+        }
+    return b;
+}
+
+std::string Project::default_track_name(TrackKind kind) const {
+    const std::string base = kind == TrackKind::Audio ? "Audio " : kind == TrackKind::Overlay ? "Titles " : "Video ";
+    return base + std::to_string(count_tracks(kind) + 1);
+}
+
+int Project::add_track_sorted(TrackKind kind, const std::string &name) {
+    if (count_tracks(kind) >= max_tracks(kind))
+        return 0;
+    const int id = add_track(kind, name.empty() ? default_track_name(kind) : name);
+    if (kind == TrackKind::Video) {
+        // Video tracks sit under the overlay tracks.
+        Track tr = tracks.back();
+        tracks.pop_back();
+        std::size_t pos = 0;
+        for (std::size_t i = 0; i < tracks.size(); ++i)
+            if (tracks[i].kind == TrackKind::Video)
+                pos = i + 1;
+        tracks.insert(tracks.begin() + std::ptrdiff_t(pos), tr);
+    }
+    return id;
+}
+
+std::vector<int> Project::paste(const ClipBundle &bundle, Micros at) {
+    if (bundle.empty())
+        return {};
+    Project tmp = *this;
+    const Micros delta = std::max<Micros>(0, at) - bundle.origin;
+    // Group by source track, keeping the project's track order.
+    std::vector<int> groups;
+    for (const auto &it : bundle.items)
+        if (std::find(groups.begin(), groups.end(), it.track) == groups.end())
+            groups.push_back(it.track);
+    std::map<int, int> new_id;  // old clip id -> pasted id
+    std::vector<int> made;
+    for (int g : groups) {
+        std::vector<Clip> clips;
+        TrackKind kind = TrackKind::Video;
+        for (const auto &it : bundle.items)
+            if (it.track == g) {
+                Clip c = it.clip;
+                c.start += delta;
+                clips.push_back(c);
+                kind = it.kind;
+            }
+        auto fits_on = [&](const Track &t) {
+            if (t.locked || t.kind != kind)
+                return false;
+            for (const auto &c : clips)
+                if (!tmp.is_free(t.id, c.start, c.duration()))
+                    return false;
+            return true;
+        };
+        int target = 0;
+        if (const Track *src = tmp.track(g); src && fits_on(*src))
+            target = g;
+        for (std::size_t i = 0; !target && i < tmp.tracks.size(); ++i)
+            if (fits_on(tmp.tracks[i]))
+                target = tmp.tracks[i].id;
+        if (!target)
+            target = tmp.add_track_sorted(kind);
+        if (!target)
+            return {};
+        for (const auto &c : clips) {
+            Clip copy = c;
+            const int old = c.id;
+            const int id = tmp.add_clip(target, copy);
+            if (!id)
+                return {};
+            new_id[old] = id;
+            made.push_back(id);
+        }
+    }
+    for (int id : made) {
+        Clip *c = tmp.clip(id);
+        auto l = new_id.find(c->link);
+        c->link = l != new_id.end() ? l->second : 0;
+        auto pr = new_id.find(c->pair);
+        c->pair = pr != new_id.end() ? pr->second : 0;
+    }
+    for (int id : made) {
+        Clip *c = tmp.clip(id);
+        if (c->transition > 0 && !tmp.previous_adjacent(id))
+            c->transition = 0;
+    }
+    if (!tmp.validate().empty())
+        return {};
+    tmp.touch();
+    *this = std::move(tmp);
+    return made;
+}
+
 std::string format_time(Micros t, double fps) {
     if (t < 0)
         t = 0;

@@ -833,6 +833,22 @@ bool TimelineView::on_draw_canvas(const Cairo::RefPtr<Cairo::Context> &cr) {
         layout->show_in_cairo_context(cr);
     }
 
+    // Drag box.
+    if (drag_ == Drag::Box && drag_started_) {
+        const auto acc = theme::kAccentHi;
+        const double xa = std::min(box_x0_, box_x1_), ya = std::min(box_y0_, box_y1_);
+        const double bw = std::fabs(box_x1_ - box_x0_), bh = std::fabs(box_y1_ - box_y0_);
+        cr->rectangle(std::floor(xa) + 0.5, std::floor(ya) + 0.5, std::round(bw), std::round(bh));
+        cr->set_source_rgba(acc.r, acc.g, acc.b, 0.12);
+        cr->fill_preserve();
+        cr->set_source_rgba(acc.r, acc.g, acc.b, 0.85);
+        cr->set_line_width(1);
+        std::vector<double> dash = {4, 3};
+        cr->set_dash(dash, 0);
+        cr->stroke();
+        cr->unset_dash();
+    }
+
     // Razor hint.
     if (tool_ == Tool::Razor && hover_clip_) {
         const double x = std::floor(x_of(pointer_time_)) + 0.5;
@@ -955,9 +971,8 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
     const double y = r.y + 2, h = r.h - 7;
     const double cw = std::max(2.0, x1 - x0 - 1.5);
     const Rgb base = clip_color(t, c, audio_index);
-    const bool sel = editor_.selected() == c.id;
-    const Clip *selc = p.clip(editor_.selected());
-    const bool partner = selc && selc->link == c.id;
+    const bool sel = editor_.is_selected(c.id);
+    const bool partner = !sel && c.link && editor_.is_selected(c.link);
     const bool offline = !c.path.empty() && !p.media_item(c.path) && !Glib::file_test(c.path, Glib::FILE_TEST_EXISTS);
     const bool text = c.kind == ClipKind::Text;
     const bool audio = t.kind == TrackKind::Audio;
@@ -1317,18 +1332,55 @@ bool TimelineView::on_press(GdkEventButton *e) {
     const int id = clip_at(e->x, int(e->y), &edge);
     if (e->button == 3) {
         if (id) {
-            editor_.select(id);
+            // Keep a multi-selection when right-clicking one of its clips.
+            if (!editor_.is_selected(id))
+                editor_.select(id);
             signal_clip_menu.emit(id, e);
         }
         return true;
     }
     if (e->button != 1)
         return true;
+    const bool ctrl = e->state & GDK_CONTROL_MASK;
+    const bool shift = e->state & GDK_SHIFT_MASK;
     if (!id) {
-        editor_.select(0);
-        // Clicking empty space moves the playhead there, like the ruler.
+        // Clicking empty space moves the playhead there, like the ruler;
+        // dragging draws a selection box.
+        box_before_ = (ctrl || shift) ? editor_.selection() : std::vector<int>{};
+        if (!ctrl && !shift)
+            editor_.select(0);
         signal_seek.emit(editor_.project.frame_floor(pointer_time_));
-        drag_ = Drag::Scrub;
+        drag_ = Drag::Box;
+        box_x0_ = box_x1_ = e->x;
+        box_y0_ = box_y1_ = e->y;
+        drag_x0_ = e->x;
+        drag_y0_ = int(e->y);
+        drag_started_ = false;
+        return true;
+    }
+    if (tool_ == Tool::Select && ctrl) {
+        editor_.toggle_select(id);
+        return true;
+    }
+    if (tool_ == Tool::Select && shift && editor_.selected() && editor_.selected() != id) {
+        // Range: every clip between the primary and this one, on the tracks
+        // between them.
+        const Project &p = editor_.project;
+        const Clip *a = p.clip(editor_.selected());
+        const Clip *b = p.clip(id);
+        const Row *ra = row_of(p.track_of(a->id)->id);
+        const Row *rb = row_of(p.track_of(b->id)->id);
+        const Micros t0 = std::min(a->start, b->start), t1 = std::max(a->end(), b->end());
+        const int y0 = std::min(ra->y, rb->y), y1 = std::max(ra->y, rb->y);
+        std::vector<int> ids = editor_.selection();
+        for (const auto &r : rows_) {
+            if (r.y < y0 || r.y > y1)
+                continue;
+            for (const auto &c : p.track(r.track)->clips)
+                if (c.start < t1 && c.end() > t0)
+                    ids.push_back(c.id);
+        }
+        editor_.select_set(ids, id);
         return true;
     }
     if (tool_ == Tool::Razor) {
@@ -1337,7 +1389,11 @@ bool TimelineView::on_press(GdkEventButton *e) {
         editor_.edit("Split clip", [&](Project &p) { return p.split(id, t, with) != 0; });
         return true;
     }
-    editor_.select(id);
+    const bool group = editor_.is_selected(id) && editor_.selection().size() > 1;
+    if (!group)
+        editor_.select(id);
+    else
+        editor_.select_set(editor_.selection(), id);
     if (!editor_.project.editable(id)) {
         signal_hint.emit("That track is locked.");
         return true;
@@ -1358,6 +1414,11 @@ bool TimelineView::on_press(GdkEventButton *e) {
         drag_ = Drag::TrimOut;
     else
         drag_ = Drag::Move;
+    if (drag_ == Drag::Move && group) {
+        drag_ = Drag::MoveMany;
+        drag_many_ = editor_.selection();
+        return true;
+    }
     // Audio volume line.
     if (drag_ == Drag::Move && t->kind == TrackKind::Audio) {
         const Row *r = row_of(t->id);
@@ -1476,6 +1537,39 @@ void TimelineView::apply_drag(double x, int y, guint state) {
         drag_bubble_ = label;
         break;
     }
+    case Drag::MoveMany: {
+        // The clicked clip leads; the rest keep their distance to it.
+        std::vector<int> excl;
+        for (int id : drag_many_) {
+            excl.push_back(id);
+            if (const Clip *k = drag_base_.clip(id))
+                if (k->link)
+                    excl.push_back(k->link);
+        }
+        Micros start = std::max<Micros>(0, base->start + dt);
+        bool s1 = false, s2 = false;
+        const Micros a = snap(start, excl, &s1);
+        const Micros b = snap(start + base->duration(), excl, &s2);
+        if (s1 && (!s2 || std::llabs(a - start) <= std::llabs(b - start - base->duration()))) {
+            start = a;
+            snap_guide_ = a;
+        } else if (s2) {
+            start = b - base->duration();
+            snap_guide_ = b;
+        }
+        start = tmp.frame_floor(std::max<Micros>(0, start));
+        Micros d = start - base->start;
+        Micros earliest = base->start;
+        for (int id : drag_many_)
+            if (const Clip *k = drag_base_.clip(id))
+                earliest = std::min(earliest, k->start);
+        d = std::max(d, -earliest);
+        ok = tmp.move_many(drag_many_, d, with);
+        std::snprintf(label, sizeof label, "Move %zu clips by %+.2f s", drag_many_.size(), double(d) / kSecond);
+        signal_hint.emit(label);
+        drag_bubble_ = label + 5;
+        break;
+    }
     default:
         break;
     }
@@ -1508,12 +1602,23 @@ bool TimelineView::on_motion(GdkEventMotion *e) {
         signal_seek.emit(editor_.project.frame_floor(t));
         return true;
     }
+    if (drag_ == Drag::Box) {
+        if (!drag_started_ && std::fabs(e->x - drag_x0_) < 4 && std::abs(int(e->y) - drag_y0_) < 4)
+            return true;
+        drag_started_ = true;
+        box_x1_ = e->x;
+        box_y1_ = std::max<double>(kRuler, e->y);
+        update_box_selection(e->state);
+        canvas_.queue_draw();
+        return true;
+    }
     if (drag_ != Drag::None) {
         if (!drag_started_) {
             if (std::fabs(e->x - drag_x0_) < 3 && std::abs(int(e->y) - drag_y0_) < 3)
                 return true;
             drag_started_ = true;
             const char *label = drag_ == Drag::Move      ? "Move clip"
+                                : drag_ == Drag::MoveMany ? "Move clips"
                                 : drag_ == Drag::Volume  ? "Clip volume"
                                 : drag_ == Drag::TrimIn  ? "Trim clip start"
                                                          : "Trim clip end";
@@ -1540,7 +1645,35 @@ bool TimelineView::on_motion(GdkEventMotion *e) {
     return true;
 }
 
+void TimelineView::update_box_selection(guint state) {
+    (void)state;
+    const double xa = std::min(box_x0_, box_x1_), xb = std::max(box_x0_, box_x1_);
+    const double ya = std::min(box_y0_, box_y1_), yb = std::max(box_y0_, box_y1_);
+    std::vector<int> ids = box_before_;
+    const Project &p = editor_.project;
+    for (const auto &r : rows_) {
+        if (r.y + r.h - 5 < ya || r.y + 2 > yb)
+            continue;
+        const Track *t = p.track(r.track);
+        if (!t)
+            continue;
+        for (const auto &c : t->clips)
+            if (x_of(c.start) < xb && x_of(c.end()) > xa)
+                ids.push_back(c.id);
+    }
+    editor_.select_set(ids);
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%zu clip(s) selected", editor_.selection().size());
+    signal_hint.emit(buf);
+}
+
 bool TimelineView::on_release(GdkEventButton *) {
+    if (drag_ == Drag::Box) {
+        drag_ = Drag::None;
+        drag_started_ = false;
+        canvas_.queue_draw();
+        return true;
+    }
     const bool moved = drag_ == Drag::Move && drag_started_;
     if (drag_ != Drag::None && drag_ != Drag::Scrub && drag_started_)
         editor_.end_drag();
@@ -1570,7 +1703,16 @@ bool TimelineView::on_release(GdkEventButton *) {
 }
 
 bool TimelineView::cancel_drag() {
-    if ((drag_ != Drag::Move && drag_ != Drag::TrimIn && drag_ != Drag::TrimOut && drag_ != Drag::Volume) ||
+    if (drag_ == Drag::Box) {
+        // Esc during a drag box: back to the selection before it.
+        drag_ = Drag::None;
+        drag_started_ = false;
+        editor_.select_set(box_before_);
+        canvas_.queue_draw();
+        return true;
+    }
+    if ((drag_ != Drag::Move && drag_ != Drag::MoveMany && drag_ != Drag::TrimIn && drag_ != Drag::TrimOut &&
+         drag_ != Drag::Volume) ||
         !drag_started_)
         return false;
     drag_ = Drag::None;
