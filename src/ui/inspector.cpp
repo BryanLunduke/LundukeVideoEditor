@@ -373,7 +373,7 @@ void Inspector::build_text_tab() {
     auto *lf = Gtk::manage(new Gtk::FlowBox());
     lf->set_selection_mode(Gtk::SELECTION_NONE);
     lf->set_max_children_per_line(3);
-    lf->set_min_children_per_line(3);
+    lf->set_min_children_per_line(2);
     lf->set_homogeneous(true);
     lf->set_column_spacing(6);
     lf->set_row_spacing(6);
@@ -387,7 +387,7 @@ void Inspector::build_text_tab() {
     }
     look->body().pack_start(*lf, Gtk::PACK_SHRINK);
     look->body().pack_start(*cap_label("TEXT COLOUR"), Gtk::PACK_SHRINK);
-    auto *sw = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
+    auto *sw = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
     for (std::uint32_t argb : kSwatches) {
         auto *b = Gtk::manage(new Gtk::Button());
         b->get_style_context()->add_class("swatch");
@@ -471,8 +471,10 @@ void Inspector::build_text_tab() {
     frow->pack_start(*size_, Gtk::PACK_SHRINK);
     frow->pack_start(bold_, Gtk::PACK_SHRINK);
     frow->pack_start(italic_, Gtk::PACK_SHRINK);
-    frow->pack_end(align_, Gtk::PACK_SHRINK);
     fontc->body().pack_start(*frow, Gtk::PACK_SHRINK);
+    // Alignment on its own row so the card fits a narrow panel.
+    align_.set_halign(Gtk::ALIGN_START);
+    fontc->body().pack_start(align_, Gtk::PACK_SHRINK);
     tc.pack_start(*fontc, Gtk::PACK_SHRINK);
 
     // Fine style (collapsed: the looks cover most needs).
@@ -485,16 +487,21 @@ void Inspector::build_text_tab() {
     accent_.set_use_alpha(false);
     outline_w_ = spin(0, 40, 0.5, 1);
     pad_ = spin(0, 200, 1, 0);
+    // Two columns (name, control) so the card fits a narrow panel.
+    outline_.set_halign(Gtk::ALIGN_START);
+    box_color_.set_halign(Gtk::ALIGN_START);
+    accent_.set_halign(Gtk::ALIGN_START);
     g->attach(*row_label("Outline"), 0, 0);
     g->attach(outline_, 1, 0);
-    g->attach(*outline_w_, 2, 0);
-    g->attach(shadow_, 0, 1, 3, 1);
-    g->attach(box_, 0, 2);
-    g->attach(box_color_, 1, 2);
-    g->attach(accent_on_, 0, 3);
-    g->attach(accent_, 1, 3);
-    g->attach(*row_label("Padding"), 0, 4);
-    g->attach(*pad_, 1, 4);
+    g->attach(*row_label("Outline width"), 0, 1);
+    g->attach(*outline_w_, 1, 1);
+    g->attach(shadow_, 0, 2, 2, 1);
+    g->attach(box_, 0, 3);
+    g->attach(box_color_, 1, 3);
+    g->attach(accent_on_, 0, 4);
+    g->attach(accent_, 1, 4);
+    g->attach(*row_label("Padding"), 0, 5);
+    g->attach(*pad_, 1, 5);
     style->body().pack_start(*g, Gtk::PACK_SHRINK);
     style->set_expanded(false);
     outline_.signal_color_set().connect([this] {
