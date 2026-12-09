@@ -1398,6 +1398,15 @@ void MainWindow::clip_menu(int clip, GdkEventButton *e) {
 
 bool MainWindow::on_key_press_event(GdkEventKey *e) {
     const guint mods = e->state & (GDK_CONTROL_MASK | GDK_SHIFT_MASK | GDK_MOD1_MASK);
+    // Esc during a drag puts everything back as it was before the drag.
+    // Otherwise Esc is Select None (below).
+    if (!mods && e->keyval == GDK_KEY_Escape && editor_.dragging()) {
+        timeline_->cancel_drag();
+        preview_->cancel_drag();
+        editor_.cancel_drag();
+        hint("Drag cancelled");
+        return true;
+    }
     // Typing in a text field gets every key that has no Ctrl.
     if (is_text_widget(get_focus()) && !(mods & GDK_CONTROL_MASK))
         return Gtk::ApplicationWindow::on_key_press_event(e);

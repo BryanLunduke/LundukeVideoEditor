@@ -134,8 +134,15 @@ void Inspector::bind_drag(Gtk::Range &r, const std::string &label) {
         false);
     r.signal_button_release_event().connect(
         [this](GdkEventButton *) {
-            if (editor_.dragging())
-                editor_.end_drag();
+            const bool cancelled = editor_.drag_cancelled();
+            editor_.end_drag();
+            if (cancelled) {
+                // GtkRange already moved its value to the pointer on this
+                // release; put it back from the (restored) project.
+                syncing_ = true;
+                sync();
+                syncing_ = false;
+            }
             return false;
         },
         false);

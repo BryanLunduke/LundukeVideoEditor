@@ -120,6 +120,16 @@ test_history = executable(
 )
 test('history', test_history)
 
+# Esc during a drag: back to the state before the drag, no undo step.
+test_drag_cancel = executable(
+  'test_drag_cancel',
+  files('tests/test_drag_cancel.cpp', 'src/editor.cpp'),
+  dependencies: [gtkmm_dep, engine_dep],
+  install: false,
+)
+test('drag_cancel', test_drag_cancel)
+
+
 test_project_io = executable(
   'test_project_io',
   files('tests/test_project_io.cpp'),

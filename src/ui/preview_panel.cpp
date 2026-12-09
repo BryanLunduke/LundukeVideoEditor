@@ -783,6 +783,17 @@ bool PreviewPanel::on_release(GdkEventButton *) {
         dragging_ = false;
         editor_.end_drag();
         handles_.queue_draw();
+    } else {
+        editor_.end_drag();  // after Esc cancelled it
     }
+    return true;
+}
+
+bool PreviewPanel::cancel_drag() {
+    if (!dragging_)
+        return false;
+    dragging_ = false;
+    guide_x_ = guide_y_ = false;
+    handles_.queue_draw();
     return true;
 }

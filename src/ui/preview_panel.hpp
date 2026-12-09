@@ -19,6 +19,8 @@
 class PreviewPanel : public Gtk::Box {
 public:
     explicit PreviewPanel(Editor &editor);
+    // Esc: drop a move or resize on the picture (the caller puts the project back).
+    bool cancel_drag();
     ~PreviewPanel() override;
 
     lve::PreviewEngine &engine() { return *engine_; }

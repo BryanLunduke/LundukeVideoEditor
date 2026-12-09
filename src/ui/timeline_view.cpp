@@ -483,8 +483,12 @@ void TimelineView::rebuild_headers() {
                 },
                 false);
             hw.volume->signal_button_release_event().connect(
-                [this](GdkEventButton *) {
+                [this, tid, s = hw.volume](GdkEventButton *) {
+                    const bool cancelled = editor_.drag_cancelled();
                     editor_.end_drag();
+                    if (cancelled)
+                        if (const Track *t = editor_.project.track(tid))
+                            s->set_value(t->volume);
                     return false;
                 },
                 false);
@@ -531,7 +535,7 @@ void TimelineView::sync_headers() {
         }
         if (hw.solo)
             hw.solo->set_active(t->solo);
-        if (hw.volume && !editor_.dragging())
+        if (hw.volume && !editor_.dragging() && !editor_.drag_cancelled())
             hw.volume->set_value(t->volume);
     }
     syncing_ = false;
@@ -1530,6 +1534,22 @@ bool TimelineView::on_release(GdkEventButton *) {
     drag_orig_start_ = -1;
     drag_bubble_.clear();
     snap_guide_ = -1;
+    // The pointer gesture is over, also after Esc cancelled it.
+    editor_.end_drag();
+    canvas_.queue_draw();
+    return true;
+}
+
+bool TimelineView::cancel_drag() {
+    if ((drag_ != Drag::Move && drag_ != Drag::TrimIn && drag_ != Drag::TrimOut && drag_ != Drag::Volume) ||
+        !drag_started_)
+        return false;
+    drag_ = Drag::None;
+    drag_started_ = false;
+    drag_orig_start_ = -1;
+    drag_bubble_.clear();
+    snap_guide_ = -1;
+    snap_label_.clear();
     canvas_.queue_draw();
     return true;
 }

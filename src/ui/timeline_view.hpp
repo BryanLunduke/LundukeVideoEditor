@@ -37,6 +37,9 @@ public:
     // Time under the pointer last seen (for drops and menus).
     lve::Micros pointer_time() const { return pointer_time_; }
     void refresh();  // redraw (thumbnails or waveforms changed)
+    // Esc: drop a clip move, trim or volume drag in progress (the caller
+    // puts the project back). True if there was one.
+    bool cancel_drag();
 
     sigc::signal<void(lve::Micros)> signal_seek;  // the user moved the playhead
     sigc::signal<void(int, GdkEventButton *)> signal_clip_menu;
