@@ -83,7 +83,7 @@ Inspector::Inspector(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8), e
     // sync() shows and hides these; keep the window's show_all() off them.
     for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{
              &clip_empty_, &clip_head_, &clip_info_, &size_card_, &fit_seg_, &xf_grid_, &sound_card_, &volume_, &link_row_,
-             &start_card_, &text_empty_, &text_controls_}) {
+             &start_card_, &text_empty_, &text_controls_, &speed_card_, &anim_card_}) {
         w->show_all();
         w->set_no_show_all(true);
     }
@@ -902,7 +902,7 @@ void Inspector::sync() {
     const bool any = c != nullptr;
     const bool locked = t && t->locked;
     clip_empty_.set_visible(!any);
-    for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{&clip_head_, &size_card_, &sound_card_, &start_card_})
+    for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{&clip_head_, &size_card_, &sound_card_, &start_card_, &speed_card_, &anim_card_})
         w->set_visible(any);
     if (any) {
         const bool audio = t->kind == TrackKind::Audio;
