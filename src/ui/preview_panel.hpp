@@ -39,6 +39,12 @@ public:
     std::string quality() const { return quality_.active(); }
     void set_compare(bool on);
     void set_safe_area(bool on);
+    // PW3: zebras / false colour on the picture shown ("off", "zebra",
+    // "false"); display only, never exported.
+    void set_exposure_overlay(const std::string &mode, double zebra_ire = 95);
+    std::string exposure_overlay() const { return overlay_mode_; }
+    // Each new preview picture, before overlays (the scopes).
+    std::function<void(const AVFrame *)> on_picture;
 
     // Start screen (empty project): "import", "open", "sample", "recent:<path>".
     sigc::signal<void(std::string)> signal_start;
@@ -57,6 +63,9 @@ public:
     std::function<void()> on_seek_shown, on_edit_shown;
 
 private:
+    std::string overlay_mode_ = "off";
+    double zebra_ire_ = 95;
+    int zebra_phase_ = 0;
     struct Box {
         double x = 0, y = 0, w = 0, h = 0;
     };

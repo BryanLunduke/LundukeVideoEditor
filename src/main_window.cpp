@@ -413,6 +413,13 @@ void MainWindow::build_actions() {
     add_action("quality-half", [this] { preview_->set_quality("half"); });
     add_action("quality-quarter", [this] { preview_->set_quality("quarter"); });
     add_action("fullscreen", [this] { cmd_fullscreen(); });
+    add_action("scopes", [this] { cmd_scopes(); });
+    add_action("zebras", [this] {
+        preview_->set_exposure_overlay(preview_->exposure_overlay() == "zebra" ? "off" : "zebra");
+    });
+    add_action("false-colour", [this] {
+        preview_->set_exposure_overlay(preview_->exposure_overlay() == "false" ? "off" : "false");
+    });
     add_action("shortcuts", [this] { cmd_shortcuts(); });
     add_action("about", [this] { cmd_about(); });
     add_action("play", [this] { preview_->toggle_play(); });
@@ -592,6 +599,10 @@ void MainWindow::build_menu() {
     check(*view, "_Snapping", "snapping");
     check(*view, "Safe _Area Guide", "safe-area");
     sep(*view);
+    item(*view, "S_copes and Loudness…", "scopes", "<Primary><Shift>u");
+    item(*view, "_Zebras (95 IRE)", "zebras");
+    item(*view, "False _Colour", "false-colour");
+    sep(*view);
     item(*view, "_Focus Mode (preview and timeline)", "focus-mode", "Tab");
     item(*view, "Full_screen Preview", "fullscreen", "F11");
 
@@ -600,6 +611,22 @@ void MainWindow::build_menu() {
     item(*help, "_Keyboard Shortcuts", "shortcuts", "question");
     item(*help, "Quick _Tour", "tour");
     item(*help, "_About", "about", "F1");
+}
+
+void MainWindow::cmd_scopes() {
+    if (!scopes_) {
+        scopes_ = std::make_unique<ScopesWindow>(*this);
+        scopes_->loudness_source = [this] { return preview_->engine().loudness(); };
+        scopes_->on_reset_loudness = [this] { preview_->engine().reset_loudness(); };
+        scopes_->signal_overlay.connect(
+            [this](const std::string &mode, double ire) { preview_->set_exposure_overlay(mode, ire); });
+        preview_->on_picture = [this](const AVFrame *f) {
+            if (scopes_)
+                scopes_->show_picture(f);
+        };
+    }
+    scopes_->present();
+    preview_->engine().refresh();  // a picture for the scopes straight away
 }
 
 void MainWindow::build_toolbar() {

@@ -8,6 +8,7 @@
 #include "editor.hpp"
 #include "preview/recorder.hpp"
 #include "ui/export_dialog.hpp"
+#include "ui/scopes_window.hpp"
 #include "ui/inspector.hpp"
 #include "ui/media_bin.hpp"
 #include "ui/preview_panel.hpp"
@@ -172,6 +173,8 @@ private:
     Gtk::Menu recent_menu_;
     Gtk::Menu context_menu_;
     std::unique_ptr<ExportDialog> export_;
+    std::unique_ptr<ScopesWindow> scopes_;
+    void cmd_scopes();
     std::unique_ptr<Gtk::Window> fullscreen_;
     sigc::connection autosave_, status_timer_;
     bool syncing_zoom_ = false;

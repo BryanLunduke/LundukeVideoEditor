@@ -52,6 +52,7 @@ engine_lib = static_library(
     'src/engine/colour.cpp',
     'src/engine/grade.cpp',
     'src/engine/loudness.cpp',
+    'src/engine/scopes.cpp',
   ),
   dependencies: [av_deps, pangocairo_dep, glib_dep, thread_dep],
 )
@@ -92,6 +93,7 @@ lunduke_video_editor = executable(
     'src/ui/inspector.cpp',
     'src/ui/preview_panel.cpp',
     'src/ui/export_dialog.cpp',
+    'src/ui/scopes_window.cpp',
     'src/ui/theme.cpp',
     'src/ui/glyphs.cpp',
     'src/ui/widgets.cpp',
@@ -304,6 +306,15 @@ test_loudness = executable(
   install: false,
 )
 test('loudness', test_loudness, timeout: 300)
+
+# PW3: scopes and exposure overlays.
+test_scopes = executable(
+  'test_scopes',
+  files('tests/test_scopes.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('scopes', test_scopes, timeout: 60)
 
 test_export = executable(
   'test_export',

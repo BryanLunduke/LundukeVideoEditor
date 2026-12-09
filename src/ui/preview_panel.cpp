@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "preview_panel.hpp"
 
+#include "../engine/scopes.hpp"
+
 #include "../engine/compositor.hpp"
 #include "../engine/media.hpp"
 #include "../engine/overlay_render.hpp"
@@ -382,12 +384,28 @@ void PreviewPanel::set_safe_area(bool on) {
     handles_.queue_draw();
 }
 
+void PreviewPanel::set_exposure_overlay(const std::string &mode, double zebra_ire) {
+    if (mode == overlay_mode_ && zebra_ire == zebra_ire_)
+        return;
+    overlay_mode_ = mode;
+    zebra_ire_ = zebra_ire;
+    engine_->refresh();  // show the current frame again, with or without
+}
+
 void PreviewPanel::on_frame() {
     PreviewFrame f = engine_->take();
     if (!f.frame)
         return;
     if (engine_->playing())
         editor_.set_playhead(f.time, true);
+    if (on_picture)
+        on_picture(f.frame.get());
+    if (overlay_mode_ != "off" && f.frame->format == AV_PIX_FMT_RGBA && av_frame_make_writable(f.frame.get()) >= 0) {
+        if (overlay_mode_ == "zebra")
+            lve::apply_zebra(f.frame.get(), zebra_ire_, engine_->playing() ? (zebra_phase_ += 2) : 0);
+        else
+            lve::apply_false_colour(f.frame.get());
+    }
     area_.show_frame(std::move(f.frame));
     if (f.seek_id && f.seek_id == shown_seek_)
         shown_seek_ = ~0ull;  // mark: shown at the next draw
