@@ -377,7 +377,7 @@ void MainWindow::build_actions() {
     add_action("export", [this] { cmd_export(); });
     add_action("project-settings", [this] { cmd_project_settings(); });
     add_action("quit", [this] {
-        if (confirm_discard()) {
+        if (confirm_quit()) {
             closing_ = true;
             editor_.remove_autosave();
             hide();
@@ -1058,6 +1058,30 @@ void MainWindow::rebuild_recent() {
 
 // ---------------------------------------------------------------- files
 
+// Quitting: an export still running is asked about first (review-1 B1),
+// then unsaved changes.
+bool MainWindow::confirm_quit() {
+    if (export_ && export_->running()) {
+        Gtk::MessageDialog d(*this, "An export is still running", false, Gtk::MESSAGE_WARNING, Gtk::BUTTONS_NONE,
+                             true);
+        d.set_secondary_text("Quitting now cancels it, and the unfinished file is deleted.");
+        d.add_button("Quit When _Finished", 1);
+        d.add_button("_Cancel Export and Quit", 2)->get_style_context()->add_class("destructive-action");
+        d.add_button("_Keep Exporting", Gtk::RESPONSE_CANCEL)->get_style_context()->add_class("suggested-action");
+        d.set_default_response(Gtk::RESPONSE_CANCEL);
+        const int r = d.run();
+        d.hide();
+        if (r == 1) {
+            quit_when_exported_ = true;
+            toast("Lunduke Video Editor will quit when the export finishes");
+            return false;
+        }
+        if (r != 2)
+            return false;
+    }
+    return confirm_discard();
+}
+
 bool MainWindow::confirm_discard() {
     if (!editor_.dirty() || (editor_.project.duration() == 0 && editor_.project.media.empty() && editor_.path().empty()))
         return true;
@@ -1280,6 +1304,18 @@ void MainWindow::cmd_export() {
     });
     export_->signal_finished.connect([this](bool ok, std::string path) {
         export_chip_.hide();
+        if (quit_when_exported_) {
+            quit_when_exported_ = false;
+            if (ok) {
+                Glib::signal_idle().connect_once([this] {
+                    if (confirm_quit()) {
+                        closing_ = true;
+                        editor_.remove_autosave();
+                        hide();
+                    }
+                });
+            }
+        }
         // Finished while hidden: nothing will show it again, so let it go.
         Glib::signal_idle().connect_once([this] {
             if (export_ && !export_->get_visible() && !export_->running())
@@ -1512,11 +1548,11 @@ bool MainWindow::autosave_tick() {
 }
 
 bool MainWindow::on_delete_event(GdkEventAny *) {
-    if (fullscreen_) {
+    // Closing the window in fullscreen leaves fullscreen and carries on
+    // closing (review-1 B9); it used to only leave fullscreen.
+    if (fullscreen_)
         cmd_fullscreen();
-        return true;
-    }
-    if (!opt_.bench_out.empty() || confirm_discard()) {
+    if (!opt_.bench_out.empty() || confirm_quit()) {
         closing_ = true;
         editor_.remove_autosave();
         return false;

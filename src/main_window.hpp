@@ -71,7 +71,9 @@ private:
     void rebuild_recent();
 
     // Commands.
-    bool confirm_discard();  // false: the user cancelled
+    bool confirm_discard();
+    bool confirm_quit();  // export running, then unsaved changes
+    bool quit_when_exported_ = false;  // false: the user cancelled
     void cmd_new();
     void cmd_open();
     bool cmd_save();
