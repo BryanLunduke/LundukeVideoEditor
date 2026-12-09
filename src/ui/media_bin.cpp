@@ -402,6 +402,17 @@ void MediaBin::build_titles() {
         l->set_xalign(0);
         l->get_style_context()->add_class("tile-name");
         box->pack_start(*l, Gtk::PACK_SHRINK);
+        static const std::map<std::string, std::string> kAbout = {{"Lower third", "Name and role, bottom left"},
+                                                                 {"Title card", "Big centred title"},
+                                                                 {"Caption", "One line, bottom centre"},
+                                                                 {"End slate", "Thanks and a link"}};
+        auto ab = kAbout.find(name);
+        auto *d = Gtk::manage(new Gtk::Label(ab != kAbout.end() ? ab->second : ""));
+        d->set_xalign(0);
+        d->set_ellipsize(Pango::ELLIPSIZE_END);
+        d->get_style_context()->add_class("dim-label");
+        d->get_style_context()->add_class("tile-meta");
+        box->pack_start(*d, Gtk::PACK_SHRINK);
         ev->add(*box);
         make_draggable(*ev, "title:" + name);
         ev->signal_button_press_event().connect([this, name](GdkEventButton *e) {

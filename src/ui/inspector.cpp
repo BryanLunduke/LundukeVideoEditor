@@ -80,7 +80,7 @@ Inspector::Inspector(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8), e
     stack_.property_visible_child_name().signal_changed().connect([this] { sync_gallery(); });
     // sync() shows and hides these; keep the window's show_all() off them.
     for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{
-             &clip_empty_, &clip_head_, &clip_info_, &size_card_, &fit_seg_, &xf_grid_, &sound_card_, &link_row_,
+             &clip_empty_, &clip_head_, &clip_info_, &size_card_, &fit_seg_, &xf_grid_, &sound_card_, &volume_, &link_row_,
              &start_card_, &text_empty_, &text_controls_}) {
         w->show_all();
         w->set_no_show_all(true);
@@ -709,19 +709,17 @@ void Inspector::sync() {
         opacity_.set_value(c->xf.opacity * 100);
 
         // Sound: audio clips, and video clips' linked audio is its own clip.
-        sound_card_.set_visible(audio);
-        volume_.set_value(c->volume * 100);
         const bool can_link = c->link != 0 || (c->pair && p.clip(c->pair));
+        // Audio clips: volume and link. Video with sound: just the link line.
+        sound_card_.set_visible(audio || (c->kind == ClipKind::Media && can_link));
+        volume_.set_visible(audio);
+        volume_.set_value(c->volume * 100);
         link_row_.set_visible(c->kind == ClipKind::Media && can_link);
         link_note_.set_text(c->link ? "Moves and trims with its video" : "Not linked: moves on its own");
         glyph::set_button_glyph(*link_btn_, c->link ? "unlink" : "link");
         for (auto *ch : static_cast<Gtk::Box *>(link_btn_->get_child())->get_children())
             if (auto *l = dynamic_cast<Gtk::Label *>(ch))
                 l->set_text(c->link ? "Unlink" : "Link");
-        if (!audio && c->link) {
-            // A linked video: show its audio's volume here too.
-            sound_card_.set_visible(false);
-        }
 
         const Clip *prev = p.previous_adjacent(id);
         start_card_.set_sensitive(prev != nullptr && !locked);

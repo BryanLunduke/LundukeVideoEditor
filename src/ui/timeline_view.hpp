@@ -149,6 +149,8 @@ private:
     int marker_index_ = -1;
     std::vector<std::pair<double, double>> marker_flags_;  // x, width of each drawn flag
 
+    Glib::RefPtr<Gtk::GestureZoom> pinch_;  // touchpad pinch zooms like Ctrl+scroll
+    double pinch_base_ = 0;
     std::map<std::string, std::pair<Glib::RefPtr<Gdk::Pixbuf>, lve::ThumbStrip>> thumbs_;
     std::map<std::string, std::shared_ptr<const std::vector<std::uint8_t>>> peaks_;
     sigc::connection playhead_conn_, changed_conn_, media_conn_, selection_conn_;

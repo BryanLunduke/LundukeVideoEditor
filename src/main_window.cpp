@@ -89,6 +89,8 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     timeline_box_.pack_start(timeline_bar_, Gtk::PACK_SHRINK);
     timeline_box_.pack_start(*timeline_, Gtk::PACK_EXPAND_WIDGET);
     timeline_box_.set_size_request(-1, 220);
+    for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{bin_.get(), preview_.get(), inspector_.get(), &timeline_box_})
+        w->get_style_context()->add_class("lve-panel");
     vertical_.pack1(top_left_, true, false);
     vertical_.pack2(timeline_box_, true, false);
     root_.pack_start(vertical_, Gtk::PACK_EXPAND_WIDGET);
@@ -1738,8 +1740,10 @@ void MainWindow::show_tour(int step) {
     };
     static const Step steps[] = {
         {"Bring in your clips", "Click Import (or drop files on the media bin). Video, music and pictures all work."},
-        {"Build the story", "Drag clips onto the timeline. Press S to split at the playhead, drag edges to trim, and "
-                            "drop a transition from the bin onto a cut."},
+        {"Put them on the timeline", "Drag clips from the bin onto the timeline, or double-click one to add it at "
+                                     "the playhead. Clips snap to cuts and markers."},
+        {"Trim and split", "Drag a clip's edge to trim it. Press S to split at the playhead. Drop a transition from "
+                           "the bin onto a cut between two clips."},
         {"Share it", "When it looks right, press Export. Pick a preset; the editor stays usable while it renders. "
                      "Press ? any time for shortcuts, or Ctrl+K to search commands."},
     };

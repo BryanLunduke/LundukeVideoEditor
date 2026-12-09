@@ -118,6 +118,16 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
     pack_start(vscroll_, Gtk::PACK_EXPAND_WIDGET);
     pack_start(hbar_, Gtk::PACK_SHRINK);
 
+    // Pinch to zoom around the middle of the pinch.
+    pinch_ = Gtk::GestureZoom::create(canvas_);
+    pinch_->signal_begin().connect([this](GdkEventSequence *) { pinch_base_ = pps_; });
+    pinch_->signal_scale_changed().connect([this](double scale) {
+        double cx = 0, cy = 0;
+        if (!pinch_->get_bounding_box_center(cx, cy))
+            cx = canvas_.get_allocated_width() / 2.0;
+        set_zoom(pinch_base_ * scale, double(time_at(cx)) / kSecond, false);
+    });
+
     // Rename a marker: click its flag.
     marker_entry_.set_width_chars(18);
     marker_entry_.set_margin_start(6);
