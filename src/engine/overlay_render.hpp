@@ -14,5 +14,8 @@ namespace lve {
 FramePtr render_text(const TextStyle &style, double scale);
 // The size render_text would make, without drawing.
 void text_size(const TextStyle &style, double scale, int &w, int &h);
+// How a caption clip draws: the track's caption style with the clip's
+// words, centred near the bottom (or top) of the frame.
+Clip caption_view(const Project &project, const Track &track, const Clip &clip);
 
 }  // namespace lve

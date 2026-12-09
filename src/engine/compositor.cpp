@@ -68,7 +68,7 @@ Placement place_picture(const Project &p, const Clip &c, int sw, int sh, AVRatio
     const double da = std::max(1e-3, double(sw) * sa / std::max(1, sh));
     if (c.fit) {
         int w = cw, h = even(cw / da);
-        if (h > ch) {
+        if (c.fill ? h < ch : h > ch) {
             h = ch;
             w = even(ch * da);
         }
@@ -112,8 +112,10 @@ Compositor::~Compositor() {
 
 VideoSource &Compositor::source(const Clip &clip) {
     auto it = sources_.find(clip.id);
-    if (it != sources_.end())
+    if (it != sources_.end() && source_paths_[clip.id] == clip.path)
         return *it->second;
+    if (it != sources_.end())
+        sources_.erase(it);  // relinked to another file
     std::string path = clip.path;
     if (opt_.proxy_for) {
         const std::string proxy = opt_.proxy_for(clip.path);
@@ -133,6 +135,7 @@ VideoSource &Compositor::source(const Clip &clip) {
     }
     VideoSource &ref = *src;
     sources_[clip.id] = std::move(src);
+    source_paths_[clip.id] = clip.path;
     return ref;
 }
 
@@ -145,7 +148,7 @@ const AVFrame *Compositor::still(const Clip &clip) {
         std::snprintf(buf, sizeof buf, "T|%.4f|%.3f|%d%d%d|%08x%08x%.2f%d%d%08x%08x%d|", opt_.scale * clip.xf.scale,
                       s.size, s.bold, s.italic, s.align, s.color, s.outline, s.outline_width, s.shadow, s.box,
                       s.box_color, s.accent, s.padding);
-        key = buf + s.font + "|" + s.text;
+        key = buf + s.font + "|" + std::to_string(s.even_lines) + std::to_string(s.wrap) + "|" + s.text;
     } else {
         auto it = image_sizes_.find(clip.path);
         if (it == image_sizes_.end()) {
@@ -175,8 +178,11 @@ std::vector<Layer> Compositor::usable(const std::vector<Layer> &layers) {
     std::vector<Layer> out;
     for (const auto &l : layers) {
         const Clip &c = *l.clip;
-        if (offline_clips_.count(c.id))
-            continue;
+        if (auto off = offline_clips_.find(c.id); off != offline_clips_.end()) {
+            if (off->second == c.path)
+                continue;
+            offline_clips_.erase(off);
+        }
         try {
             if (c.kind == ClipKind::Media)
                 source(c);
@@ -184,7 +190,7 @@ std::vector<Layer> Compositor::usable(const std::vector<Layer> &layers) {
                 still(c);
             out.push_back(l);
         } catch (const std::exception &e) {
-            offline_clips_.insert(c.id);
+            offline_clips_[c.id] = c.path;
             if (!c.path.empty() && offline_paths_.insert(c.path).second)
                 std::fprintf(stderr, "lunduke-video-editor: media offline: %s (%s)\n", c.path.c_str(), e.what());
         }
@@ -217,7 +223,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
     std::string desc;
     char buf[640];
     const Clip *base = layers.empty() ? nullptr : layers.front().clip;
-    const bool media_base = base && base->kind == ClipKind::Media && base->fit && !rotated(*base) &&
+    const bool media_base = base && base->kind == ClipKind::Media && base->fit && !rotated(*base) && !base->moves() &&
                             (layers.front().outgoing || !project_.needs_alpha(*base));
     if (!media_base) {
         LayerInput bg;
@@ -313,7 +319,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             ++b;
             continue;
         }
-        const Clip &c = *project_.clip(in.clip);
+        const Clip &c = clip_of(in.clip);
         const AVRational sar{in.x, in.y};
         std::snprintf(buf, sizeof buf,
                       "buffer@in%zu=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d[s%zu];", i, in.w,
@@ -334,6 +340,18 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             parts.push_back(buf);
         }
         Placement pl;
+        const double zoom = in.outgoing ? 1.0 : zoom_of(c);
+        // Zoom keyframes scale the placed picture about its centre.
+        auto zoomed = [&](Placement &q) {
+            if (zoom == 1.0)
+                return false;
+            const int w = std::max(2, even(q.w * zoom)), h = std::max(2, even(q.h * zoom));
+            q.x -= (w - q.w) / 2;
+            q.y -= (h - q.h) / 2;
+            q.w = w;
+            q.h = h;
+            return true;
+        };
         if (in.still) {
             // Stills are drawn at their final size already.
             pl.w = sw;
@@ -345,10 +363,32 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
                 pl.x = int(std::lround(c.xf.x * opt_.scale)) + crop_x;
                 pl.y = int(std::lround(c.xf.y * opt_.scale)) + crop_y;
             }
+            if (zoomed(pl)) {
+                std::snprintf(buf, sizeof buf, "scale=%d:%d", pl.w, pl.h);
+                parts.push_back(buf);
+            }
         } else {
             pl = place_picture(project_, c, sw, sh, sar, opt_.scale, true);
+            zoomed(pl);
             std::snprintf(buf, sizeof buf, "scale=%d:%d,setsar=1", pl.w, pl.h);
             parts.push_back(buf);
+            // A picture that spills past the frame (Fill, or a big custom
+            // size) is cut to what shows, so the overlay and padding never
+            // reach outside the frame. Not one that moves: the overlay
+            // brings the hidden part in as it goes.
+            if (!rotated(c) && !c.has_keys("x") && !c.has_keys("y") &&
+                (pl.x < 0 || pl.y < 0 || pl.x + pl.w > cw_ || pl.y + pl.h > ch_)) {
+                const int vx = std::max(0, -pl.x) & ~1, vy = std::max(0, -pl.y) & ~1;
+                const int vw = (std::min(pl.w, cw_ - pl.x) - vx) & ~1, vh = (std::min(pl.h, ch_ - pl.y) - vy) & ~1;
+                if (vw >= 2 && vh >= 2) {
+                    std::snprintf(buf, sizeof buf, "crop=%d:%d:%d:%d", vw, vh, vx, vy);
+                    parts.push_back(buf);
+                    pl.x += vx;
+                    pl.y += vy;
+                    pl.w = vw;
+                    pl.h = vh;
+                }
+            }
         }
         std::vector<std::string> fx;
         if (opt_.effects)
@@ -454,10 +494,20 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
     return g;
 }
 
+double Compositor::zoom_of(const Clip &c) const {
+    if (!c.has_keys("scale"))
+        return 1.0;
+    const double z = std::clamp(c.key_value("scale", now_, 1.0), 0.05, 10.0);
+    return std::round(z * 500) / 500;
+}
+
 Compositor::Graph *Compositor::graph_for(const std::vector<Layer> &layers) {
     std::string key = std::to_string(project_.revision());
-    for (const auto &l : layers)
+    for (const auto &l : layers) {
         key += "|" + std::to_string(l.clip->id) + (l.outgoing ? "o" : "");
+        if (l.clip->has_keys("scale"))
+            key += "z" + std::to_string(std::lround(zoom_of(*l.clip) * 500));
+    }
     for (auto it = graphs_.begin(); it != graphs_.end(); ++it) {
         if ((*it)->key == key) {
             graphs_.splice(graphs_.begin(), graphs_, it);
@@ -492,11 +542,31 @@ Compositor::Graph *Compositor::graph_for(const std::vector<Layer> &layers) {
     return graphs_.front().get();
 }
 
-std::string Compositor::describe(Micros t) { return graph_for(usable(project_.layers_at(t)))->text; }
+std::string Compositor::describe(Micros t) {
+    now_ = t;
+    return graph_for(usable(with_views(project_.layers_at(t))))->text;
+}
+
+const Clip &Compositor::clip_of(int id) const {
+    auto it = views_.find(id);
+    return it != views_.end() ? it->second : *project_.clip(id);
+}
+
+std::vector<Layer> Compositor::with_views(std::vector<Layer> layers) {
+    views_.clear();  // only this frame's layers point at views
+    for (auto &l : layers)
+        if (l.track && l.track->captions && l.clip->kind == ClipKind::Text) {
+            Clip &v = views_[l.clip->id];
+            v = caption_view(project_, *l.track, *l.clip);
+            l.clip = &v;
+        }
+    return layers;
+}
 
 FramePtr Compositor::render(Micros t) {
     times_ = RenderTimes{};
-    const auto layers = usable(project_.layers_at(t));
+    now_ = t;
+    const auto layers = usable(with_views(project_.layers_at(t)));
     Graph *g = nullptr;
     try {
         g = graph_for(layers);
@@ -552,12 +622,12 @@ FramePtr Compositor::render(Micros t) {
                 }
             }
             f = in.solid.get();
-            const Clip *inc = project_.clip(in.dip_for);
+            const Clip *inc = &clip_of(in.dip_for);
             fill_alpha(inc ? int(std::lround(project_.dip_alpha(*inc, t) * 255)) : 0, 1.0);
         } else if (in.clip == 0) {
             f = black_.get();
         } else {
-            const Clip &c = *project_.clip(in.clip);
+            const Clip &c = clip_of(in.clip);
             if (in.still) {
                 try {
                     f = still(c);
@@ -675,7 +745,8 @@ void Compositor::evict(Micros t) {
                 for (const auto &k : tr->clips)
                     if (k.transition > 0 && std::llabs(k.start - c->end()) <= project_.frame_time(1))
                         tail = k.transition;
-        const bool near = c && c->start - opt_.keep_window <= t && t <= c->end() + opt_.keep_window + tail;
+        const Micros lead = c ? project_.transition_lead(*c) : 0;
+        const bool near = c && c->start - opt_.keep_window - lead <= t && t <= c->end() + opt_.keep_window + tail;
         if (near) {
             ++it;
             continue;

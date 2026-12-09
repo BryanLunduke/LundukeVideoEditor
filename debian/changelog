@@ -1,3 +1,28 @@
+lunduke-video-editor (0.3.0~feat-1) UNRELEASED; urgency=medium
+
+  * Features round 1 (dev/test build):
+    - Copy, cut, paste and duplicate clips (Ctrl+C/X/V/D), and select
+      several clips with Ctrl/Shift-click, a rubber band or Ctrl+A.
+    - Clip speed from 0.25x to 4x with the pitch kept, and freeze frames.
+    - Phone videos follow their camera rotation; "Fill the frame" now
+      really fills it (crop) instead of fitting.
+    - Locate missing media when a project opens; remove items from the
+      media bin.
+    - Fade handles on clip corners and volume points on the volume line.
+    - Keyframes for opacity, position, scale and volume (Animate card).
+    - Captions: import and export SRT, edit, style and burn in.
+    - Record a voice-over from the microphone (Ctrl+R).
+  * Fixes:
+    - Transitions no longer freeze and go silent when the outgoing clip is
+      trimmed to the end of its file.
+    - One volume control for clips (0 to 400 %); old Volume effects are
+      folded into it when a project opens.
+  * Projects that use speed, freeze frames, keyframes or captions are
+    saved as format 2; others are still saved as format 1. Old v0.1 and
+    v0.2 projects open.
+
+ -- Bryan Lunduke <bryanlunduke@gmail.com>  Wed, 09 Dec 2026 09:44:44 -0600
+
 lunduke-video-editor (0.2.0~ui-1) UNRELEASED; urgency=medium
 
   * UI polish round (dev/test build):

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lve version="1" width="1920" height="1080" fps="30/1" rate="48000" next-id="16" in="-1" out="-1">
+  <track id="1" kind="video" name="V1 Video 1" volume="1" muted="0" solo="0" locked="0" hidden="0">
+    <clip id="7" kind="media" name="Sample A" path="/media/sample-a.mp4" rel="sample-a.mp4" in="800000" out="6800000" start="0" length="0" link="0" pair="8" fit="1" x="0" y="0" scale="1" opacity="1" rotation="0" volume="1" transition="0">
+    </clip>
+    <clip id="9" kind="media" name="Sample B" path="/media/sample-b.mp4" rel="sample-b.mp4" in="800000" out="6800000" start="6000000" length="0" link="0" pair="10" fit="1" x="0" y="0" scale="1" opacity="1" rotation="0" volume="1" transition="0">
+    </clip>
+  </track>
+  <track id="2" kind="video" name="V2 Video 2" volume="1" muted="0" solo="0" locked="0" hidden="0">
+    <clip id="11" kind="media" name="Sample B (PiP)" path="/media/sample-b.mp4" rel="sample-b.mp4" in="2000000" out="6800000" start="1600000" length="0" link="0" pair="0" fit="0" x="1246" y="674" scale="0.32" opacity="1" rotation="0" volume="1" transition="0">
+    </clip>
+  </track>
+  <track id="3" kind="overlay" name="T1 Logo" volume="1" muted="0" solo="0" locked="0" hidden="0">
+    <clip id="12" kind="image" name="Logo" path="/media/logo.png" rel="logo.png" in="0" out="12000000" start="0" length="0" link="0" pair="0" fit="0" x="60" y="50" scale="0.6" opacity="0.9" rotation="0" volume="1" transition="0">
+    </clip>
+  </track>
+  <track id="4" kind="overlay" name="T2 Titles" volume="1" muted="0" solo="0" locked="0" hidden="0">
+    <clip id="13" kind="text" name="Title" in="0" out="4000000" start="800000" length="0" link="0" pair="0" fit="0" x="80" y="800" scale="1" opacity="1" rotation="0" volume="1" transition="0">
+      <text font="Sans" size="44" bold="1" italic="0" align="0" color="#ffffffff" outline="#ff000000" outline-width="0" shadow="1" box="1" box-color="#b4141a24" accent="#ff4caf50" padding="18" anim-in="1" anim-out="1">Lunduke Video Editor
+One filter graph for preview and export</text>
+    </clip>
+    <clip id="14" kind="text" name="Title 2" in="0" out="3200000" start="8000000" length="0" link="0" pair="0" fit="0" x="80" y="800" scale="1" opacity="1" rotation="0" volume="1" transition="0">
+      <text font="Sans" size="44" bold="1" italic="0" align="0" color="#ffffffff" outline="#ff000000" outline-width="0" shadow="1" box="1" box-color="#b4141a24" accent="#ff4caf50" padding="18" anim-in="1" anim-out="1">Picture-in-picture, logo and text
+Two audio tracks mixed with volume</text>
+    </clip>
+  </track>
+  <track id="5" kind="audio" name="A1 Audio 1" volume="1" muted="0" solo="0" locked="0" hidden="0">
+    <clip id="8" kind="media" name="Sample A audio" path="/media/sample-a.mp4" rel="sample-a.mp4" in="800000" out="6320000" start="0" length="0" link="0" pair="7" fit="1" x="0" y="0" scale="1" opacity="1" rotation="0" volume="0.5" transition="0">
+      <effect type="volume" enabled="1"><param name="gain" value="6"/></effect>
+    </clip>
+    <clip id="10" kind="media" name="Sample B audio" path="/media/sample-b.mp4" rel="sample-b.mp4" in="320000" out="6800000" start="5520000" length="0" link="0" pair="9" fit="1" x="0" y="0" scale="1" opacity="1" rotation="0" volume="1" transition="0">
+    </clip>
+  </track>
+  <track id="6" kind="audio" name="A2 Music" volume="0.35" muted="0" solo="0" locked="0" hidden="0">
+    <clip id="15" kind="media" name="Music" path="/media/music.m4a" rel="music.m4a" in="0" out="12000000" start="0" length="0" link="0" pair="0" fit="1" x="0" y="0" scale="1" opacity="1" rotation="0" volume="1" transition="0">
+    </clip>
+  </track>
+</lve>

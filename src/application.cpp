@@ -88,4 +88,5 @@ void App::install_accels() {
     set_accels_for_action("win.redo", {"<Primary><Shift>z", "<Primary>y"});
     set_accels_for_action("win.toggle-link", {"<Primary>l"});
     set_accels_for_action("win.command-search", {"<Primary>k"});
+    set_accels_for_action("win.voice-over", {"<Primary>r"});
 }

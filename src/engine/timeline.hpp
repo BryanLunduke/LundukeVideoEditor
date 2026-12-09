@@ -5,9 +5,11 @@
 // FFmpeg, so it can be tested on its own.
 //
 // Times are microseconds (int64_t). A clip plays source time [in, out) at
-// timeline time [start, start + (out - in)).
+// timeline time [start, start + (out - in) / speed). A freeze frame (hold > 0)
+// shows source time `in` for `hold` microseconds.
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -68,7 +70,14 @@ struct TextStyle {
     int padding = 18;
     TextAnim anim_in = TextAnim::Fade;
     TextAnim anim_out = TextAnim::Fade;
+    // Not saved with a clip; set for captions: every line the same size
+    // (no title line) and wrapped at this width (project pixels, 0 = none).
+    bool even_lines = false;
+    int wrap = 0;
 };
+
+// The look new caption tracks start with.
+TextStyle default_caption_style();
 
 // A filter on a clip. `type` is a key from effects.hpp; parameters missing
 // from `params` take the effect's default.
@@ -78,6 +87,20 @@ struct Effect {
     std::map<std::string, double> params;
     bool operator==(const Effect &o) const { return type == o.type && enabled == o.enabled && params == o.params; }
 };
+
+// A keyframe: a value at a point in the clip's own source time, so trims,
+// splits and speed changes keep keys on the same moment of the footage.
+struct Key {
+    Micros t = 0;
+    double v = 0;
+    bool operator==(const Key &o) const { return t == o.t && v == o.v; }
+};
+
+// Keyframed properties: "opacity" (0..1), "x" and "y" (offset in project
+// pixels from where the clip rests), "scale" (zoom around the centre, 1 =
+// as placed) and "volume" (gain, 1 = 100 %). Values between keys are
+// linear; before the first and after the last they hold.
+const std::vector<std::string> &key_properties();
 
 struct Clip {
     int id = 0;
@@ -91,6 +114,9 @@ struct Clip {
     int link = 0;  // id of the linked partner (video <-> audio), 0 = none
     int pair = 0;  // the partner it was imported with, kept after unlink (for the offset badge)
     bool fit = true;  // full-frame: scale the source to the project size
+    // With fit: cover the whole frame and crop what spills over (no bars)
+    // instead of fitting it all inside (bars on the sides or top).
+    bool fill = false;
     Transform xf;
     double volume = 1.0;  // audio clips
     TextStyle text;       // text clips
@@ -99,11 +125,57 @@ struct Clip {
     Micros transition = 0;
     TransitionType transition_type = TransitionType::Crossfade;
 
-    Micros duration() const { return out - in; }
+    // Playback speed (media clips): 0.25 to 4; 1 = normal. Sound keeps its
+    // pitch. Linked partners share it.
+    double speed = 1.0;
+    // A freeze frame: hold the frame at `in` for this long (0 = a normal clip).
+    Micros hold = 0;
+    // Keyframes per property, sorted by time.
+    std::map<std::string, std::vector<Key>> keys;
+
+    Micros duration() const {
+        if (hold > 0)
+            return hold;
+        if (speed == 1.0)
+            return out - in;
+        return Micros(std::llround(double(out - in) / speed));
+    }
     Micros end() const { return start + duration(); }
     bool covers(Micros t) const { return t >= start && t < end(); }
     // Source time for a timeline time.
-    Micros source_time(Micros t) const { return in + (t - start); }
+    Micros source_time(Micros t) const {
+        if (hold > 0)
+            return in;
+        if (speed == 1.0)
+            return in + (t - start);
+        return in + Micros(std::llround(double(t - start) * speed));
+    }
+    // Source length for a timeline length (trims at this speed).
+    Micros source_span(Micros timeline) const {
+        return speed == 1.0 ? timeline : Micros(std::llround(double(timeline) * speed));
+    }
+    // Key time for a timeline time (freeze frames run from `in` at 1x).
+    Micros key_time(Micros t) const { return hold > 0 ? in + (t - start) : source_time(t); }
+    // Timeline time of a key time.
+    Micros key_to_timeline(Micros k) const {
+        if (hold > 0 || speed == 1.0)
+            return start + (k - in);
+        return start + Micros(std::llround(double(k - in) / speed));
+    }
+    bool has_keys(const std::string &prop) const {
+        auto it = keys.find(prop);
+        return it != keys.end() && !it->second.empty();
+    }
+    // A position or zoom keyframe: the picture moves.
+    bool moves() const { return has_keys("x") || has_keys("y") || has_keys("scale"); }
+    // The value of `prop` at timeline time t; `dflt` with no keys.
+    double key_value(const std::string &prop, Micros t, double dflt) const;
+    // Set (or replace, within `tolerance`) a key at timeline time t.
+    void set_key(const std::string &prop, Micros t, double v, Micros tolerance);
+    // Remove the key nearest timeline time t, within `tolerance`.
+    bool remove_key(const std::string &prop, Micros t, Micros tolerance);
+    // The un-keyed value of a property (what it is with no keys).
+    double rest_value(const std::string &prop) const;
     const Effect *effect(const std::string &type) const;
 };
 
@@ -117,6 +189,12 @@ struct Track {
     bool locked = false;
     bool hidden = false;
     std::vector<Clip> clips;  // sorted by start, never overlapping
+    // A captions track (an overlay track of text clips, one per caption):
+    // every caption takes this style and sits centred at the bottom (or top).
+    // Sizes in the style are for a 1080-line frame and scale with the project.
+    bool captions = false;
+    TextStyle caption_style = default_caption_style();
+    int caption_place = 0;  // 0 bottom, 1 top
 
     bool picture() const { return kind != TrackKind::Audio; }
 };
@@ -137,6 +215,20 @@ struct LayerState {
     // Wipe transition: the fraction of the picture shown, from the left edge
     // (1 = all of it). The edge is soft.
     double wipe = 1.0;
+};
+
+// Clips copied for the clipboard (copy, cut, paste, duplicate), each with
+// the track it came from.
+struct ClipBundle {
+    struct Item {
+        int track = 0;  // source track id
+        TrackKind kind = TrackKind::Video;
+        Clip clip;
+    };
+    std::vector<Item> items;
+    Micros origin = 0;  // the earliest start
+    Micros end = 0;     // the latest end
+    bool empty() const { return items.empty(); }
 };
 
 struct Marker {
@@ -223,6 +315,17 @@ public:
     // closes: later clips on the same tracks (and their partners) move left.
     // Returns false if nothing was removed. `rippled` says if the gap closed.
     bool remove(int clip_id, bool with_link = true, bool ripple = false, bool *rippled = nullptr);
+    // Change a clip's speed (and its linked partner's). The clip gets longer
+    // or shorter from its start; later clips on the same tracks (and their
+    // partners) move to make room or close up. False, changing nothing, if
+    // that would make anything overlap.
+    bool set_speed(int clip_id, double speed, bool with_link = true);
+    static constexpr double kMaxClipVolume = 4.0;  // +12 dB
+    static constexpr double kMinSpeed = 0.25, kMaxSpeed = 4.0;
+    // Freeze frame: split the clip under t (and its linked partner) and put a
+    // still of that frame, `length` long, between the halves; everything
+    // after on those tracks moves right. Returns the freeze clip id, or 0.
+    int freeze_frame(int clip_id, Micros t, Micros length);
     // Crossfade length into this clip from the one before it (0 removes).
     // Clamped to the shorter of the two clips; applied to the linked partner
     // too. Returns the length set, or -1 if there is no clip right before.
@@ -230,6 +333,28 @@ public:
     // The clip right before this one on its track, ending where it starts
     // (within one frame), or nullptr.
     const Clip *previous_adjacent(int clip_id) const;
+
+    // Several clips at once (multi-select). All or nothing: on failure the
+    // project is unchanged.
+    bool move_many(const std::vector<int> &ids, Micros delta, bool with_link = true);
+    // Removes every clip (and partners if with_link). With ripple, each gap
+    // closes, latest first. Returns how many were removed.
+    int remove_many(const std::vector<int> &ids, bool with_link = true, bool ripple = false);
+    // Copy clips (with linked partners if with_link), effects and all.
+    ClipBundle copy_clips(const std::vector<int> &ids, bool with_link = true) const;
+    // Paste a copy with its earliest clip at `at`. Each source track's clips
+    // go back on that track when there is room, else on another unlocked
+    // track of the same kind, else on a new track. Links inside the copy are
+    // kept. Returns the new clip ids (empty, and nothing changed, on failure).
+    std::vector<int> paste(const ClipBundle &bundle, Micros at);
+    // "Video 3", "Titles 2", "Audio 2": the next default name for a kind.
+    std::string default_track_name(TrackKind kind) const;
+    int max_tracks(TrackKind kind) const {
+        return kind == TrackKind::Audio ? kMaxAudioTracks : kind == TrackKind::Overlay ? kMaxOverlayTracks : kMaxVideoTracks;
+    }
+    // Adds a track of a kind where it belongs (video under overlays), or 0
+    // if there are already as many as allowed.
+    int add_track_sorted(TrackKind kind, const std::string &name = "");
 
     // Free space for a clip of length `dur` at `start` on a track.
     bool is_free(int track_id, Micros start, Micros dur, int ignore_id = 0) const;
@@ -244,6 +369,12 @@ public:
     void add_media(const MediaItem &item);  // replaces an item with the same path
     bool remove_media(const std::string &path);  // only when unused
     bool media_used(const std::string &path) const;
+    // Point every clip and bin item that uses `from` at `item.path` (a
+    // moved or renamed file). The bin entry takes the new file's details;
+    // clips keep their trims. Returns how many clips changed.
+    int relink(const std::string &from, const MediaItem &item);
+    // Media paths (bin and clips) that are not on this computer.
+    std::vector<std::string> missing_media() const;
 
     Micros duration() const;
     double fps() const { return double(fps_num) / fps_den; }
@@ -259,6 +390,18 @@ public:
     // Progress 0..1 through the transition into this clip at t, or -1 when t
     // is not inside one (or the clip has no transition or nothing before it).
     double transition_progress(const Clip &clip, Micros t) const;
+    // How far before the cut a transition starts. Normally 0: the outgoing
+    // clip plays on past its out point under the incoming one. When the
+    // outgoing clip has no media left after its out point (trimmed to the
+    // end of its file) but the incoming one has media before its in point,
+    // the transition is played before the cut instead (both clips keep
+    // moving; no frozen picture, no silence). Otherwise 0, and the
+    // outgoing picture holds its last frame while its sound fades out
+    // where its media ends.
+    Micros transition_lead(const Clip &incoming) const;
+    // Media time the outgoing clip still has after its out point (-1 = no
+    // limit: stills, titles, unknown length).
+    static Micros tail_media(const Clip &c);
     // A dip transition draws a solid layer between the outgoing and incoming
     // clips. Its opacity at t (0 outside a dip), and its colour (0xRRGGBB).
     double dip_alpha(const Clip &incoming, Micros t) const;

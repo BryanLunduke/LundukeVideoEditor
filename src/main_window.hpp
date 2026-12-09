@@ -6,6 +6,7 @@
 // below, menus and a toolbar on top, a status bar at the bottom.
 
 #include "editor.hpp"
+#include "preview/recorder.hpp"
 #include "ui/export_dialog.hpp"
 #include "ui/inspector.hpp"
 #include "ui/media_bin.hpp"
@@ -76,6 +77,15 @@ private:
     void cmd_export();
     void cmd_project_settings();
     void cmd_split();
+    void cmd_speed(double speed);
+    void cmd_captions_import();
+    void cmd_captions_export();
+    void cmd_caption_add();
+    void cmd_caption_style();
+    void cmd_voice_over();
+    std::unique_ptr<lve::Recorder> recorder_;
+    std::unique_ptr<Gtk::Dialog> vo_dialog_;
+    void cmd_freeze();
     void cmd_delete(bool ripple);
     void cmd_toggle_link();
     void cmd_detach_audio();
@@ -87,6 +97,16 @@ private:
     void cmd_marker();
     void cmd_set_in(bool in);
     void cmd_nudge(int frames);
+    // Clipboard and selection (Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+D, Ctrl+A).
+    void cmd_copy(bool cut);
+    void cmd_paste();
+    void cmd_duplicate();
+    void cmd_select_all();
+    // Relink missing media: ask for a file's new place, then find the other
+    // missing files in the same folder. offer_relink shows the list first.
+    void offer_relink(const std::vector<std::string> &missing);
+    bool locate_media(const std::string &path);
+    void cmd_remove_media(const std::string &path);
     void cmd_fullscreen();
     void cmd_shortcuts();
     void cmd_about();

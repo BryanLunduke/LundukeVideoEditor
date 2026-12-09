@@ -4,6 +4,8 @@
 
 #include <glib.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -125,9 +127,43 @@ std::string relative_path(const std::string &path, const std::string &base_dir) 
     return out.empty() ? "." : out;
 }
 
+int fold_volume_effects(Project &p) {
+    int n = 0;
+    for (auto &t : p.tracks)
+        for (auto &c : t.clips) {
+            auto it = std::find_if(c.effects.begin(), c.effects.end(), [](const Effect &e) { return e.type == "volume"; });
+            if (it == c.effects.end())
+                continue;
+            if (it->enabled) {
+                const auto g = it->params.find("gain");
+                const double db = g != it->params.end() && std::isfinite(g->second) ? g->second : 0.0;
+                const double f = std::pow(10.0, std::clamp(db, -60.0, 24.0) / 20.0);
+                c.volume = std::clamp(c.volume * f, 0.0, Project::kMaxClipVolume);
+                for (auto &kv : c.keys)
+                    if (kv.first == "volume")
+                        for (Key &k : kv.second)
+                            k.v = std::clamp(k.v * f, 0.0, Project::kMaxClipVolume);
+            }
+            c.effects.erase(it);
+            ++n;
+        }
+    return n;
+}
+
+int project_format_needed(const Project &p) {
+    for (const auto &t : p.tracks)
+        if (t.captions)
+            return 2;
+    for (const auto &t : p.tracks)
+        for (const auto &c : t.clips)
+            if (c.speed != 1.0 || c.hold > 0 || !c.keys.empty())
+                return 2;
+    return 1;
+}
+
 std::string project_to_xml(const Project &p, const std::string &base) {
     std::string x = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
-    x += "<lve" + attr_i("version", kProjectFormat) + attr_i("width", p.width) + attr_i("height", p.height) +
+    x += "<lve" + attr_i("version", project_format_needed(p)) + attr_i("width", p.width) + attr_i("height", p.height) +
          attr("fps", std::to_string(p.fps_num) + "/" + std::to_string(p.fps_den)) + attr_i("rate", p.sample_rate) +
          attr_i("next-id", p.next_id()) + attr_i("in", p.in_point) + attr_i("out", p.out_point) + ">\n";
     for (const auto &m : p.media) {
@@ -141,7 +177,15 @@ std::string project_to_xml(const Project &p, const std::string &base) {
     for (const auto &t : p.tracks) {
         x += "  <track" + attr_i("id", t.id) + attr("kind", std::string(kind_name(t.kind))) + attr("name", t.name) +
              attr("volume", t.volume) + attr_i("muted", t.muted) + attr_i("solo", t.solo) + attr_i("locked", t.locked) +
-             attr_i("hidden", t.hidden) + ">\n";
+             attr_i("hidden", t.hidden) + (t.captions ? attr_i("captions", 1) + attr_i("caption-place", t.caption_place) : std::string()) +
+             ">\n";
+        if (t.captions) {
+            const TextStyle &s = t.caption_style;
+            x += "    <caption-style" + attr("font", s.font) + attr("size", s.size) + attr_i("bold", s.bold) +
+                 attr_i("italic", s.italic) + attr("color", hex(s.color)) + attr("outline", hex(s.outline)) +
+                 attr("outline-width", s.outline_width) + attr_i("shadow", s.shadow) + attr_i("box", s.box) +
+                 attr("box-color", hex(s.box_color)) + attr_i("padding", s.padding) + "/>\n";
+        }
         for (const auto &c : t.clips) {
             x += "    <clip" + attr_i("id", c.id) + attr("kind", std::string(clip_kind_name(c.kind))) +
                  attr("name", c.name);
@@ -149,9 +193,10 @@ std::string project_to_xml(const Project &p, const std::string &base) {
                 x += attr("path", c.path) + attr("rel", relative_path(c.path, base));
             x += attr_i("in", c.in) + attr_i("out", c.out) + attr_i("start", c.start) +
                  attr_i("length", c.source_length) + attr_i("link", c.link) + attr_i("pair", c.pair) +
-                 attr_i("fit", c.fit) + attr("x", c.xf.x) + attr("y", c.xf.y) + attr("scale", c.xf.scale) +
+                 attr_i("fit", c.fit) + (c.fill ? attr_i("fill", 1) : std::string()) + attr("x", c.xf.x) + attr("y", c.xf.y) + attr("scale", c.xf.scale) +
                  attr("opacity", c.xf.opacity) + attr("rotation", c.xf.rotation) + attr("volume", c.volume) +
-                 attr_i("transition", c.transition) +
+                 attr_i("transition", c.transition) + (c.speed != 1.0 ? attr("speed", c.speed) : std::string()) +
+                 (c.hold > 0 ? attr_i("hold", c.hold) : std::string()) +
                  (c.transition_type != TransitionType::Crossfade
                       ? attr("transition-type", std::string(transition_key(c.transition_type)))
                       : std::string()) +
@@ -166,6 +211,9 @@ std::string project_to_xml(const Project &p, const std::string &base) {
                      attr_i("anim-in", int(s.anim_in)) + attr_i("anim-out", int(s.anim_out)) + ">" + esc(s.text) +
                      "</text>\n";
             }
+            for (const auto &kv : c.keys)
+                for (const Key &k : kv.second)
+                    x += "      <key" + attr("p", kv.first) + attr_i("t", k.t) + attr("v", k.v) + "/>\n";
             for (const auto &e : c.effects) {
                 x += "      <effect" + attr("type", e.type) + attr_i("enabled", e.enabled) + ">";
                 for (const auto &kv : e.params)
@@ -305,6 +353,8 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
         t.solo = get_i(n, v, "solo", 0) != 0;
         t.locked = get_i(n, v, "locked", 0) != 0;
         t.hidden = get_i(n, v, "hidden", 0) != 0;
+        t.captions = t.kind == TrackKind::Overlay && get_i(n, v, "captions", 0) != 0;
+        t.caption_place = int(std::clamp<long long>(get_i(n, v, "caption-place", 0), 0, 1));
         st.max_id = std::max(st.max_id, t.id);
         p.tracks.push_back(t);
         st.track = &p.tracks.back();
@@ -327,6 +377,7 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
         c.link = int(get_i(n, v, "link", 0));
         c.pair = int(get_i(n, v, "pair", 0));
         c.fit = get_i(n, v, "fit", 1) != 0;
+        c.fill = get_i(n, v, "fill", 0) != 0;
         c.xf.x = get_d(n, v, "x", 0);
         c.xf.y = get_d(n, v, "y", 0);
         c.xf.scale = get_d(n, v, "scale", 1);
@@ -334,12 +385,27 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
         c.xf.rotation = get_d(n, v, "rotation", 0);
         c.volume = get_d(n, v, "volume", 1);
         c.transition = get_i(n, v, "transition", 0);
+        c.speed = std::clamp(get_d(n, v, "speed", 1.0), Project::kMinSpeed, Project::kMaxSpeed);
+        c.hold = std::max<long long>(0, get_i(n, v, "hold", 0));
         // Unknown types (a newer file) fall back to a crossfade.
         if (!transition_from_key(get_s(n, v, "transition-type", "crossfade"), c.transition_type))
             c.transition_type = TransitionType::Crossfade;
         st.max_id = std::max(st.max_id, c.id);
         st.track->clips.push_back(c);
         st.clip = &st.track->clips.back();
+    } else if (std::strcmp(el, "caption-style") == 0 && st.track && !st.clip) {
+        TextStyle &s = st.track->caption_style;
+        s.font = get_s(n, v, "font", s.font);
+        s.size = std::clamp(get_d(n, v, "size", s.size), 6.0, 400.0);
+        s.bold = get_i(n, v, "bold", s.bold) != 0;
+        s.italic = get_i(n, v, "italic", s.italic) != 0;
+        s.color = get_color(n, v, "color", s.color);
+        s.outline = get_color(n, v, "outline", s.outline);
+        s.outline_width = std::clamp(get_d(n, v, "outline-width", s.outline_width), 0.0, 40.0);
+        s.shadow = get_i(n, v, "shadow", s.shadow) != 0;
+        s.box = get_i(n, v, "box", s.box) != 0;
+        s.box_color = get_color(n, v, "box-color", s.box_color);
+        s.padding = int(std::clamp<long long>(get_i(n, v, "padding", s.padding), 0, 200));
     } else if (std::strcmp(el, "text") == 0 && st.clip) {
         TextStyle &s = st.clip->text;
         s.font = get_s(n, v, "font", s.font);
@@ -365,6 +431,22 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
         e.enabled = get_i(n, v, "enabled", 1) != 0;
         st.clip->effects.push_back(e);
         st.effect = &st.clip->effects.back();
+    } else if (std::strcmp(el, "key") == 0 && st.clip) {
+        const std::string prop = get_s(n, v, "p");
+        const auto &props = key_properties();
+        auto &k = st.clip->keys[prop];
+        if (std::find(props.begin(), props.end(), prop) == props.end() || k.size() >= 10000) {
+            st.clip->keys.erase(prop);
+            if (std::find(props.begin(), props.end(), prop) == props.end())
+                return;  // a property this version does not know
+            g_set_error(err, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT, "too many keyframes on a clip");
+            return;
+        }
+        const double val = get_d(n, v, "v", 0);
+        if (!std::isfinite(val))
+            return;
+        k.push_back({get_i(n, v, "t", 0), val});
+        std::stable_sort(k.begin(), k.end(), [](const Key &a, const Key &b) { return a.t < b.t; });
     } else if (std::strcmp(el, "param") == 0 && st.effect) {
         st.effect->params[get_s(n, v, "name")] = get_d(n, v, "value", 0);
     }
@@ -447,6 +529,10 @@ bool project_from_xml(const std::string &xml, const std::string &base_dir, Proje
             c.effects.shrink_to_fit();
     }
     p.set_next_id(st.max_id + 1);
+    // One volume control: older projects could also have a Volume (dB)
+    // effect, which multiplied the clip volume. Fold it into the clip's
+    // volume (up to 400 %, +12 dB) and drop the effect.
+    fold_volume_effects(p);
     // Drop links to clips that are not there (hand-edited files).
     for (auto &t : p.tracks)
         for (auto &c : t.clips)

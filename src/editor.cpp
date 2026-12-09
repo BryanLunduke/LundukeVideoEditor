@@ -78,10 +78,7 @@ bool Editor::edit(const std::string &label, const std::function<bool(Project &)>
     merge_key_ = merge;
     merge_size_ = history.undo_size();
     merge_time_ = now;
-    if (selected_ && !project.clip(selected_)) {
-        selected_ = 0;
-        signal_selection.emit();
-    }
+    prune_selection();
     notify_changed();
     return true;
 }
@@ -115,8 +112,10 @@ bool Editor::cancel_drag() {
             autosaved_revision_ = project.revision();
     }
     drag_changed_ = false;
+    selection_.erase(std::remove_if(selection_.begin(), selection_.end(), [this](int id) { return !project.clip(id); }),
+                     selection_.end());
     if (selected_ && !project.clip(selected_))
-        selected_ = 0;
+        selected_ = selection_.empty() ? 0 : selection_.back();
     signal_selection.emit();
     notify_changed();
     return true;
@@ -169,8 +168,10 @@ void Editor::undo() {
     }
     if (!ok)
         return;
+    selection_.erase(std::remove_if(selection_.begin(), selection_.end(), [this](int id) { return !project.clip(id); }),
+                     selection_.end());
     if (selected_ && !project.clip(selected_))
-        selected_ = 0;
+        selected_ = selection_.empty() ? 0 : selection_.back();
     signal_selection.emit();
     notify_changed();
 }
@@ -185,16 +186,63 @@ void Editor::redo() {
     }
     if (!ok)
         return;
+    selection_.erase(std::remove_if(selection_.begin(), selection_.end(), [this](int id) { return !project.clip(id); }),
+                     selection_.end());
     if (selected_ && !project.clip(selected_))
-        selected_ = 0;
+        selected_ = selection_.empty() ? 0 : selection_.back();
     signal_selection.emit();
     notify_changed();
 }
 
+void Editor::prune_selection() {
+    const std::size_t n = selection_.size();
+    const int was = selected_;
+    selection_.erase(std::remove_if(selection_.begin(), selection_.end(), [this](int id) { return !project.clip(id); }),
+                     selection_.end());
+    if (selected_ && !project.clip(selected_))
+        selected_ = selection_.empty() ? 0 : selection_.back();
+    if (n != selection_.size() || was != selected_)
+        signal_selection.emit();
+}
+
+bool Editor::is_selected(int clip_id) const {
+    return clip_id && std::find(selection_.begin(), selection_.end(), clip_id) != selection_.end();
+}
+
 void Editor::select(int clip_id) {
-    if (clip_id == selected_)
+    if (clip_id == selected_ && selection_.size() == (clip_id ? 1u : 0u))
         return;
     selected_ = project.clip(clip_id) ? clip_id : 0;
+    selection_.clear();
+    if (selected_)
+        selection_.push_back(selected_);
+    signal_selection.emit();
+}
+
+void Editor::toggle_select(int clip_id) {
+    if (!project.clip(clip_id))
+        return;
+    auto it = std::find(selection_.begin(), selection_.end(), clip_id);
+    if (it != selection_.end()) {
+        selection_.erase(it);
+        if (selected_ == clip_id)
+            selected_ = selection_.empty() ? 0 : selection_.back();
+    } else {
+        selection_.push_back(clip_id);
+        selected_ = clip_id;
+    }
+    signal_selection.emit();
+}
+
+void Editor::select_set(const std::vector<int> &ids, int primary) {
+    selection_.clear();
+    for (int id : ids)
+        if (project.clip(id) && !is_selected(id))
+            selection_.push_back(id);
+    if (primary && is_selected(primary))
+        selected_ = primary;
+    else
+        selected_ = selection_.empty() ? 0 : selection_.back();
     signal_selection.emit();
 }
 
@@ -230,6 +278,7 @@ void Editor::reset() {
     history.clear();
     path_.clear();
     selected_ = 0;
+    selection_.clear();
     playhead_ = 0;
     saved_revision_ = project.revision();
     autosaved_revision_ = saved_revision_;
@@ -251,6 +300,7 @@ bool Editor::load(const std::string &path, std::string *error, std::vector<std::
     history.clear();
     path_ = path;
     selected_ = 0;
+    selection_.clear();
     playhead_ = 0;
     saved_revision_ = project.revision();
     autosaved_revision_ = saved_revision_;
@@ -337,7 +387,7 @@ int Editor::place(const std::string &path, Micros t, int track_hint) {
                     return hint;
             }
             for (const auto &tr : p.tracks)
-                if ((tr.kind == TrackKind::Audio) == audio && !tr.locked && p.is_free(tr.id, start, dur) &&
+                if ((tr.kind == TrackKind::Audio) == audio && !tr.locked && !tr.captions && p.is_free(tr.id, start, dur) &&
                     (audio || tr.kind == TrackKind::Video || m.type == MediaType::Image))
                     return tr.id;
             const TrackKind kind = audio ? TrackKind::Audio : TrackKind::Video;

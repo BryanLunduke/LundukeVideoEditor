@@ -68,7 +68,9 @@ std::string cache_dir(const std::string &sub) {
 
 std::string Analyzer::key_for(const std::string &path) {
     struct stat st {};
-    std::string id = path;
+    // "r1": thumbnails and proxies are upright (camera rotation applied),
+    // so caches made before that are not reused.
+    std::string id = path + "|r1";
     if (::stat(path.c_str(), &st) == 0)
         id += "|" + std::to_string((long long)st.st_size) + "|" + std::to_string((long long)st.st_mtime);
     gchar *sum = g_compute_checksum_for_string(G_CHECKSUM_SHA1, id.c_str(), -1);

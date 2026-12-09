@@ -61,7 +61,7 @@ private:
         std::string short_name;
     };
     bool fit_pending_ = false;
-    enum class Drag { None, Scrub, Move, TrimIn, TrimOut, Volume };
+    enum class Drag { None, Scrub, Move, TrimIn, TrimOut, Volume, Box, MoveMany, FadeIn, FadeOut, VolPoint };
 
     void layout();
     void rebuild_headers();
@@ -69,6 +69,18 @@ private:
     const Row *row_at(int y) const;
     const Row *row_of(int track) const;
     int clip_at(double x, int y, int *edge) const;  // edge: -1 left, 1 right, 0 body
+    // A fade handle (top corner knob) under the pointer: the clip, and
+    // side -1 for the fade in, 1 for the fade out.
+    int fade_handle_at(double x, int y, int *side) const;
+    // Volume points on audio clips: the line's y for a gain, the point
+    // under the pointer (index into the clip's "volume" keys), and the
+    // line itself under the pointer.
+    void volume_band(const Row &r, double *top, double *height) const;
+    int volume_point_at(double x, int y, int *index) const;
+    int volume_line_at(double x, int y) const;
+    int drag_key_ = -1;
+    // Where a clip's fade handles sit.
+    void fade_handles(const lve::Clip &c, const Row &r, double *in_x, double *out_x, double *cy) const;
     double x_of(lve::Micros t) const;
     lve::Micros time_at(double x) const;
     lve::Micros snap(lve::Micros t, const std::vector<int> &exclude, bool *snapped);
@@ -155,6 +167,12 @@ private:
     guint thumb_tick_ = 0;
     double thumb_alpha(const std::string &path) const;
     lve::Micros drag_orig_start_ = -1;
+    // Drag box (rubber band) on empty space, in canvas pixels.
+    double box_x0_ = 0, box_y0_ = 0, box_x1_ = 0, box_y1_ = 0;
+    std::vector<int> box_before_;  // selection before the box (Ctrl adds to it)
+    void update_box_selection(guint state);
+    // Clips (not partners) moved together by a multi-select drag.
+    std::vector<int> drag_many_;
     int drag_orig_track_ = 0;
     std::string drag_bubble_;
     std::string drop_item_;  // payload of a bin drag over the canvas

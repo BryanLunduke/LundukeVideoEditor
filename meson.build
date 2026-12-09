@@ -1,7 +1,7 @@
 project(
   'lunduke-video-editor',
   'cpp',
-  version: '0.2.0',
+  version: '0.3.0',
   license: 'GPL-3.0-or-later',
   meson_version: '>=0.56.0',
   default_options: [
@@ -43,6 +43,7 @@ engine_lib = static_library(
     'src/engine/analyzer.cpp',
     'src/engine/media.cpp',
     'src/engine/overlay_render.cpp',
+    'src/engine/captions.cpp',
     'src/engine/compositor.cpp',
     'src/engine/audio_mixer.cpp',
     'src/engine/writer.cpp',
@@ -80,6 +81,7 @@ lunduke_video_editor = executable(
     'src/main_window.cpp',
     'src/editor.cpp',
     'src/preview/audio_output.cpp',
+    'src/preview/recorder.cpp',
     'src/preview/preview_engine.cpp',
     'src/preview/preview_area.cpp',
     'src/ui/timeline_view.cpp',
@@ -111,6 +113,96 @@ test_timeline = executable(
   install: false,
 )
 test('timeline', test_timeline)
+
+# Copy, cut, paste, duplicate and multi-select moves and deletes.
+test_clipboard = executable(
+  'test_clipboard',
+  files('tests/test_clipboard.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('clipboard', test_clipboard)
+
+# Camera rotation flags (portrait phone video) are honoured.
+test_rotation = executable(
+  'test_rotation',
+  files('tests/test_rotation.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('rotation', test_rotation, timeout: 120)
+
+# Fit vs Fill (crop to fill, no bars).
+test_fill = executable(
+  'test_fill',
+  files('tests/test_fill.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('fill', test_fill, timeout: 120)
+
+# Relink missing media; remove media from the bin.
+test_relink = executable(
+  'test_relink',
+  files('tests/test_relink.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('relink', test_relink, timeout: 120)
+
+# Clip speed (pitch kept) and freeze frames.
+test_speed = executable(
+  'test_speed',
+  files('tests/test_speed.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('speed', test_speed, timeout: 180)
+
+# Keyframes: opacity, position, zoom, volume.
+test_keyframes = executable(
+  'test_keyframes',
+  files('tests/test_keyframes.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('keyframes', test_keyframes, timeout: 180)
+
+# Transitions from a clip trimmed to the end of its file.
+test_transition_tail = executable(
+  'test_transition_tail',
+  files('tests/test_transition_tail.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('transition_tail', test_transition_tail, timeout: 120)
+
+# Projects from 0.1 and 0.2 still open.
+test_compat = executable(
+  'test_compat',
+  files('tests/test_compat.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('compat', test_compat, args: [meson.current_source_dir() / 'tests' / 'data'])
+
+# Captions: .srt in and out, drawing, burn-in.
+test_captions = executable(
+  'test_captions',
+  files('tests/test_captions.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('captions', test_captions, timeout: 120)
+
+# Voice-over recording (from FFmpeg's lavfi test source, not a microphone).
+test_recorder = executable(
+  'test_recorder',
+  files('tests/test_recorder.cpp', 'src/preview/recorder.cpp'),
+  dependencies: [engine_dep, avdevice_dep, thread_dep],
+  install: false,
+)
+test('recorder', test_recorder, timeout: 60)
 
 test_history = executable(
   'test_history',

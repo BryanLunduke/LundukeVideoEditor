@@ -26,6 +26,9 @@ struct WriterOptions {
     int gop = 60;  // 1 = all-intra (proxies)
     int audio_bitrate = 192000;
     int threads = 0;  // 0 = automatic
+    // Tag the video as needing this clockwise turn on playback (0, 90, 180,
+    // 270), the way phones store portrait video. Tests use it.
+    int rotation = 0;
 };
 
 class Writer {

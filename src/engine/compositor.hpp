@@ -127,15 +127,25 @@ private:
     CompositorOptions opt_;
     int cw_ = 0, ch_ = 0;
     std::map<int, std::unique_ptr<VideoSource>> sources_;
+    std::map<int, std::string> source_paths_;  // the clip path each source was opened for
     std::map<int, std::pair<std::string, FramePtr>> stills_;  // clip -> (content key, frame)
     std::map<std::string, std::pair<int, int>> image_sizes_;
-    std::set<int> offline_clips_;
+    std::map<int, std::string> offline_clips_;  // clip -> the path that failed (a relinked clip gets another try)
     std::set<std::string> offline_paths_;
     std::list<std::unique_ptr<Graph>> graphs_;  // most recent first
     FramePtr black_;
     SwsContext *conform_sws_ = nullptr;
     RenderTimes times_;
     int graphs_built_ = 0;
+    Micros now_ = 0;  // the time being rendered (zoom keyframes)
+    // Captions draw as a view of their clip in the track's style (see
+    // caption_view); clip_of finds the view, or the clip itself.
+    std::map<int, Clip> views_;
+    std::vector<Layer> with_views(std::vector<Layer> layers);
+    const Clip &clip_of(int id) const;
+    // A clip's zoom keyframe value now, in steps of 0.2 % (graphs are
+    // rebuilt as it changes).
+    double zoom_of(const Clip &c) const;
 };
 
 }  // namespace lve

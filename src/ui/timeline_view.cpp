@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <set>
 
 using namespace lve;
 
@@ -316,6 +317,8 @@ std::string TimelineView::short_name(const Track &t) const {
         if (x.id == t.id)
             break;
     }
+    if (t.captions)
+        return "CC";
     const char *prefix = t.kind == TrackKind::Audio ? "A" : t.kind == TrackKind::Overlay ? "T" : "V";
     return prefix + std::to_string(n);
 }
@@ -563,6 +566,104 @@ int TimelineView::clip_at(double x, int y, int *edge) const {
                 *edge = 1;
         }
         return c.id;
+    }
+    return 0;
+}
+
+static const char *fade_type(const Track &t) { return t.kind == TrackKind::Audio ? "afade" : "fade"; }
+
+void TimelineView::fade_handles(const Clip &c, const Row &r, double *in_x, double *out_x, double *cy) const {
+    const double x0 = x_of(c.start), x1 = x_of(c.end());
+    double fin = 0, fout = 0;
+    if (const Effect *f = c.effect(fade_type(*editor_.project.track(r.track)))) {
+        if (f->enabled) {
+            fin = effect_value(*f, "in") * pps_;
+            fout = effect_value(*f, "out") * pps_;
+        }
+    }
+    // Inside the trim grab zone's reach so both stay usable.
+    *in_x = x0 + std::max(fin, double(kEdge) + 5);
+    *out_x = x1 - 1.5 - std::max(fout, double(kEdge) + 5);
+    *cy = r.y + 2 + 6;
+}
+
+int TimelineView::fade_handle_at(double x, int y, int *side) const {
+    const Row *r = row_at(y);
+    if (!r)
+        return 0;
+    const Track *t = editor_.project.track(r->track);
+    if (!t || t->locked)
+        return 0;
+    for (const auto &c : t->clips) {
+        const double x0 = x_of(c.start), x1 = x_of(c.end());
+        if (x1 - x0 < 44 || x < x0 || x > x1)
+            continue;
+        double ix, ox, cy;
+        fade_handles(c, *r, &ix, &ox, &cy);
+        if (std::fabs(y - cy) > 6)
+            continue;
+        if (std::fabs(x - ix) <= 6) {
+            *side = -1;
+            return c.id;
+        }
+        if (std::fabs(x - ox) <= 6) {
+            *side = 1;
+            return c.id;
+        }
+    }
+    return 0;
+}
+
+void TimelineView::volume_band(const Row &r, double *top, double *height) const {
+    const double h = r.h - 7;
+    const double hh = h < 34 ? 0 : kLabel;
+    *top = r.y + 2 + hh;
+    *height = h - hh;
+}
+
+int TimelineView::volume_point_at(double x, int y, int *index) const {
+    const Row *r = row_at(y);
+    if (!r)
+        return 0;
+    const Track *t = editor_.project.track(r->track);
+    if (!t || t->kind != TrackKind::Audio || t->locked)
+        return 0;
+    double top, wh;
+    volume_band(*r, &top, &wh);
+    for (const auto &c : t->clips) {
+        if (!c.has_keys("volume"))
+            continue;
+        const auto &k = c.keys.at("volume");
+        for (std::size_t i = 0; i < k.size(); ++i) {
+            const Micros kt = c.key_to_timeline(k[i].t);
+            if (kt < c.start || kt > c.end())
+                continue;
+            const double px = x_of(kt), py = top + wh * (1 - std::clamp(k[i].v, 0.0, 2.0) / 2);
+            if (std::fabs(x - px) <= 5 && std::fabs(y - py) <= 5) {
+                *index = int(i);
+                return c.id;
+            }
+        }
+    }
+    return 0;
+}
+
+int TimelineView::volume_line_at(double x, int y) const {
+    const Row *r = row_at(y);
+    if (!r)
+        return 0;
+    const Track *t = editor_.project.track(r->track);
+    if (!t || t->kind != TrackKind::Audio || t->locked)
+        return 0;
+    double top, wh;
+    volume_band(*r, &top, &wh);
+    for (const auto &c : t->clips) {
+        const double x0 = x_of(c.start), x1 = x_of(c.end());
+        if (x < x0 + kEdge || x > x1 - kEdge)
+            continue;
+        const double v = c.key_value("volume", time_at(x), c.volume);
+        if (std::fabs(y - (top + wh * (1 - std::clamp(v, 0.0, 2.0) / 2))) <= 4)
+            return c.id;
     }
     return 0;
 }
@@ -833,6 +934,22 @@ bool TimelineView::on_draw_canvas(const Cairo::RefPtr<Cairo::Context> &cr) {
         layout->show_in_cairo_context(cr);
     }
 
+    // Drag box.
+    if (drag_ == Drag::Box && drag_started_) {
+        const auto acc = theme::kAccentHi;
+        const double xa = std::min(box_x0_, box_x1_), ya = std::min(box_y0_, box_y1_);
+        const double bw = std::fabs(box_x1_ - box_x0_), bh = std::fabs(box_y1_ - box_y0_);
+        cr->rectangle(std::floor(xa) + 0.5, std::floor(ya) + 0.5, std::round(bw), std::round(bh));
+        cr->set_source_rgba(acc.r, acc.g, acc.b, 0.12);
+        cr->fill_preserve();
+        cr->set_source_rgba(acc.r, acc.g, acc.b, 0.85);
+        cr->set_line_width(1);
+        std::vector<double> dash = {4, 3};
+        cr->set_dash(dash, 0);
+        cr->stroke();
+        cr->unset_dash();
+    }
+
     // Razor hint.
     if (tool_ == Tool::Razor && hover_clip_) {
         const double x = std::floor(x_of(pointer_time_)) + 0.5;
@@ -955,9 +1072,8 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
     const double y = r.y + 2, h = r.h - 7;
     const double cw = std::max(2.0, x1 - x0 - 1.5);
     const Rgb base = clip_color(t, c, audio_index);
-    const bool sel = editor_.selected() == c.id;
-    const Clip *selc = p.clip(editor_.selected());
-    const bool partner = selc && selc->link == c.id;
+    const bool sel = editor_.is_selected(c.id);
+    const bool partner = !sel && c.link && editor_.is_selected(c.link);
     const bool offline = !c.path.empty() && !p.media_item(c.path) && !Glib::file_test(c.path, Glib::FILE_TEST_EXISTS);
     const bool text = c.kind == ClipKind::Text;
     const bool audio = t.kind == TrackKind::Audio;
@@ -1004,7 +1120,7 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
                 if (cw > tw + 60) {
                     char note[48];
                     if (c.fit)
-                        std::snprintf(note, sizeof note, "Full frame");
+                        std::snprintf(note, sizeof note, c.fill ? "Fills the frame" : "Fits the frame");
                     else
                         std::snprintf(note, sizeof note, "%d %% size", int(std::lround(c.xf.scale * 100)));
                     theme::text(cr, canvas_, x0 + tw + 14, y + hh + (h - hh) / 2, note, 7.5, false, 1, 1, 1, 0.8, 'l',
@@ -1016,7 +1132,9 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
                 const double k0 = std::max(0.0, std::floor((first - x0 - 1) / (tw + 1)));
                 for (double k = k0; x0 + 1 + k * (tw + 1) < last; k += 1) {
                     const double tx = x0 + 1 + k * (tw + 1);
-                    const Micros src = c.kind == ClipKind::Image ? 0 : c.in + Micros((k * (tw + 1) + tw / 2) / pps_ * kSecond);
+                    const Micros src = c.kind == ClipKind::Image || c.hold > 0
+                                           ? c.in
+                                           : c.in + c.source_span(Micros((k * (tw + 1) + tw / 2) / pps_ * kSecond));
                     int idx = info.interval > 0 ? int(src / info.interval) : 0;
                     idx = std::clamp(idx, 0, info.count - 1);
                     cr->save();
@@ -1065,8 +1183,8 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
             const double amp_max = wh / 2 - 3;
             const double start = x0 + 2 + std::floor(std::max(0.0, first - x0 - 2) / 3) * 3;
             for (double x = start; x < last - 1; x += 3) {
-                const Micros a = c.in + Micros((x - x0) / pps_ * kSecond);
-                const Micros b = c.in + Micros((x + 3 - x0) / pps_ * kSecond);
+                const Micros a = c.in + c.source_span(Micros((x - x0) / pps_ * kSecond));
+                const Micros b = c.in + c.source_span(Micros((x + 3 - x0) / pps_ * kSecond));
                 std::size_t ia = std::size_t(std::max<Micros>(0, a) * Analyzer::kPeaksPerSecond / kSecond);
                 std::size_t ib = std::size_t(std::max<Micros>(0, b) * Analyzer::kPeaksPerSecond / kSecond) + 1;
                 ib = std::min(ib, pk->size());
@@ -1078,20 +1196,75 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
                 cr->fill();
             }
         }
-        // Volume line: centre of the clip is 100 %, top is 200 %.
-        const double vy = wtop + wh * (1 - std::clamp(c.volume, 0.0, 2.0) / 2);
+        // Volume line: centre of the clip is 100 %, top is 200 %. With
+        // volume points it follows them (and the fades) exactly as it plays.
+        auto line_y = [&](double v) { return wtop + wh * (1 - std::clamp(v, 0.0, 2.0) / 2); };
         cr->set_source_rgba(1, 0.85, 0.35, 0.85);
         cr->set_line_width(1.2);
-        double fin = 0, fout = 0;
-        if (const Effect *f = c.effect("afade")) {
-            fin = effect_value(*f, "in") * pps_;
-            fout = effect_value(*f, "out") * pps_;
+        if (c.has_keys("volume")) {
+            const bool fades = c.effect("afade") != nullptr;
+            const double a = std::max(x0, 0.0), b = std::min(x1, canvas_w);
+            bool first = true;
+            for (double x = a; x <= b + 1.9; x += 2) {
+                const double xx = std::min(x, b);
+                const Micros tt = time_at(xx);
+                double v = c.key_value("volume", tt, c.volume);
+                if (fades)
+                    v *= audio_fade_gain(c, tt - c.start);
+                if (first)
+                    cr->move_to(xx, line_y(v));
+                else
+                    cr->line_to(xx, line_y(v));
+                first = false;
+            }
+            cr->stroke();
+            for (const Key &k : c.keys.at("volume")) {
+                const Micros kt = c.key_to_timeline(k.t);
+                if (kt < c.start || kt > c.end())
+                    continue;
+                cr->arc(x_of(kt), line_y(k.v), 3.5, 0, 2 * M_PI);
+                cr->set_source_rgba(1, 0.85, 0.35, 1);
+                cr->fill_preserve();
+                cr->set_source_rgba(0.1, 0.08, 0.02, 0.9);
+                cr->set_line_width(1);
+                cr->stroke();
+            }
+        } else {
+            const double vy = line_y(c.volume);
+            double fin = 0, fout = 0;
+            if (const Effect *f = c.effect("afade")) {
+                fin = effect_value(*f, "in") * pps_;
+                fout = effect_value(*f, "out") * pps_;
+            }
+            cr->move_to(x0, fin > 0 ? wtop + wh : vy);
+            cr->line_to(x0 + fin, vy);
+            cr->line_to(x1 - fout, vy);
+            cr->line_to(x1, fout > 0 ? wtop + wh : vy);
+            cr->stroke();
         }
-        cr->move_to(x0, fin > 0 ? wtop + wh : vy);
-        cr->line_to(x0 + fin, vy);
-        cr->line_to(x1 - fout, vy);
-        cr->line_to(x1, fout > 0 ? wtop + wh : vy);
-        cr->stroke();
+    }
+    // Keyframe diamonds for picture properties, along the bottom edge.
+    if (!audio && !c.keys.empty()) {
+        std::set<Micros> times;
+        for (const auto &kv : c.keys)
+            for (const Key &k : kv.second) {
+                const Micros kt = c.key_to_timeline(k.t);
+                if (kt >= c.start && kt <= c.end())
+                    times.insert(kt);
+            }
+        for (Micros kt : times) {
+            const double kx = x_of(kt), ky = y + h - 6;
+            cr->move_to(kx, ky - 4);
+            cr->line_to(kx + 4, ky);
+            cr->line_to(kx, ky + 4);
+            cr->line_to(kx - 4, ky);
+            cr->close_path();
+            cr->set_source_rgba(1, 0.85, 0.35, 1);
+            cr->fill_preserve();
+            cr->set_source_rgba(0.1, 0.08, 0.02, 0.9);
+            cr->set_line_width(1);
+            cr->stroke();
+        }
     }
     // Fade shapes for picture fades.
     if (!audio)
@@ -1116,12 +1289,27 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
     // Transition in: a light wedge with its kind.
     if (c.transition > 0 && p.previous_adjacent(c.id)) {
         const double tw = c.transition / double(kSecond) * pps_;
+        const Micros lead = p.transition_lead(c);
         cr->set_source_rgba(1, 1, 1, 0.20);
-        cr->move_to(x0, y + hh);
-        cr->line_to(x0 + tw, y + hh);
-        cr->line_to(x0, y + h);
-        cr->close_path();
-        cr->fill();
+        if (lead > 0) {
+            // Played before the cut (the clip before has no media to spare):
+            // the wedge sits on the end of the clip before.
+            cr->save();
+            cr->reset_clip();
+            const double lx = x_of(c.start - lead);
+            cr->move_to(lx, y + h);
+            cr->line_to(x0, y + hh);
+            cr->line_to(x0, y + h);
+            cr->close_path();
+            cr->fill();
+            cr->restore();
+        } else {
+            cr->move_to(x0, y + hh);
+            cr->line_to(x0 + tw, y + hh);
+            cr->line_to(x0, y + h);
+            cr->close_path();
+            cr->fill();
+        }
         if (tw > 34 && h > 30) {
             static const char *kShort[] = {"Fade", "Dip", "Dip", "Wipe", "Slide"};
             const int ti = std::clamp(int(c.transition_type), 0, kTransitionTypes - 1);
@@ -1200,8 +1388,34 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
     cr->set_source_rgba(1, 1, 1, 0.16);
     cr->stroke();
 
+    // Fade handles: knobs on the top corners of the selected or hovered
+    // clip. Drag one in to fade in or out; the shape shows the fade.
+    if ((sel || hover_clip_ == c.id) && x1 - x0 >= 44 && !t.locked) {
+        double ix, ox, cy;
+        fade_handles(c, r, &ix, &ox, &cy);
+        for (double hx : {ix, ox}) {
+            cr->arc(hx, cy, 4.5, 0, 2 * M_PI);
+            cr->set_source_rgba(0.08, 0.08, 0.1, 0.9);
+            cr->fill_preserve();
+            cr->set_source_rgba(1, 1, 1, 0.95);
+            cr->set_line_width(1.4);
+            cr->stroke();
+        }
+    }
+
+    // Speed and freeze frame badges.
+    if ((c.speed != 1.0 || c.hold > 0) && cw > 60) {
+        char buf[32];
+        if (c.hold > 0)
+            std::snprintf(buf, sizeof buf, "❄ Freeze");
+        else
+            std::snprintf(buf, sizeof buf, "%d%%", int(std::lround(c.speed * 100)));
+        const double bx = std::min(x1, canvas_w) - (c.hold > 0 ? 50 : 44);
+        theme::pill(cr, canvas_, std::max(bx, std::max(x0, 0.0) + 4), y + h - 19, buf, {1.0, 0.82, 0.45}, 7.5);
+    }
+
     // Out-of-sync badge for a split pair (J and L cuts).
-    if (!c.link && c.pair && audio) {
+    if (!c.link && c.pair && audio && c.speed == 1.0) {
         if (const Clip *v = p.clip(c.pair)) {
             const Micros off = (c.start - c.in) - (v->start - v->in);
             if (std::llabs(off) >= p.frame_time(1)) {
@@ -1283,6 +1497,46 @@ bool TimelineView::on_press(GdkEventButton *e) {
     canvas_.grab_focus();
     pointer_time_ = std::max<Micros>(0, time_at(e->x));
     if (e->type == GDK_2BUTTON_PRESS && e->button == 1) {
+        // Volume points: double-click a point to remove it, the line to add one.
+        int idx = -1;
+        if (const int vid = volume_point_at(e->x, int(e->y), &idx)) {
+            drag_ = Drag::None;
+            editor_.edit("Remove volume point", [&](Project &p) {
+                Clip *c = p.clip(vid);
+                if (!c || !p.editable(vid) || !c->has_keys("volume"))
+                    return false;
+                auto &k = c->keys["volume"];
+                if (idx >= int(k.size()))
+                    return false;
+                k.erase(k.begin() + idx);
+                if (k.empty()) {
+                    c->keys.erase("volume");
+                }
+                p.touch();
+                return true;
+            });
+            signal_hint.emit("Volume point removed");
+            return true;
+        }
+        if (const int vid = volume_line_at(e->x, int(e->y))) {
+            drag_ = Drag::None;
+            const Micros t = editor_.project.frame_floor(time_at(e->x));
+            editor_.edit("Add volume point", [&](Project &p) {
+                Clip *c = p.clip(vid);
+                if (!c || !p.editable(vid))
+                    return false;
+                // The first point keeps the clip's level everywhere else.
+                if (!c->has_keys("volume")) {
+                    c->set_key("volume", c->start, c->volume, 0);
+                    c->set_key("volume", std::max(c->start, c->end() - 1), c->volume, 0);
+                }
+                c->set_key("volume", t, c->key_value("volume", t, c->volume), p.frame_time(1) / 2);
+                p.touch();
+                return true;
+            });
+            signal_hint.emit("Volume point added: drag it up or down; double-click it to remove it");
+            return true;
+        }
         int edge;
         if (int id = clip_at(e->x, int(e->y), &edge))
             signal_clip_activate.emit(id);
@@ -1313,22 +1567,103 @@ bool TimelineView::on_press(GdkEventButton *e) {
         }
         return true;
     }
+    if (e->button == 1 && tool_ == Tool::Select && !(e->state & (GDK_CONTROL_MASK | GDK_SHIFT_MASK))) {
+        int idx = -1;
+        int vid = volume_point_at(e->x, int(e->y), &idx);
+        Project base = editor_.project;
+        if (!vid) {
+            // Grabbing an animated line anywhere makes a new point there.
+            const int lid = volume_line_at(e->x, int(e->y));
+            if (lid && base.clip(lid)->has_keys("volume")) {
+                Clip *c = base.clip(lid);
+                const Micros t = base.frame_floor(time_at(e->x));
+                c->set_key("volume", t, c->key_value("volume", t, c->volume), base.frame_time(1) / 2);
+                const auto &k = c->keys.at("volume");
+                const Micros kt = c->key_time(t);
+                for (std::size_t i = 0; i < k.size(); ++i)
+                    if (std::llabs(k[i].t - kt) <= c->source_span(base.frame_time(1)))
+                        idx = int(i);
+                vid = idx >= 0 ? lid : 0;
+            }
+        }
+        if (vid) {
+            editor_.select(vid);
+            drag_clip_ = vid;
+            drag_key_ = idx;
+            drag_x0_ = e->x;
+            drag_y0_ = int(e->y);
+            drag_base_ = base;
+            drag_started_ = false;
+            drag_bubble_.clear();
+            drag_ = Drag::VolPoint;
+            return true;
+        }
+        int side = 0;
+        if (const int fid = fade_handle_at(e->x, int(e->y), &side)) {
+            editor_.select(fid);
+            drag_clip_ = fid;
+            drag_x0_ = e->x;
+            drag_y0_ = int(e->y);
+            drag_base_ = editor_.project;
+            drag_started_ = false;
+            drag_bubble_.clear();
+            drag_ = side < 0 ? Drag::FadeIn : Drag::FadeOut;
+            return true;
+        }
+    }
     int edge = 0;
     const int id = clip_at(e->x, int(e->y), &edge);
     if (e->button == 3) {
         if (id) {
-            editor_.select(id);
+            // Keep a multi-selection when right-clicking one of its clips.
+            if (!editor_.is_selected(id))
+                editor_.select(id);
             signal_clip_menu.emit(id, e);
         }
         return true;
     }
     if (e->button != 1)
         return true;
+    const bool ctrl = e->state & GDK_CONTROL_MASK;
+    const bool shift = e->state & GDK_SHIFT_MASK;
     if (!id) {
-        editor_.select(0);
-        // Clicking empty space moves the playhead there, like the ruler.
+        // Clicking empty space moves the playhead there, like the ruler;
+        // dragging draws a selection box.
+        box_before_ = (ctrl || shift) ? editor_.selection() : std::vector<int>{};
+        if (!ctrl && !shift)
+            editor_.select(0);
         signal_seek.emit(editor_.project.frame_floor(pointer_time_));
-        drag_ = Drag::Scrub;
+        drag_ = Drag::Box;
+        box_x0_ = box_x1_ = e->x;
+        box_y0_ = box_y1_ = e->y;
+        drag_x0_ = e->x;
+        drag_y0_ = int(e->y);
+        drag_started_ = false;
+        return true;
+    }
+    if (tool_ == Tool::Select && ctrl) {
+        editor_.toggle_select(id);
+        return true;
+    }
+    if (tool_ == Tool::Select && shift && editor_.selected() && editor_.selected() != id) {
+        // Range: every clip between the primary and this one, on the tracks
+        // between them.
+        const Project &p = editor_.project;
+        const Clip *a = p.clip(editor_.selected());
+        const Clip *b = p.clip(id);
+        const Row *ra = row_of(p.track_of(a->id)->id);
+        const Row *rb = row_of(p.track_of(b->id)->id);
+        const Micros t0 = std::min(a->start, b->start), t1 = std::max(a->end(), b->end());
+        const int y0 = std::min(ra->y, rb->y), y1 = std::max(ra->y, rb->y);
+        std::vector<int> ids = editor_.selection();
+        for (const auto &r : rows_) {
+            if (r.y < y0 || r.y > y1)
+                continue;
+            for (const auto &c : p.track(r.track)->clips)
+                if (c.start < t1 && c.end() > t0)
+                    ids.push_back(c.id);
+        }
+        editor_.select_set(ids, id);
         return true;
     }
     if (tool_ == Tool::Razor) {
@@ -1337,7 +1672,11 @@ bool TimelineView::on_press(GdkEventButton *e) {
         editor_.edit("Split clip", [&](Project &p) { return p.split(id, t, with) != 0; });
         return true;
     }
-    editor_.select(id);
+    const bool group = editor_.is_selected(id) && editor_.selection().size() > 1;
+    if (!group)
+        editor_.select(id);
+    else
+        editor_.select_set(editor_.selection(), id);
     if (!editor_.project.editable(id)) {
         signal_hint.emit("That track is locked.");
         return true;
@@ -1358,6 +1697,11 @@ bool TimelineView::on_press(GdkEventButton *e) {
         drag_ = Drag::TrimOut;
     else
         drag_ = Drag::Move;
+    if (drag_ == Drag::Move && group) {
+        drag_ = Drag::MoveMany;
+        drag_many_ = editor_.selection();
+        return true;
+    }
     // Audio volume line.
     if (drag_ == Drag::Move && t->kind == TrackKind::Audio) {
         const Row *r = row_of(t->id);
@@ -1421,10 +1765,17 @@ void TimelineView::apply_drag(double x, int y, guint state) {
             snap_guide_ = st;
         }
         start = tmp.frame_floor(std::max<Micros>(0, start));
-        Micros new_in = base->in + (start - base->start);
-        if (base->kind == ClipKind::Media)
-            new_in = std::max<Micros>(0, new_in);
-        new_in = std::min(new_in, base->out - tmp.frame_time(1));
+        Micros new_in;
+        if (base->hold > 0) {
+            // A freeze frame: the edge sets how long it holds.
+            start = std::min(start, base->end() - tmp.frame_time(1));
+            new_in = base->in + (start - base->start);
+        } else {
+            new_in = base->in + base->source_span(start - base->start);
+            if (base->kind == ClipKind::Media)
+                new_in = std::max<Micros>(0, new_in);
+            new_in = std::min(new_in, base->out - base->source_span(tmp.frame_time(1)));
+        }
         ok = tmp.trim_in(drag_clip_, new_in, with);
         std::snprintf(label, sizeof label, "Start %s, length %s", format_time(tmp.clip(drag_clip_)->start, tmp.fps()).c_str(),
                       format_time(tmp.clip(drag_clip_)->duration(), tmp.fps()).c_str());
@@ -1446,10 +1797,16 @@ void TimelineView::apply_drag(double x, int y, guint state) {
             end = st;
             snap_guide_ = st;
         }
-        Micros new_out = base->out + (tmp.frame_floor(end) - base->end());
-        if (base->kind == ClipKind::Media && base->source_length > 0)
-            new_out = std::min(new_out, base->source_length);
-        new_out = std::max(new_out, base->in + tmp.frame_time(1));
+        Micros new_out;
+        if (base->hold > 0) {
+            end = std::max(tmp.frame_floor(end), base->start + tmp.frame_time(1));
+            new_out = base->out + (end - base->end());
+        } else {
+            new_out = base->out + base->source_span(tmp.frame_floor(end) - base->end());
+            if (base->kind == ClipKind::Media && base->source_length > 0)
+                new_out = std::min(new_out, base->source_length);
+            new_out = std::max(new_out, base->in + base->source_span(tmp.frame_time(1)));
+        }
         const bool rip = ripple || (state & GDK_SHIFT_MASK);
         ok = tmp.trim_out(drag_clip_, new_out, with, rip);
         std::snprintf(label, sizeof label, "%sLength %s", rip ? "Ripple trim \u00b7 " : "",
@@ -1464,6 +1821,73 @@ void TimelineView::apply_drag(double x, int y, guint state) {
         }
         break;
     }
+    case Drag::VolPoint: {
+        Clip *c = tmp.clip(drag_clip_);
+        if (!c->has_keys("volume") || drag_key_ < 0 || drag_key_ >= int(c->keys["volume"].size()))
+            break;
+        auto &k = c->keys["volume"];
+        const Row *r = row_of(drag_base_.track_of(drag_clip_)->id);
+        double top, wh;
+        volume_band(*r, &top, &wh);
+        const Key &b0 = base->keys.at("volume")[std::size_t(drag_key_)];
+        double v = std::clamp(b0.v - (y - drag_y0_) / wh * 2.0, 0.0, 2.0);
+        v = std::round(v * 100) / 100;
+        // Time: between its neighbours and inside the clip, on frames.
+        Micros t = tmp.frame_floor(base->key_to_timeline(b0.t) + dt);
+        t = std::clamp(t, c->start, std::max(c->start, c->end() - 1));
+        Micros kt = c->key_time(t);
+        const Micros gap = c->source_span(tmp.frame_time(1));
+        if (drag_key_ > 0)
+            kt = std::max(kt, k[std::size_t(drag_key_ - 1)].t + gap);
+        if (drag_key_ + 1 < int(k.size()))
+            kt = std::min(kt, k[std::size_t(drag_key_ + 1)].t - gap);
+        k[std::size_t(drag_key_)] = {kt, v};
+        tmp.touch();
+        ok = true;
+        const double db = v > 0 ? 20 * std::log10(v) : -INFINITY;
+        if (v > 0)
+            std::snprintf(label, sizeof label, "Volume %.0f %% (%+.1f dB) at %s", v * 100, db,
+                          format_time(c->key_to_timeline(kt), tmp.fps()).c_str());
+        else
+            std::snprintf(label, sizeof label, "Silent at %s", format_time(c->key_to_timeline(kt), tmp.fps()).c_str());
+        signal_hint.emit(label);
+        drag_bubble_ = label;
+        break;
+    }
+    case Drag::FadeIn:
+    case Drag::FadeOut: {
+        const bool in = drag_ == Drag::FadeIn;
+        const Track *t = drag_base_.track_of(drag_clip_);
+        const char *type = fade_type(*t);
+        const double len = double(base->duration()) / kSecond;
+        // Pointer distance from the clip's edge, in seconds, to 0.1 s.
+        const double edge_x = in ? x_of(base->start) : x_of(base->end());
+        double v = (in ? x - edge_x : edge_x - x) / pps_;
+        v = std::clamp(std::round(v * 10) / 10, 0.0, std::min(10.0, len));
+        Clip *c = tmp.clip(drag_clip_);
+        Effect *f = nullptr;
+        for (auto &e : c->effects)
+            if (e.type == type)
+                f = &e;
+        if (!f) {
+            Effect e = make_effect(type);
+            e.params["in"] = 0;
+            e.params["out"] = 0;
+            c->effects.push_back(e);
+            f = &c->effects.back();
+        }
+        f->enabled = true;
+        // The two fades may not overlap.
+        const double other = f->params[in ? "out" : "in"];
+        v = std::min(v, std::max(0.0, len - other));
+        f->params[in ? "in" : "out"] = v;
+        tmp.touch();
+        ok = true;
+        std::snprintf(label, sizeof label, "%s %.1f s", in ? "Fade in" : "Fade out", v);
+        signal_hint.emit(std::string(label) + (v > 0 ? "" : " (no fade)"));
+        drag_bubble_ = label;
+        break;
+    }
     case Drag::Volume: {
         const Track *t = drag_base_.track_of(drag_clip_);
         const Row *r = row_of(t->id);
@@ -1474,6 +1898,39 @@ void TimelineView::apply_drag(double x, int y, guint state) {
         std::snprintf(label, sizeof label, "Clip volume %.0f %%", tmp.clip(drag_clip_)->volume * 100);
         signal_hint.emit(label);
         drag_bubble_ = label;
+        break;
+    }
+    case Drag::MoveMany: {
+        // The clicked clip leads; the rest keep their distance to it.
+        std::vector<int> excl;
+        for (int id : drag_many_) {
+            excl.push_back(id);
+            if (const Clip *k = drag_base_.clip(id))
+                if (k->link)
+                    excl.push_back(k->link);
+        }
+        Micros start = std::max<Micros>(0, base->start + dt);
+        bool s1 = false, s2 = false;
+        const Micros a = snap(start, excl, &s1);
+        const Micros b = snap(start + base->duration(), excl, &s2);
+        if (s1 && (!s2 || std::llabs(a - start) <= std::llabs(b - start - base->duration()))) {
+            start = a;
+            snap_guide_ = a;
+        } else if (s2) {
+            start = b - base->duration();
+            snap_guide_ = b;
+        }
+        start = tmp.frame_floor(std::max<Micros>(0, start));
+        Micros d = start - base->start;
+        Micros earliest = base->start;
+        for (int id : drag_many_)
+            if (const Clip *k = drag_base_.clip(id))
+                earliest = std::min(earliest, k->start);
+        d = std::max(d, -earliest);
+        ok = tmp.move_many(drag_many_, d, with);
+        std::snprintf(label, sizeof label, "Move %zu clips by %+.2f s", drag_many_.size(), double(d) / kSecond);
+        signal_hint.emit(label);
+        drag_bubble_ = label + 5;
         break;
     }
     default:
@@ -1508,13 +1965,27 @@ bool TimelineView::on_motion(GdkEventMotion *e) {
         signal_seek.emit(editor_.project.frame_floor(t));
         return true;
     }
+    if (drag_ == Drag::Box) {
+        if (!drag_started_ && std::fabs(e->x - drag_x0_) < 4 && std::abs(int(e->y) - drag_y0_) < 4)
+            return true;
+        drag_started_ = true;
+        box_x1_ = e->x;
+        box_y1_ = std::max<double>(kRuler, e->y);
+        update_box_selection(e->state);
+        canvas_.queue_draw();
+        return true;
+    }
     if (drag_ != Drag::None) {
         if (!drag_started_) {
             if (std::fabs(e->x - drag_x0_) < 3 && std::abs(int(e->y) - drag_y0_) < 3)
                 return true;
             drag_started_ = true;
             const char *label = drag_ == Drag::Move      ? "Move clip"
+                                : drag_ == Drag::MoveMany ? "Move clips"
                                 : drag_ == Drag::Volume  ? "Clip volume"
+                                : drag_ == Drag::VolPoint ? "Volume point"
+                                : drag_ == Drag::FadeIn  ? "Fade in"
+                                : drag_ == Drag::FadeOut ? "Fade out"
                                 : drag_ == Drag::TrimIn  ? "Trim clip start"
                                                          : "Trim clip end";
             editor_.begin_drag(label);
@@ -1523,13 +1994,19 @@ bool TimelineView::on_motion(GdkEventMotion *e) {
         return true;
     }
     int edge = 0;
+    int fside = 0;
+    const int fid = tool_ == Tool::Select ? fade_handle_at(e->x, int(e->y), &fside) : 0;
     const int id = clip_at(e->x, int(e->y), &edge);
+    if (fid)
+        edge = 2 * fside;  // a fade handle: its own cursor
     if (id != hover_clip_ || edge != hover_edge_ || tool_ == Tool::Razor) {
         hover_clip_ = id;
         hover_edge_ = edge;
         if (auto win = canvas_.get_window()) {
             if (tool_ == Tool::Razor)
                 win->set_cursor(Gdk::Cursor::create(canvas_.get_display(), "crosshair"));
+            else if (edge == 2 || edge == -2)
+                win->set_cursor(Gdk::Cursor::create(canvas_.get_display(), "col-resize"));
             else if (edge)
                 win->set_cursor(Gdk::Cursor::create(canvas_.get_display(), edge < 0 ? "w-resize" : "e-resize"));
             else
@@ -1540,7 +2017,35 @@ bool TimelineView::on_motion(GdkEventMotion *e) {
     return true;
 }
 
+void TimelineView::update_box_selection(guint state) {
+    (void)state;
+    const double xa = std::min(box_x0_, box_x1_), xb = std::max(box_x0_, box_x1_);
+    const double ya = std::min(box_y0_, box_y1_), yb = std::max(box_y0_, box_y1_);
+    std::vector<int> ids = box_before_;
+    const Project &p = editor_.project;
+    for (const auto &r : rows_) {
+        if (r.y + r.h - 5 < ya || r.y + 2 > yb)
+            continue;
+        const Track *t = p.track(r.track);
+        if (!t)
+            continue;
+        for (const auto &c : t->clips)
+            if (x_of(c.start) < xb && x_of(c.end()) > xa)
+                ids.push_back(c.id);
+    }
+    editor_.select_set(ids);
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%zu clip(s) selected", editor_.selection().size());
+    signal_hint.emit(buf);
+}
+
 bool TimelineView::on_release(GdkEventButton *) {
+    if (drag_ == Drag::Box) {
+        drag_ = Drag::None;
+        drag_started_ = false;
+        canvas_.queue_draw();
+        return true;
+    }
     const bool moved = drag_ == Drag::Move && drag_started_;
     if (drag_ != Drag::None && drag_ != Drag::Scrub && drag_started_)
         editor_.end_drag();
@@ -1570,7 +2075,16 @@ bool TimelineView::on_release(GdkEventButton *) {
 }
 
 bool TimelineView::cancel_drag() {
-    if ((drag_ != Drag::Move && drag_ != Drag::TrimIn && drag_ != Drag::TrimOut && drag_ != Drag::Volume) ||
+    if (drag_ == Drag::Box) {
+        // Esc during a drag box: back to the selection before it.
+        drag_ = Drag::None;
+        drag_started_ = false;
+        editor_.select_set(box_before_);
+        canvas_.queue_draw();
+        return true;
+    }
+    if ((drag_ != Drag::Move && drag_ != Drag::MoveMany && drag_ != Drag::TrimIn && drag_ != Drag::TrimOut &&
+         drag_ != Drag::Volume && drag_ != Drag::FadeIn && drag_ != Drag::FadeOut && drag_ != Drag::VolPoint) ||
         !drag_started_)
         return false;
     drag_ = Drag::None;
