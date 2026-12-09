@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "preview_engine.hpp"
+#include "frame_clock.hpp"
 
 #include <glib.h>
 
@@ -404,7 +405,7 @@ void PreviewEngine::run() {
             }
             std::int64_t k;
             if (uncapped_) {
-                k = last_frame == INT64_MIN ? play_base / frame_us : last_frame + 1;
+                k = last_frame == INT64_MIN ? preview_frame_at(snapshot_, play_base) : last_frame + 1;
             } else {
                 Micros now;
                 if (audio_running_ && audio_clock_wall_ != 0) {
@@ -418,10 +419,11 @@ void PreviewEngine::run() {
                     const double el = std::chrono::duration<double, std::micro>(Clock::now() - play_wall).count();
                     now = play_base + Micros(el * speed);
                 }
-                k = now >= 0 ? now / frame_us : -1;
+                k = preview_frame_at(snapshot_, now);
                 if (k == last_frame) {
                     // Too early for the next frame: wait for it, or for a seek.
-                    const Micros wait = std::max<Micros>(500, speed > 0 ? (k + 1) * frame_us - now : 2000);
+                    const Micros wait =
+                        std::max<Micros>(500, speed > 0 ? preview_frame_time(snapshot_, k + 1) - now : 2000);
                     std::unique_lock<std::mutex> lock(mutex_);
                     cv_.wait_for(lock, std::chrono::microseconds(std::min<Micros>(wait, 20000)),
                                  [&] { return quit_ || seek_pending_ || dirty_ || rebuild_; });
@@ -432,7 +434,7 @@ void PreviewEngine::run() {
                     stats_.skipped += std::llabs(k - last_frame) - 1;
                 }
             }
-            t = k * frame_us;
+            t = preview_frame_time(snapshot_, k);
             if (t >= duration) {
                 if (uncapped_) {
                     // Loop, so a benchmark can run longer than the project.
@@ -479,7 +481,7 @@ void PreviewEngine::run() {
         out.render_ms = std::chrono::duration<double, std::milli>(r1 - r0).count();
         out.time = t;
         position_ = t;
-        last_frame = t / frame_us;
+        last_frame = preview_frame_at(snapshot_, t);
         if (stop_now) {
             playing_ = false;
             ended_ = true;

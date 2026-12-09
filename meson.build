@@ -225,6 +225,15 @@ test_history = executable(
 )
 test('history', test_history)
 
+# Preview frame clock: no lag or drift over an hour (review-1 B3).
+test_frame_clock = executable(
+  'test_frame_clock',
+  files('tests/test_frame_clock.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('frame_clock', test_frame_clock)
+
 # Esc during a drag: back to the state before the drag, no undo step.
 test_drag_cancel = executable(
   'test_drag_cancel',
