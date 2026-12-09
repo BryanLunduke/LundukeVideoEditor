@@ -16,7 +16,7 @@ Glib::RefPtr<App> App::create() {
     return Glib::RefPtr<App>(new App());
 }
 
-App::App() : Gtk::Application("org.lunduke.LundukeVideoEditor", Gio::APPLICATION_FLAGS_NONE) {}
+App::App() : Gtk::Application("org.lunduke.LundukeVideoEditor", Gio::APPLICATION_NON_UNIQUE) {}
 
 void App::on_startup() {
     Gtk::Application::on_startup();
@@ -44,7 +44,7 @@ void App::on_activate() {
 void App::ensure_window() {
     if (window_)
         return;
-    window_ = new MainWindow();
+    window_ = new MainWindow(spike_);
     add_window(*window_);
     window_->signal_hide().connect([this] {
         if (!window_)

@@ -8,6 +8,7 @@
 class App : public Gtk::Application {
 public:
     static Glib::RefPtr<App> create();
+    void set_spike(const SpikeOptions &spike) { spike_ = spike; }
 
 protected:
     App();
@@ -20,4 +21,5 @@ private:
     void install_icon();
     void install_accels();
     MainWindow *window_ = nullptr;
+    SpikeOptions spike_;
 };

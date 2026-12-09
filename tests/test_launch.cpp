@@ -36,5 +36,19 @@ int main() {
         const auto r = parse_launch_args(2, argv);
         CHECK(r.unknown.size() == 1);
     }
+    {
+        char a0[] = "lve", a1[] = "--spike", a2[] = "/tmp/s", a3[] = "--quality", a4[] = "full", a5[] = "--start",
+             a6[] = "6.5", a7[] = "--play", a8[] = "--proxies";
+        char *argv[] = {a0, a1, a2, a3, a4, a5, a6, a7, a8, nullptr};
+        const auto r = parse_launch_args(9, argv);
+        CHECK(r.spike_dir == "/tmp/s" && r.spike_quality == "full" && r.spike_start == 6.5);
+        CHECK(r.spike_play && r.spike_proxies && r.unknown.empty() && r.error.empty());
+    }
+    {
+        char a0[] = "lve", a1[] = "--spike";
+        char *argv[] = {a0, a1, nullptr};
+        const auto r = parse_launch_args(2, argv);
+        CHECK(!r.error.empty());
+    }
     return failures == 0 ? 0 : 1;
 }

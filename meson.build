@@ -15,6 +15,48 @@ project(
 gtkmm_dep = dependency('gtkmm-3.0', version: '>=3.24')
 gdk_x11_dep = dependency('gdk-x11-3.0')
 
+# The engine: FFmpeg's libraries (already on the LCOS image through libmpv)
+# plus pango-cairo for text overlays. No GStreamer, no MLT, no Qt.
+av_deps = [
+  dependency('libavformat'),
+  dependency('libavcodec'),
+  dependency('libavfilter'),
+  dependency('libavutil'),
+  dependency('libswscale'),
+  dependency('libswresample'),
+]
+pangocairo_dep = dependency('pangocairo')
+epoxy_dep = dependency('epoxy')
+thread_dep = dependency('threads')
+
+engine_lib = static_library(
+  'lve-engine',
+  files(
+    'src/engine/timeline.cpp',
+    'src/engine/media.cpp',
+    'src/engine/overlay_render.cpp',
+    'src/engine/compositor.cpp',
+    'src/engine/audio_mixer.cpp',
+    'src/engine/writer.cpp',
+    'src/engine/exporter.cpp',
+    'src/engine/samples.cpp',
+  ),
+  dependencies: [av_deps, pangocairo_dep],
+)
+engine_dep = declare_dependency(
+  link_with: engine_lib,
+  dependencies: [av_deps, pangocairo_dep],
+)
+
+# Engine spike CLI: sample media, export, preview-vs-export compare, bench.
+# A development tool; not installed.
+lve_spike = executable(
+  'lve-spike',
+  files('src/spike/lve_spike.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+
 icon_installed = join_paths(get_option('prefix'), get_option('datadir'), 'icons/hicolor/scalable/apps/org.lunduke.LundukeVideoEditor.svg')
 
 app_cpp_args = [
@@ -28,8 +70,11 @@ lunduke_video_editor = executable(
     'src/main.cpp',
     'src/application.cpp',
     'src/main_window.cpp',
+    'src/preview/preview_engine.cpp',
+    'src/preview/preview_area.cpp',
+    'src/preview/timeline_view.cpp',
   ),
-  dependencies: [gtkmm_dep, gdk_x11_dep],
+  dependencies: [gtkmm_dep, gdk_x11_dep, engine_dep, epoxy_dep, thread_dep],
   cpp_args: app_cpp_args,
   install: true,
 )
@@ -40,6 +85,23 @@ test_launch = executable(
   install: false,
 )
 test('launch', test_launch)
+
+test_timeline = executable(
+  'test_timeline',
+  files('tests/test_timeline.cpp', 'src/engine/timeline.cpp'),
+  install: false,
+)
+test('timeline', test_timeline)
+
+# End to end without a GUI: generate 4 s samples, export a 6 s project
+# through the graph, check the streams, and compare export with preview.
+test(
+  'engine_export',
+  find_program('tests/engine_export.sh'),
+  args: [lve_spike.full_path()],
+  timeout: 300,
+  is_parallel: false,
+)
 
 test(
   'cli',

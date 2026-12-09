@@ -3,8 +3,9 @@
 # The package version is taken from debian/changelog (dpkg-parsechangelog -S Version).
 #
 # Build-Depends for this script (it is not a dpkg-buildpackage source package):
-# meson, ninja-build, g++, pkg-config, libgtkmm-3.0-dev,
-# dpkg-dev, plus xvfb and xauth.
+# meson, ninja-build, g++, pkg-config, libgtkmm-3.0-dev, libavformat-dev,
+# libavcodec-dev, libavfilter-dev, libavutil-dev, libswscale-dev,
+# libswresample-dev, libepoxy-dev, dpkg-dev, plus xvfb and xauth.
 set -eu
 
 # Match the other LCOS apps: a package build has a display available. If the
