@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Lunduke Video Editor
+Comment=Cut and edit videos
+Exec=lunduke-video-editor %f
+Icon=org.lunduke.LundukeVideoEditor
+Terminal=false
+Type=Application
+Categories=AudioVideo;Video;AudioVideoEditing;
+Keywords=Video;Editor;Edit;Cut;Timeline;Movie;
+StartupNotify=true
+StartupWMClass=lunduke-video-editor

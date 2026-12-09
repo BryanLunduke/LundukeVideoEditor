@@ -1,0 +1,20 @@
+#!/usr/bin/make -f
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+export DEB_CFLAGS_MAINT_APPEND = -fno-ident
+export DEB_CXXFLAGS_MAINT_APPEND = -fno-ident
+
+# Some images point c++ at clang, which cannot link libstdc++. This package
+# is built with g++ (same policy as packaging/build-deb.sh).
+export CXX = g++
+
+# build/ is the local meson directory, so the build target cannot be a
+# pattern rule or an un-phony file target.
+build:
+	dh build --buildsystem=meson
+.PHONY: build
+
+%:
+	dh $@ --buildsystem=meson
+
+override_dh_auto_test:
+	dh_auto_test -- --print-errorlogs

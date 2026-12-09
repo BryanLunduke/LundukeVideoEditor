@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.lunduke.LundukeVideoEditor</id>
+  <name>Lunduke Video Editor</name>
+  <summary>Simple, fast video editor for LCOS</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <developer id="org.lunduke">
+    <name>Bryan Lunduke</name>
+  </developer>
+  <description>
+    <p>
+      Lunduke Video Editor is a simple, fast non-linear video editor for the XLibre
+      desktop on LCOS. Video and audio tracks are edited separately, text and image
+      overlays are drawn on the preview, and effects show up live. It uses GTK 3 and
+      FFmpeg's libraries, with no Qt.
+    </p>
+  </description>
+  <url type="homepage">https://github.com/BryanLunduke/LundukeVideoEditor</url>
+  <launchable type="desktop-id">org.lunduke.LundukeVideoEditor.desktop</launchable>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0~spike" date="2026-12-08" type="development"/>
+  </releases>
+</component>

@@ -1,0 +1,7 @@
+lunduke-video-editor (0.1.0~spike-1) UNRELEASED; urgency=medium
+
+  * Initial skeleton: Meson build, an empty Layout A (Classic) gtkmm-3
+    window, desktop file, icon, AppStream metadata, and man page.
+  * docs/PROPOSAL.md and the UI mockups.
+
+ -- LCOS <lcos@lunduke.com>  Wed, 09 Dec 2026 01:45:00 +0000

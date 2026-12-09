@@ -1,0 +1,21 @@
+Source: lunduke-video-editor
+Section: video
+Priority: optional
+Maintainer: LCOS <lcos@lunduke.com>
+Homepage: https://lunduke.com
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+Build-Depends: debhelper-compat (= 13),
+ meson,
+ ninja-build,
+ pkgconf,
+ libgtkmm-3.0-dev
+
+Package: lunduke-video-editor
+Architecture: amd64
+Depends: ${shlibs:Depends}, ${misc:Depends}, librsvg2-common, desktop-file-utils, gtk-update-icon-cache
+Description: Lunduke Video Editor, a simple GTK 3 video editor for LCOS
+ Lunduke Video Editor is a simple, fast non-linear video editor for the
+ XLibre desktop. It uses GTK 3 and FFmpeg's libraries, with no Qt.
+ .
+ This is an early development build.

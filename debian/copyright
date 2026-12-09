@@ -1,0 +1,20 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: lunduke-video-editor
+Source: https://lunduke.com
+
+Files: *
+Copyright: 2026 Bryan Lunduke
+License: GPL-3.0-or-later
+
+Files: data/org.lunduke.LundukeVideoEditor.metainfo.xml
+Copyright: 2026 Bryan Lunduke
+License: CC0-1.0
+
+License: GPL-3.0-or-later
+ The full text of the GPL is distributed in /usr/share/common-licenses/GPL-3
+ on Debian systems.
+
+License: CC0-1.0
+ The metadata in the AppStream file is dedicated to the public domain under
+ the CC0 1.0 Universal license. On Debian systems, the full text is in
+ /usr/share/common-licenses/CC0-1.0.
