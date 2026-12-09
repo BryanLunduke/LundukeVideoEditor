@@ -102,6 +102,22 @@ private:
     std::string short_name(const lve::Track &t) const;
 
     bool on_draw_canvas(const Cairo::RefPtr<Cairo::Context> &cr);
+    void draw_layer(const Cairo::RefPtr<Cairo::Context> &cr, int w, int h);
+    void draw_overlay(const Cairo::RefPtr<Cairo::Context> &cr, int w, int h);
+    void redraw();  // anything but the playhead changed
+    struct LayerKey {
+        std::uint64_t revision = 0;
+        double pps = 0, scroll = 0;
+        int w = 0, h = 0, scale = 0;
+        bool operator==(const LayerKey &o) const {
+            return revision == o.revision && pps == o.pps && scroll == o.scroll && w == o.w && h == o.h &&
+                   scale == o.scale;
+        }
+    };
+    LayerKey layer_key_;
+    Cairo::RefPtr<Cairo::Surface> layer_;
+    bool layer_dirty_ = true;
+    bool shimmer_pending_ = false;
     void draw_ruler(const Cairo::RefPtr<Cairo::Context> &cr, int w);
     void draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const lve::Track &t, const lve::Clip &c, const Row &r,
                    int track_index);
@@ -114,7 +130,7 @@ private:
                  guint info, guint time);
     bool on_drag_motion_canvas(const Glib::RefPtr<Gdk::DragContext> &ctx, int x, int y, guint time);
     void apply_drag(double x, int y, guint state);
-    Glib::RefPtr<Gdk::Pixbuf> thumbs_for(const std::string &path, lve::ThumbStrip &info);
+    Cairo::RefPtr<Cairo::Surface> thumbs_for(const std::string &path, lve::ThumbStrip &info);
     void update_scroll();
     void apply_zoom(double pps, double anchor);
     int cut_clip_near(double x, int y) const;
@@ -198,7 +214,7 @@ private:
 
     Glib::RefPtr<Gtk::GestureZoom> pinch_;  // touchpad pinch zooms like Ctrl+scroll
     double pinch_base_ = 0;
-    std::map<std::string, std::pair<Glib::RefPtr<Gdk::Pixbuf>, lve::ThumbStrip>> thumbs_;
+    std::map<std::string, std::pair<Cairo::RefPtr<Cairo::Surface>, lve::ThumbStrip>> thumbs_;
     std::map<std::string, std::shared_ptr<const std::vector<std::uint8_t>>> peaks_;
     sigc::connection playhead_conn_, changed_conn_, media_conn_, selection_conn_;
 };

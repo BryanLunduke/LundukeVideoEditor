@@ -79,7 +79,7 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
     hadj_ = Gtk::Adjustment::create(0, 0, 60, 1, 10, 10);
     hscroll_.set_orientation(Gtk::ORIENTATION_HORIZONTAL);
     hscroll_.set_adjustment(hadj_);
-    hadj_->signal_value_changed().connect([this] { canvas_.queue_draw(); });
+    hadj_->signal_value_changed().connect([this] { redraw(); });
 
     time_label_.set_size_request(kHeaderWidth, kRuler);
     time_label_.set_xalign(0.1);
@@ -105,7 +105,7 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
     canvas_.signal_drag_motion().connect(sigc::mem_fun(*this, &TimelineView::on_drag_motion_canvas), false);
     canvas_.signal_drag_leave().connect([this](const Glib::RefPtr<Gdk::DragContext> &, guint) {
         drop_time_ = -1;
-        canvas_.queue_draw();
+        redraw();
     });
 
     right_.pack_start(canvas_, Gtk::PACK_EXPAND_WIDGET);
@@ -160,18 +160,20 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
     selection_conn_ = editor_.signal_selection.connect([this] {
         if (editor_.selected() && theme::animations())
             start_tick(sel_tick_, sel_t0_, 140);
-        canvas_.queue_draw();
+        redraw();
     });
     playhead_conn_ = editor_.signal_playhead.connect([this](bool from_preview) {
         if (from_preview)
             ensure_visible(editor_.playhead());
         time_label_.set_text(format_time(editor_.playhead(), editor_.project.fps()));
+        // Only the playhead moved: the cached clip layer stays valid
+        // (review-1 P2), so just repaint.
         canvas_.queue_draw();
     });
     media_conn_ = editor_.signal_media.connect([this] {
         thumbs_.clear();
         peaks_.clear();
-        canvas_.queue_draw();
+        redraw();
     });
     refresh();
 }
@@ -193,6 +195,13 @@ TimelineView::~TimelineView() {
     media_conn_.disconnect();
 }
 
+// Anything but the playhead changed: rebuild the cached clip layer on the
+// next paint.
+void TimelineView::redraw() {
+    layer_dirty_ = true;
+    canvas_.queue_draw();
+}
+
 // Redraw every frame for MS milliseconds after now (one short animation).
 void TimelineView::start_tick(guint &tick, gint64 &t0, int ms) {
     t0 = g_get_monotonic_time();
@@ -201,7 +210,7 @@ void TimelineView::start_tick(guint &tick, gint64 &t0, int ms) {
     guint *tp = &tick;
     gint64 *tp0 = &t0;
     tick = canvas_.add_tick_callback([this, tp, tp0, ms](const Glib::RefPtr<Gdk::FrameClock> &) {
-        canvas_.queue_draw();
+        redraw();
         if (g_get_monotonic_time() - *tp0 > gint64(ms) * 1000 + 20000) {
             *tp = 0;
             return false;
@@ -212,7 +221,7 @@ void TimelineView::start_tick(guint &tick, gint64 &t0, int ms) {
 
 void TimelineView::set_tool(Tool t) {
     tool_ = t;
-    canvas_.queue_draw();
+    redraw();
     if (auto win = canvas_.get_window()) {
         if (t == Tool::Razor)
             win->set_cursor(Gdk::Cursor::create(canvas_.get_display(), "crosshair"));
@@ -245,7 +254,7 @@ void TimelineView::apply_zoom(double pps, double anchor) {
     update_scroll();
     double value = anchor - (anchor_x >= 0 && anchor_x <= w ? anchor_x : w / 2) / pps_;
     hadj_->set_value(std::max(0.0, value));
-    canvas_.queue_draw();
+    redraw();
     signal_zoom_changed.emit(pps_);
 }
 
@@ -311,7 +320,7 @@ void TimelineView::refresh() {
     rebuild_headers();
     sync_headers();
     update_scroll();
-    canvas_.queue_draw();
+    redraw();
 }
 
 std::string TimelineView::short_name(const Track &t) const {
@@ -697,19 +706,29 @@ Micros TimelineView::snap(Micros t, const std::vector<int> &exclude, bool *snapp
     return t;
 }
 
-Glib::RefPtr<Gdk::Pixbuf> TimelineView::thumbs_for(const std::string &path, ThumbStrip &info) {
+// The filmstrip as a cairo surface, converted from the PNG once per strip.
+// Converting the whole strip with set_source_pixbuf for every tile on every
+// draw was most of the timeline's cost (review-1 P2).
+Cairo::RefPtr<Cairo::Surface> TimelineView::thumbs_for(const std::string &path, ThumbStrip &info) {
     auto it = thumbs_.find(path);
     if (it != thumbs_.end()) {
         info = it->second.second;
         return it->second.first;
     }
-    Glib::RefPtr<Gdk::Pixbuf> pb;
+    Cairo::RefPtr<Cairo::Surface> pb;
     ThumbStrip strip;
     if (editor_.analyzer.thumbs(path, strip)) {
         try {
-            pb = Gdk::Pixbuf::create_from_file(strip.png);
+            auto pix = Gdk::Pixbuf::create_from_file(strip.png);
+            if (pix) {
+                cairo_surface_t *cs = gdk_cairo_surface_create_from_pixbuf(pix->gobj(), 1, nullptr);
+                if (cs && cairo_surface_status(cs) == CAIRO_STATUS_SUCCESS)
+                    pb = Cairo::RefPtr<Cairo::Surface>(new Cairo::Surface(cs, true));
+                else if (cs)
+                    cairo_surface_destroy(cs);
+            }
         } catch (const Glib::Error &) {
-            pb.reset();
+            pb.clear();
         }
     }
     thumbs_[path] = {pb, strip};
@@ -735,6 +754,35 @@ double TimelineView::thumb_alpha(const std::string &path) const {
 bool TimelineView::on_draw_canvas(const Cairo::RefPtr<Cairo::Context> &cr) {
     const int w = canvas_.get_allocated_width();
     const int h = canvas_.get_allocated_height();
+    // Everything under the playhead is cached in one surface and rebuilt
+    // only when something other than the playhead changed (review-1 P2).
+    // During playback the preview repaints the whole window every frame;
+    // this keeps the timeline's part of that to one blit.
+    const LayerKey key{editor_.project.revision(), pps_, hadj_->get_value(), w, h, canvas_.get_scale_factor()};
+    if (w > 0 && h > 0 && (!layer_ || layer_dirty_ || !(key == layer_key_))) {
+        if (!layer_ || layer_key_.w != w || layer_key_.h != h || layer_key_.scale != key.scale) {
+            layer_.clear();
+            if (auto win = canvas_.get_window())
+                layer_ = win->create_similar_image_surface(Cairo::FORMAT_ARGB32, w, h, 0);
+        }
+        if (layer_) {
+            layer_dirty_ = false;  // before drawing: a draw may ask again
+            layer_key_ = key;
+            auto lc = Cairo::Context::create(layer_);
+            draw_layer(lc, w, h);
+        }
+    }
+    if (layer_) {
+        cr->set_source(layer_, 0, 0);
+        cr->paint();
+    } else {
+        draw_layer(cr, w, h);
+    }
+    draw_overlay(cr, w, h);
+    return true;
+}
+
+void TimelineView::draw_layer(const Cairo::RefPtr<Cairo::Context> &cr, int w, int h) {
     const Project &p = editor_.project;
     const Rgb bg = theme::kTimelineBg;
     cr->set_source_rgb(bg.r, bg.g, bg.b);
@@ -870,6 +918,11 @@ bool TimelineView::on_draw_canvas(const Cairo::RefPtr<Cairo::Context> &cr) {
                 }
     }
 
+}
+
+// The playhead, the drag box and the razor hint, drawn over the cached layer.
+void TimelineView::draw_overlay(const Cairo::RefPtr<Cairo::Context> &cr, int, int h) {
+    const Project &p = editor_.project;
     // Playhead: coral line with a glow, timecode bubble in the ruler.
     double ph_x = x_of(editor_.playhead());
     if (glide_tick_ && glide_from_ >= 0) {
@@ -970,7 +1023,6 @@ bool TimelineView::on_draw_canvas(const Cairo::RefPtr<Cairo::Context> &cr) {
                 cr->unset_dash();
             }
     }
-    return true;
 }
 
 void TimelineView::draw_empty(const Cairo::RefPtr<Cairo::Context> &cr, int w, int h) {
@@ -1120,7 +1172,7 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
                 cr->clip();
                 cr->translate(x0 + 6, y + hh + 1.5);
                 cr->scale(s, s);
-                Gdk::Cairo::set_source_pixbuf(cr, pb, 0, 0);
+                cr->set_source(pb, 0, 0);
                 cr->paint_with_alpha(thumb_alpha(c.path));
                 cr->restore();
                 if (cw > tw + 60) {
@@ -1148,7 +1200,7 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
                     cr->clip();
                     cr->translate(tx - idx * tw, y + hh + 1.5);
                     cr->scale(s, s);
-                    Gdk::Cairo::set_source_pixbuf(cr, pb, 0, 0);
+                    cr->set_source(pb, 0, 0);
                     cr->paint_with_alpha(thumb_alpha(c.path));
                     cr->restore();
                 }
@@ -1166,7 +1218,17 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
             cr->set_source(sh);
             cr->rectangle(x0, y + hh, cw, h - hh);
             cr->fill();
-            Glib::signal_timeout().connect_once([this] { canvas_.queue_draw(); }, 120);
+            // One pending repaint for all shimmering clips, not one per
+            // clip per draw.
+            if (!shimmer_pending_) {
+                shimmer_pending_ = true;
+                Glib::signal_timeout().connect_once(
+                    [this] {
+                        shimmer_pending_ = false;
+                        redraw();
+                    },
+                    120);
+            }
         }
     }
     // Waveform: tinted, mirrored, rounded bars.
@@ -2011,7 +2073,7 @@ void TimelineView::apply_drag(double x, int y, guint state) {
             p = tmp;
             return true;
         });
-    canvas_.queue_draw();
+    redraw();
 }
 
 bool TimelineView::on_motion(GdkEventMotion *e) {
@@ -2034,7 +2096,7 @@ bool TimelineView::on_motion(GdkEventMotion *e) {
         box_x1_ = e->x;
         box_y1_ = std::max<double>(kRuler, e->y);
         update_box_selection(e->state);
-        canvas_.queue_draw();
+        redraw();
         return true;
     }
     if (drag_ != Drag::None) {
@@ -2079,7 +2141,7 @@ bool TimelineView::on_motion(GdkEventMotion *e) {
             else
                 win->set_cursor();
         }
-        canvas_.queue_draw();
+        redraw();
     }
     return true;
 }
@@ -2110,7 +2172,7 @@ bool TimelineView::on_release(GdkEventButton *) {
     if (drag_ == Drag::Box) {
         drag_ = Drag::None;
         drag_started_ = false;
-        canvas_.queue_draw();
+        redraw();
         return true;
     }
     const bool moved = drag_ == Drag::Move && drag_started_;
@@ -2123,7 +2185,7 @@ bool TimelineView::on_release(GdkEventButton *) {
         settle_t0_ = g_get_monotonic_time();
         if (!settle_tick_)
             settle_tick_ = canvas_.add_tick_callback([this](const Glib::RefPtr<Gdk::FrameClock> &) {
-                canvas_.queue_draw();
+                redraw();
                 if (g_get_monotonic_time() - settle_t0_ > 200000) {
                     settle_clip_ = 0;
                     settle_tick_ = 0;
@@ -2139,7 +2201,7 @@ bool TimelineView::on_release(GdkEventButton *) {
     snap_guide_ = -1;
     // The pointer gesture is over, also after Esc cancelled it.
     editor_.end_drag();
-    canvas_.queue_draw();
+    redraw();
     return true;
 }
 
@@ -2149,7 +2211,7 @@ bool TimelineView::cancel_drag() {
         drag_ = Drag::None;
         drag_started_ = false;
         editor_.select_set(box_before_);
-        canvas_.queue_draw();
+        redraw();
         return true;
     }
     if ((drag_ != Drag::Move && drag_ != Drag::MoveMany && drag_ != Drag::TrimIn && drag_ != Drag::TrimOut &&
@@ -2162,7 +2224,7 @@ bool TimelineView::cancel_drag() {
     drag_bubble_.clear();
     snap_guide_ = -1;
     snap_label_.clear();
-    canvas_.queue_draw();
+    redraw();
     return true;
 }
 
@@ -2170,7 +2232,7 @@ bool TimelineView::on_leave(GdkEventCrossing *) {
     if (hover_clip_) {
         hover_clip_ = 0;
         hover_edge_ = 0;
-        canvas_.queue_draw();
+        redraw();
     }
     return false;
 }
@@ -2206,7 +2268,7 @@ bool TimelineView::on_drag_motion_canvas(const Glib::RefPtr<Gdk::DragContext> &,
     const Row *r = row_at(y);
     drop_track_ = r ? r->track : 0;
     drop_time_ = editor_.project.frame_floor(std::max<Micros>(0, snap(time_at(x), {}, nullptr)));
-    canvas_.queue_draw();
+    redraw();
     return false;
 }
 
@@ -2274,7 +2336,7 @@ void TimelineView::on_drop(const Glib::RefPtr<Gdk::DragContext> &ctx, int x, int
     const Row *r = row_at(y);
     const Micros t = editor_.project.frame_floor(std::max<Micros>(0, snap(time_at(x), {}, nullptr)));
     drop_time_ = -1;
-    canvas_.queue_draw();
+    redraw();
     ctx->drag_finish(!paths.empty() || !item.empty(), false, time);
     if (!item.empty()) {
         const int cut = item.rfind("transition:", 0) == 0 ? cut_clip_near(x, y) : 0;
