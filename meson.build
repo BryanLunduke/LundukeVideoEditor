@@ -98,6 +98,7 @@ lunduke_video_editor = executable(
     'src/ui/preview_panel.cpp',
     'src/ui/export_dialog.cpp',
     'src/ui/scopes_window.cpp',
+    'src/ui/source_monitor.cpp',
     'src/ui/theme.cpp',
     'src/ui/glyphs.cpp',
     'src/ui/widgets.cpp',
@@ -438,3 +439,12 @@ test('interchange', test_interchange, timeout: 60)
 test('interchange_otio', find_program('python3'),
   args: [files('tests/interchange_otio.py'), test_interchange.full_path()],
   depends: test_interchange, timeout: 60)
+
+# FW6: three-point editing and replace clip.
+test_three_point = executable(
+  'test_three_point',
+  files('tests/test_three_point.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('three_point', test_three_point)

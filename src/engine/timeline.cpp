@@ -1500,6 +1500,172 @@ std::vector<int> Project::paste(const ClipBundle &bundle, Micros at) {
     return made;
 }
 
+int Project::three_point(const Clip &src, int vtrack, int atrack, Micros at, bool overwrite) {
+    const Micros len = src.duration();
+    if (len <= 0 || at < 0 || (!vtrack && !atrack))
+        return 0;
+    Project t = *this;
+    std::vector<int> targets;
+    if (vtrack) {
+        const Track *tr = t.track(vtrack);
+        if (!tr || tr->locked || !tr->picture() || tr->captions)
+            return 0;
+        targets.push_back(vtrack);
+    }
+    if (atrack) {
+        const Track *tr = t.track(atrack);
+        if (!tr || tr->locked || tr->kind != TrackKind::Audio)
+            return 0;
+        targets.push_back(atrack);
+    }
+    auto under = [&](int track_id, Micros x) -> int {
+        for (const Clip &c : t.track(track_id)->clips)
+            if (c.start < x && x < c.end())
+                return c.id;
+        return 0;
+    };
+    const Micros end = at + len;
+    if (overwrite) {
+        for (int tid : targets) {
+            for (Micros x : {at, end})
+                if (const int id = under(tid, x); id && !t.split(id, x, false))
+                    return 0;
+            std::vector<int> gone;
+            for (const Clip &c : t.track(tid)->clips)
+                if (c.start >= at && c.end() <= end)
+                    gone.push_back(c.id);
+            for (int id : gone) {
+                t.unlink(id);
+                if (!t.remove(id, false))
+                    return 0;
+            }
+        }
+    } else {
+        for (int tid : targets)
+            if (const int id = under(tid, at); id && !t.split(id, at, true))
+                return 0;
+        for (Track &tr : t.tracks) {
+            if (tr.locked)
+                continue;
+            const bool target = std::find(targets.begin(), targets.end(), tr.id) != targets.end();
+            for (Clip &c : tr.clips)
+                if (c.start >= at) {
+                    // The clip right at the cut gets a new neighbour: no
+                    // transition from the inserted clip it never had.
+                    if (target && c.start == at)
+                        c.transition = 0;
+                    c.start += len;
+                }
+        }
+        for (Marker &m : t.markers)
+            if (m.time >= at)
+                m.time += len;
+    }
+    Clip c = src;
+    c.id = 0;
+    c.link = c.pair = 0;
+    c.start = at;
+    c.transition = 0;
+    int vid = 0, aid = 0;
+    if (vtrack) {
+        vid = t.add_clip(vtrack, c);
+        if (!vid)
+            return 0;
+    }
+    if (atrack) {
+        Clip a = c;
+        a.kind = ClipKind::Media;
+        a.grade = Grade{};
+        a.interp = Interpret{};
+        a.effects.clear();
+        a.keys.erase("opacity");
+        a.keys.erase("x");
+        a.keys.erase("y");
+        a.keys.erase("scale");
+        aid = t.add_clip(atrack, a);
+        if (!aid)
+            return 0;
+    }
+    if (vid && aid)
+        t.link(vid, aid);
+    if (!t.validate().empty())
+        return 0;
+    t.touch();
+    *this = std::move(t);
+    return vid ? vid : aid;
+}
+
+bool Project::replace_media(int clip_id, const MediaItem &m, Micros src_in) {
+    if (!editable(clip_id))
+        return false;
+    Project t = *this;
+    Clip *c = t.clip(clip_id);
+    const Track *tr = t.track_of(clip_id);
+    const bool audio_track = tr->kind == TrackKind::Audio;
+    if (c->kind != ClipKind::Media && c->kind != ClipKind::Image)
+        return false;
+    if (audio_track ? !m.has_audio : (m.type == MediaType::Audio))
+        return false;
+    const int partner = c->link;
+    auto apply = [&](Clip &x) -> bool {
+        const Micros dur = x.duration();
+        x.path = m.path;
+        x.name = m.name;
+        x.interp = Interpret{};
+        if (m.type == MediaType::Image) {
+            x.kind = ClipKind::Image;
+            x.in = 0;
+            x.out = dur;
+            x.speed = 1.0;
+            x.hold = 0;
+            x.source_length = 0;
+            return true;
+        }
+        x.kind = ClipKind::Media;
+        x.source_length = m.duration;
+        if (x.hold > 0) {
+            x.in = std::max<Micros>(0, src_in);
+            x.out = x.in + std::max<Micros>(1, x.out - x.in);
+            return m.duration <= 0 || x.in < m.duration;
+        }
+        const Micros span = x.source_span(dur);
+        x.in = std::max<Micros>(0, src_in);
+        x.out = x.in + span;
+        if (m.duration > 0 && x.out > m.duration + 1000)
+            return false;
+        // Keyframes stay on the same timeline moments.
+        return true;
+    };
+    const Micros old_in = c->in;
+    if (!apply(*c))
+        return false;
+    // Keys are stored in source time: shift by the change of in point.
+    const Micros shift = c->in - old_in;
+    for (auto &[prop, ks] : c->keys)
+        for (Key &k : ks)
+            k.t += shift;
+    if (partner) {
+        Clip *p2 = t.clip(partner);
+        if (p2 && m.has_audio && m.type != MediaType::Image && t.editable(partner)) {
+            const Micros pin = p2->in;
+            if (!apply(*p2))
+                return false;
+            for (auto &[prop, ks] : p2->keys)
+                for (Key &k : ks)
+                    k.t += p2->in - pin;
+        } else {
+            t.unlink(clip_id);
+        }
+    }
+    if (!t.media_item(m.path))
+        t.add_media(m);
+    if (!t.validate().empty())
+        return false;
+    t.touch();
+    *this = std::move(t);
+    return true;
+}
+
 std::string format_time(Micros t, double fps) {
     if (t < 0)
         t = 0;

@@ -419,6 +419,21 @@ public:
     // length stay the same.
     bool slide(int clip_id, Micros delta, bool with_link = true);
 
+    // FW6 three-point editing. Put `src` (in, out, speed and the rest set;
+    // its start is ignored) at `at`: the picture on `vtrack` and a linked
+    // sound copy on `atrack` (either may be 0). Insert: clips under `at` on
+    // those tracks are split (with their partners) and everything from `at`
+    // on, on every unlocked track, moves right by the clip's length, markers
+    // too. Overwrite: whatever is in [at, at + length) on those two tracks is
+    // cut out; nothing else moves. Returns the new picture (else sound)
+    // clip id; 0, changing nothing, on failure.
+    int three_point(const Clip &src, int vtrack, int atrack, Micros at, bool overwrite);
+    // Replace a clip's media, keeping its place, length, effects, grade and
+    // keyframes; the new media plays from `src_in`. A linked sound partner
+    // follows when the new file has sound (else it is unlinked and left).
+    // False, changing nothing, if the new media is too short.
+    bool replace_media(int clip_id, const MediaItem &m, Micros src_in);
+
     // Several clips at once (multi-select). All or nothing: on failure the
     // project is unchanged.
     bool move_many(const std::vector<int> &ids, Micros delta, bool with_link = true);

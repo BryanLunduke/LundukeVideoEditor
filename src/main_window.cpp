@@ -12,6 +12,7 @@
 #include "engine/samples.hpp"
 #include "ui/glyphs.hpp"
 #include "ui/render_util.hpp"
+#include "ui/source_monitor.hpp"
 #include "ui/theme.hpp"
 #include "ui/ui_util.hpp"
 #include "ui/widgets.hpp"
@@ -92,7 +93,16 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     root_.pack_start(menubar_, Gtk::PACK_SHRINK);
     root_.pack_start(toolbar_, Gtk::PACK_SHRINK);
     bin_->set_size_request(220, -1);
-    top_right_.pack1(*preview_, true, false);
+    // FW6: the source monitor sits left of the timeline's viewer, hidden
+    // until a file is opened in it.
+    source_ = std::make_unique<SourceMonitor>();
+    source_->set_no_show_all(true);
+    source_->set_size_request(280, -1);
+    source_->signal_edit.connect([this](bool overwrite) { cmd_source_edit(overwrite); });
+    source_->signal_closed.connect([this] { update_actions(); });
+    monitors_.pack1(*source_, false, false);
+    monitors_.pack2(*preview_, true, false);
+    top_right_.pack1(monitors_, true, false);
     top_right_.pack2(*inspector_, false, false);
     top_left_.pack1(*bin_, false, false);
     top_left_.pack2(top_right_, true, false);
@@ -206,6 +216,7 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     inspector_->signal_freeze.connect([this] { cmd_freeze(); });
     inspector_->signal_caption_style.connect([this] { cmd_caption_style(); });
     bin_->signal_activate.connect([this](const std::string &id) { place_from_bin(id); });
+    bin_->signal_source.connect([this](const std::string &path) { open_source(path); });
     bin_->signal_locate.connect([this](const std::string &path) {
         if (locate_media(path)) {
             const auto rest = editor_.project.missing_media();
@@ -397,6 +408,10 @@ void MainWindow::build_actions() {
     add_action("export-fcpxml", [this] { cmd_export_edit(1); });
     add_action("export-otio", [this] { cmd_export_edit(2); });
     add_action("import-edl", [this] { cmd_import_edl(); });
+    add_action("source-insert", [this] { cmd_source_edit(false); });
+    add_action("source-overwrite", [this] { cmd_source_edit(true); });
+    add_action("match-frame", [this] { cmd_match_frame(); });
+    add_action("replace-clip", [this] { cmd_replace_clip(); });
     add_action("crossfade", [this] { cmd_crossfade(true); });
     add_action("dip-black", [this] { cmd_transition(TransitionType::DipBlack); });
     add_action("dip-white", [this] { cmd_transition(TransitionType::DipWhite); });
@@ -602,6 +617,11 @@ void MainWindow::build_menu() {
     item(*clip, "_Link / Unlink Audio", "toggle-link", "<Primary>l");
     item(*clip, "_Detach Audio", "detach-audio");
     item(*clip, "S_ync Sound from a Recorder\u2026", "sync-sound");
+    sep(*clip);
+    item(*clip, "_Insert from Source", "source-insert", "comma");
+    item(*clip, "_Overwrite from Source", "source-overwrite", "period");
+    item(*clip, "_Match Frame", "match-frame", "<Shift>f");
+    item(*clip, "Re_place with Source Clip", "replace-clip");
     sep(*clip);
     auto *trans = Gtk::manage(new Gtk::MenuItem("_Transition In", true));
     auto *tm = Gtk::manage(new Gtk::Menu());
@@ -910,6 +930,13 @@ void MainWindow::update_actions() {
         enable("speed-" + std::to_string(pc), timed && c->hold == 0);
     enable("toggle-link", editable && (c->link || (c->pair && p.clip(c->pair))));
     enable("detach-audio", editable && c->link && p.track_of(id)->kind != TrackKind::Audio);
+    const bool src = source_ && source_->loaded();
+    if (src)
+        source_->set_tracks(p);
+    enable("source-insert", src);
+    enable("source-overwrite", src);
+    enable("match-frame", p.duration() > 0);
+    enable("replace-clip", src && editable && (c->kind == ClipKind::Media || c->kind == ClipKind::Image));
     enable("sync-sound", editable && c->kind == ClipKind::Media && p.track_of(id)->picture());
     const bool can_trans = editable && p.previous_adjacent(id);
     for (const char *a : {"crossfade", "dip-black", "dip-white", "wipe", "slide"})
@@ -1594,6 +1621,120 @@ void MainWindow::cmd_captions_export() {
         return;
     }
     hint("Saved " + std::to_string(cues.size()) + " caption(s) to " + Glib::path_get_basename(path));
+}
+
+// FW6: open a bin file in the source monitor.
+void MainWindow::open_source(const std::string &path, Micros in, Micros out, Micros pos) {
+    const MediaItem *m = editor_.project.media_item(path);
+    if (!m) {
+        hint("That file isn't in the bin");
+        return;
+    }
+    if (!Glib::file_test(path, Glib::FILE_TEST_EXISTS)) {
+        hint("\u201c" + m->name + "\u201d is missing: relink it first");
+        return;
+    }
+    source_->set_tracks(editor_.project);
+    source_->open(*m, editor_.project.fps(), in, out, pos);
+    source_->grab_focus();
+    update_actions();
+}
+
+// Insert (,) or overwrite (.) the source monitor's In-Out at the playhead
+// (or the timeline's In point when set) on its target tracks. With both
+// timeline In and Out set and no source Out, the timeline range sets the
+// length (three-point editing).
+void MainWindow::cmd_source_edit(bool overwrite) {
+    if (!source_ || !source_->loaded()) {
+        hint("Open a file in the source monitor first (right-click it in the bin)");
+        return;
+    }
+    const Project &p0 = editor_.project;
+    const MediaItem m = source_->media();
+    const int vt = source_->picture_target(), at_ = source_->sound_target();
+    if (!vt && !at_) {
+        hint("Pick a track for the picture or the sound under the source monitor");
+        return;
+    }
+    const Micros at = p0.in_point >= 0 ? p0.in_point : p0.frame_floor(editor_.playhead());
+    Clip c;
+    c.kind = m.type == MediaType::Image ? ClipKind::Image : ClipKind::Media;
+    c.path = m.path;
+    c.name = m.name;
+    c.in = m.type == MediaType::Image ? 0 : source_->in();
+    Micros len = source_->out() - source_->in();
+    if (!source_->out_marked() && p0.in_point >= 0 && p0.out_point > p0.in_point)
+        len = p0.out_point - p0.in_point;
+    if (m.type != MediaType::Image && m.duration > 0)
+        len = std::min(len, m.duration - c.in);
+    len = std::max(len, p0.frame_time(1));
+    c.out = c.in + len;
+    c.source_length = m.type == MediaType::Image ? 0 : m.duration;
+    if (m.type == MediaType::Image) {
+        c.fit = m.width >= p0.width / 2 || m.height >= p0.height / 2;
+        if (!c.fit) {
+            c.xf.x = (p0.width - m.width) / 2.0;
+            c.xf.y = (p0.height - m.height) / 2.0;
+        }
+    }
+    int id = 0;
+    const bool ok = editor_.edit(overwrite ? "Overwrite" : "Insert", [&](Project &p) {
+        id = p.three_point(c, vt, at_, at, overwrite);
+        return id != 0;
+    });
+    if (!ok) {
+        hint(overwrite ? "Couldn't overwrite there (a locked track or a clip in the way)"
+                       : "Couldn't insert there (a locked track or a linked clip on one)");
+        return;
+    }
+    editor_.select(id);
+    preview_->seek(at + len);
+    hint(std::string(overwrite ? "Overwrote " : "Inserted ") + format_time(len, p0.fps()) + " of " + m.name);
+}
+
+// Shift+F: open the clip under the playhead in the source monitor at the
+// same frame, with its In and Out marked.
+void MainWindow::cmd_match_frame() {
+    const Project &p = editor_.project;
+    const Micros t = editor_.playhead();
+    const Clip *c = p.clip(editor_.selected());
+    if (!c || !c->covers(t) || (c->kind != ClipKind::Media && c->kind != ClipKind::Image)) {
+        c = nullptr;
+        const auto layers = p.layers_at(t);
+        for (auto it = layers.rbegin(); it != layers.rend() && !c; ++it)
+            if (!it->outgoing && it->clip && (it->clip->kind == ClipKind::Media || it->clip->kind == ClipKind::Image) &&
+                !it->track->hidden)
+                c = it->clip;
+        if (!c)
+            for (const Track &tr : p.tracks)
+                if (tr.kind == TrackKind::Audio)
+                    for (const Clip &x : tr.clips)
+                        if (!c && x.covers(t))
+                            c = &x;
+    }
+    if (!c) {
+        hint("No clip under the playhead to match");
+        return;
+    }
+    const Clip copy = *c;
+    open_source(copy.path, copy.kind == ClipKind::Image ? -1 : copy.in, copy.kind == ClipKind::Image ? -1 : copy.out,
+                copy.kind == ClipKind::Image ? 0 : copy.source_time(t));
+    if (source_->loaded())
+        hint("Match frame: " + copy.name + " at " + format_timecode(source_->position(), source_->media().fps > 1 ? source_->media().fps : p.fps()));
+}
+
+// Replace the selected clip's media with the source monitor's file, from
+// its In point (or where it is parked), keeping the clip's place and length.
+void MainWindow::cmd_replace_clip() {
+    const int id = editor_.selected();
+    if (!source_ || !source_->loaded() || !editor_.project.clip(id)) {
+        hint("Select a clip and open the replacement in the source monitor");
+        return;
+    }
+    const MediaItem m = source_->media();
+    const Micros from = source_->in() > 0 || source_->out_marked() ? source_->in() : source_->position();
+    const bool ok = editor_.edit("Replace clip", [&](Project &p) { return p.replace_media(id, m, from); });
+    hint(ok ? "Replaced with " + m.name : "Couldn't replace: the new file is too short or has no picture/sound for that track");
 }
 
 // FW5: EDL (one file per track), FCPXML or OTIO.
@@ -2666,10 +2807,18 @@ bool MainWindow::on_key_press_event(GdkEventKey *e) {
         set_focus_mode(!focus_mode_);
         return true;
     }
+    // FW6: the source monitor's own keys while it has the focus.
+    if (source_ && source_->get_visible()) {
+        Gtk::Widget *f = get_focus();
+        if (f && (f == source_.get() || f->is_ancestor(*source_)) && source_->handle_key(e))
+            return true;
+    }
     if (!(mods & GDK_CONTROL_MASK)) {
         const bool shift = mods & GDK_SHIFT_MASK, alt = mods & GDK_MOD1_MASK;
         const Micros dur = editor_.project.duration();
         switch (e->keyval) {
+        case GDK_KEY_comma: if (!alt) { cmd_source_edit(false); return true; } break;
+        case GDK_KEY_period: if (!alt) { cmd_source_edit(true); return true; } break;
         case GDK_KEY_space: preview_->toggle_play(); return true;
         case GDK_KEY_j: case GDK_KEY_J: preview_->shuttle(-1); return true;
         case GDK_KEY_k: case GDK_KEY_K: preview_->shuttle(0); return true;
@@ -2704,7 +2853,10 @@ bool MainWindow::on_key_press_event(GdkEventKey *e) {
             return true;
         }
         case GDK_KEY_s: case GDK_KEY_S: if (!alt) { cmd_split(); return true; } break;
-        case GDK_KEY_f: case GDK_KEY_F: if (!alt && !shift) { cmd_freeze(); return true; } break;
+        case GDK_KEY_f: case GDK_KEY_F:
+            if (!alt && !shift) { cmd_freeze(); return true; }
+            if (!alt && shift) { cmd_match_frame(); return true; }
+            break;
         case GDK_KEY_Delete: case GDK_KEY_BackSpace: cmd_delete(shift); return true;
         case GDK_KEY_i: case GDK_KEY_I: cmd_set_in(true); return true;
         case GDK_KEY_o: case GDK_KEY_O: cmd_set_in(false); return true;
@@ -2845,7 +2997,7 @@ void MainWindow::build_overlays() {
     const std::vector<std::vector<std::pair<const char *, const char *>>> groups = {
         {{"Space", "Play / pause"}, {"J K L", "Shuttle back / stop / forward"}, {"\u2190 \u2192", "One frame (Shift: 10)"},
          {"\u2191 \u2193", "Previous / next cut"}, {"Home End", "Start / end"}, {"I O", "In / out point"},
-         {"M", "Add a marker"}, {"F11", "Fullscreen preview"}, {"Tab", "Focus mode"}},
+         {"M", "Add a marker"}, {", .", "Insert / overwrite from source"}, {"Shift F", "Match frame"}, {"F11", "Fullscreen preview"}, {"Tab", "Focus mode"}},
         {{"S", "Split at the playhead"}, {"F", "Freeze frame (2 s hold)"}, {"Shift C", "Add a caption at the playhead"}, {"Del", "Delete clip"}, {"Shift Del", "Delete and close the gap"},
          {"V C R", "Select / razor / trim tool"}, {"+ \u2212", "Trim by frames (trim tool)"}, {"N", "Snapping on / off"}, {"Alt \u2190 \u2192", "Nudge the clip"},
          {"T", "Add a title"}, {"= - \\", "Zoom in / out / fit"}, {"Ctrl L", "Link / unlink audio"}},

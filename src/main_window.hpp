@@ -9,6 +9,7 @@
 #include "preview/recorder.hpp"
 #include "ui/export_dialog.hpp"
 #include "ui/scopes_window.hpp"
+#include "ui/source_monitor.hpp"
 #include "ui/inspector.hpp"
 #include "ui/media_bin.hpp"
 #include "ui/preview_panel.hpp"
@@ -98,6 +99,11 @@ private:
     void cmd_sync_sound();  // FW9
     void cmd_export_edit(int kind);  // FW5: 0 EDL, 1 FCPXML, 2 OTIO
     void cmd_import_edl();
+    // FW6
+    void open_source(const std::string &path, lve::Micros in = -1, lve::Micros out = -1, lve::Micros pos = 0);
+    void cmd_source_edit(bool overwrite);
+    void cmd_match_frame();
+    void cmd_replace_clip();
     void cmd_add_track(lve::TrackKind kind);
     void cmd_remove_empty_tracks();
     void cmd_marker();
@@ -164,6 +170,8 @@ private:
     Gtk::Paned vertical_{Gtk::ORIENTATION_VERTICAL};
     Gtk::Paned top_left_{Gtk::ORIENTATION_HORIZONTAL};
     Gtk::Paned top_right_{Gtk::ORIENTATION_HORIZONTAL};
+    Gtk::Paned monitors_{Gtk::ORIENTATION_HORIZONTAL};
+    std::unique_ptr<SourceMonitor> source_;
     std::unique_ptr<MediaBin> bin_;
     std::unique_ptr<PreviewPanel> preview_;
     std::unique_ptr<Inspector> inspector_;
