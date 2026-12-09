@@ -76,6 +76,8 @@ private:
     void cmd_export();
     void cmd_project_settings();
     void cmd_split();
+    void cmd_speed(double speed);
+    void cmd_freeze();
     void cmd_delete(bool ripple);
     void cmd_toggle_link();
     void cmd_detach_audio();

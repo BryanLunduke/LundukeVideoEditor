@@ -264,6 +264,32 @@ void Inspector::build_clip_tab() {
     sb.pack_start(opacity_, Gtk::PACK_SHRINK);
     clip_box_.pack_start(size_card_, Gtk::PACK_SHRINK);
 
+    // Speed: slow and fast motion. The sound keeps its pitch.
+    auto &spb = speed_card_.body();
+    speed_.add_mark(100);
+    bind_drag(speed_.scale(), "Clip speed");
+    speed_.adjustment()->signal_value_changed().connect([this] {
+        if (syncing_)
+            return;
+        const int id = editor_.selected();
+        const double v = speed_.value() / 100.0;
+        auto apply = [id, v](Project &p) { return p.set_speed(id, v); };
+        if (editor_.dragging())
+            editor_.drag(apply);
+        else
+            editor_.edit("Clip speed", apply, "Clip speed#" + std::to_string(id));
+    });
+    spb.pack_start(speed_, Gtk::PACK_SHRINK);
+    speed_note_.set_xalign(0);
+    speed_note_.set_line_wrap(true);
+    speed_note_.set_max_width_chars(16);
+    speed_note_.get_style_context()->add_class("dim-label");
+    spb.pack_start(speed_note_, Gtk::PACK_SHRINK);
+    freeze_btn_ = glyph::button("pause", "Hold the frame under the playhead for 2 seconds (F)", "Freeze Frame", "ghost");
+    freeze_btn_->signal_clicked().connect([this] { signal_freeze.emit(); });
+    spb.pack_start(*freeze_btn_, Gtk::PACK_SHRINK);
+    clip_box_.pack_start(speed_card_, Gtk::PACK_SHRINK);
+
     // Sound.
     auto &ab = sound_card_.body();
     volume_.add_mark(100);
@@ -733,6 +759,19 @@ void Inspector::sync() {
         rot_->set_value(c->xf.rotation);
         opacity_.set_value(c->xf.opacity * 100);
 
+        const bool timed = c->kind == ClipKind::Media;
+        speed_card_.set_visible(timed);
+        speed_.set_visible(c->hold == 0);
+        speed_.set_value(c->speed * 100);
+        if (c->hold > 0)
+            speed_note_.set_text("Freeze frame: drag its edges to hold it longer or shorter.");
+        else if (c->speed != 1.0)
+            speed_note_.set_text(c->link ? "Its sound plays at the same speed and keeps its pitch."
+                                         : "The sound keeps its pitch.");
+        else
+            speed_note_.set_text("Slow or fast motion. The sound keeps its pitch.");
+        freeze_btn_->set_visible(!audio && c->hold == 0);
+
         // Sound: audio clips, and video clips' linked audio is its own clip.
         const bool can_link = c->link != 0 || (c->pair && p.clip(c->pair));
         // Audio clips: volume and link. Video with sound: just the link line.
@@ -753,7 +792,7 @@ void Inspector::sync() {
         xfade_->set_sensitive(c->transition > 0);
         start_note_.set_text(prev ? "From \u201c" + prev->name + "\u201d"
                                   : "Put this clip right after another one to use a transition.");
-        for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{&name_, &size_card_, &sound_card_})
+        for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{&name_, &size_card_, &speed_card_, &sound_card_})
             w->set_sensitive(!locked);
     }
 

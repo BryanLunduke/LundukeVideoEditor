@@ -262,10 +262,24 @@ bool Project::trim_in(int clip_id, Micros new_in, bool with_link) {
     Clip *p = with_link && c->link ? clip(c->link) : nullptr;
     if (p && !editable(p->id))
         return false;
-    auto check = [&](Clip *x) {
+    // The out edge stays put on the timeline; at a speed other than 1 the
+    // start moves by the timeline length of the change.
+    auto trimmed = [&](const Clip *x) {
         Clip t = *x;
-        t.in += delta;
-        t.start += delta;
+        const Micros end = t.end();
+        if (t.hold > 0) {
+            // A freeze frame keeps its frame; the edge changes its length.
+            t.hold -= delta;
+            if (t.hold <= 0)
+                t.in = t.out;  // refused by the check below
+        } else {
+            t.in += delta;
+        }
+        t.start = end - t.duration();
+        return t;
+    };
+    auto check = [&](Clip *x) {
+        const Clip t = trimmed(x);
         return t.in < t.out && fits(*track_of(x->id), t, x->id, 0);
     };
     if (!check(c) || (p && !check(p)))
@@ -273,8 +287,10 @@ bool Project::trim_in(int clip_id, Micros new_in, bool with_link) {
     for (Clip *x : {c, p}) {
         if (!x)
             continue;
-        x->in += delta;
-        x->start += delta;
+        const Clip t = trimmed(x);
+        x->in = t.in;
+        x->out = t.out;
+        x->start = t.start;
         x->transition = std::min(x->transition, x->duration());
     }
     touch();
@@ -292,16 +308,22 @@ bool Project::trim_out(int clip_id, Micros new_out, bool with_link, bool ripple)
         Clip *p = with_link && c->link ? clip(c->link) : nullptr;
         if (p && !editable(p->id))
             return false;
+        auto apply = [&](Clip &t) {
+            if (t.hold > 0)
+                t.hold += delta;  // a freeze frame: the edge sets its length
+            else
+                t.out += delta;
+        };
         auto check = [&](Clip *x) {
             Clip t = *x;
-            t.out += delta;
-            return t.in < t.out && fits(*track_of(x->id), t, x->id, 0);
+            apply(t);
+            return t.in < t.out && t.duration() > 0 && fits(*track_of(x->id), t, x->id, 0);
         };
         if (!check(c) || (p && !check(p)))
             return false;
         for (Clip *x : {c, p})
             if (x)
-                x->out += delta;
+                apply(*x);
         touch();
         return true;
     }
@@ -309,6 +331,7 @@ bool Project::trim_out(int clip_id, Micros new_out, bool with_link, bool ripple)
     Project tmp = *this;
     Clip *tc = tmp.clip(clip_id);
     const Micros old_end = tc->end();
+    Micros shift_by = 0;
     std::set<int> trimmed = {clip_id};
     if (with_link && tc->link)
         trimmed.insert(tc->link);
@@ -318,9 +341,15 @@ bool Project::trim_out(int clip_id, Micros new_out, bool with_link, bool ripple)
             return false;
         track_ids.insert(tmp.track_of(id)->id);
         Clip *x = tmp.clip(id);
-        x->out += delta;
+        const Micros was = x->end();
+        if (x->hold > 0)
+            x->hold += delta;
+        else
+            x->out += delta;
         if (x->duration() <= 0 || (x->kind == ClipKind::Media && x->source_length > 0 && x->out > x->source_length))
             return false;
+        if (id == clip_id)
+            shift_by = x->end() - was;
     }
     std::set<int> shift;
     for (int tid : track_ids)
@@ -335,7 +364,7 @@ bool Project::trim_out(int clip_id, Micros new_out, bool with_link, bool ripple)
     for (int id : shift) {
         if (!tmp.editable(id))
             return false;
-        tmp.clip(id)->start += delta;
+        tmp.clip(id)->start += shift_by;
     }
     for (auto &t : tmp.tracks)
         tmp.sort_track(t);
@@ -357,10 +386,15 @@ int Project::split(int clip_id, Micros t, bool with_link) {
         Clip *x = clip(id);
         if (!x || !x->covers(t) || t == x->start)
             return 0;
+        const Micros orig_end = x->end();
         Clip right = *x;
         right.id = next_id_++;
         right.in = x->source_time(t);
         right.start = t;
+        if (x->hold > 0) {
+            right.hold = orig_end - t;
+            x->hold = t - x->start;
+        }
         right.link = 0;
         right.pair = 0;
         right.transition = 0;
@@ -373,7 +407,15 @@ int Project::split(int clip_id, Micros t, bool with_link) {
                 e.params["out"] = 0;
         right.text.anim_in = TextAnim::None;
         x->text.anim_out = TextAnim::None;
-        x->out = x->source_time(t);
+        if (x->hold <= 0) {
+            x->out = right.in;
+            // At a speed other than 1, rounding could leave the halves a
+            // microsecond apart or overlapping: the right half starts where
+            // the left one ends and never reaches past the old end.
+            right.start = x->end();
+            while (right.end() > orig_end && right.out > right.in + 1)
+                --right.out;
+        }
         Track *tr = track_of(id);
         tr->clips.push_back(right);
         sort_track(*tr);
@@ -488,6 +530,125 @@ bool Project::remove(int clip_id, bool with_link, bool ripple, bool *rippled) {
     }
     erase(*this, ids);
     return true;
+}
+
+bool Project::set_speed(int clip_id, double speed, bool with_link) {
+    const Clip *c0 = clip(clip_id);
+    if (!c0 || !editable(clip_id) || c0->kind != ClipKind::Media || c0->hold > 0)
+        return false;
+    speed = std::clamp(speed, kMinSpeed, kMaxSpeed);
+    Project tmp = *this;
+    std::set<int> ids = {clip_id};
+    if (with_link && c0->link)
+        ids.insert(c0->link);
+    // Later clips on the changed tracks (and their partners) follow the
+    // change in length, like a ripple trim.
+    Micros old_end = c0->end();
+    std::set<int> track_ids;
+    for (int id : ids) {
+        if (!tmp.editable(id))
+            return false;
+        track_ids.insert(tmp.track_of(id)->id);
+    }
+    std::set<int> shift;
+    for (int tid : track_ids)
+        for (const auto &k : tmp.track(tid)->clips)
+            if (!ids.count(k.id) && k.start >= old_end - frame_time(1) / 2)
+                shift.insert(k.id);
+    for (int id : std::set<int>(shift)) {
+        const Clip *k = tmp.clip(id);
+        if (k->link && !ids.count(k->link))
+            shift.insert(k->link);
+    }
+    for (int id : ids) {
+        Clip *x = tmp.clip(id);
+        x->speed = speed;
+        x->transition = std::min(x->transition, x->duration());
+    }
+    const Micros delta = tmp.clip(clip_id)->end() - old_end;
+    for (int id : shift) {
+        if (!tmp.editable(id))
+            return false;
+        tmp.clip(id)->start += delta;
+    }
+    for (auto &t : tmp.tracks)
+        tmp.sort_track(t);
+    if (!tmp.validate().empty())
+        return false;
+    tmp.touch();
+    *this = std::move(tmp);
+    return true;
+}
+
+int Project::freeze_frame(int clip_id, Micros t, Micros length) {
+    const Clip *c0 = clip(clip_id);
+    if (!c0 || !editable(clip_id) || c0->kind != ClipKind::Media || length <= 0 || !c0->covers(t))
+        return 0;
+    const Track *tr0 = track_of(clip_id);
+    if (!tr0->picture())
+        return 0;
+    Project tmp = *this;
+    const int partner = c0->link;
+    // Everything at or after t on the clip's track and its partner's track
+    // moves right by `length` (after the split).
+    std::set<int> track_ids = {tr0->id};
+    if (partner)
+        if (const Track *tp = track_of(partner))
+            track_ids.insert(tp->id);
+    int right = 0;
+    if (t > c0->start) {
+        right = tmp.split(clip_id, t, true);
+        if (!right)
+            return 0;
+    } else {
+        right = clip_id;  // at the very start: the freeze goes before the clip
+    }
+    std::set<int> shift;
+    for (int tid : track_ids)
+        for (const auto &k : tmp.track(tid)->clips)
+            if (k.start >= t)
+                shift.insert(k.id);
+    for (int id : std::set<int>(shift)) {
+        const Clip *k = tmp.clip(id);
+        if (k->link)
+            shift.insert(k->link);
+    }
+    for (int id : shift) {
+        if (!tmp.editable(id))
+            return 0;
+        tmp.clip(id)->start += length;
+    }
+    for (auto &tr : tmp.tracks)
+        tmp.sort_track(tr);
+    const Clip *src = tmp.clip(right);
+    Clip f = *src;
+    f.hold = length;
+    f.in = src->in;
+    f.out = src->in + 1;
+    f.start = t;
+    f.speed = 1.0;
+    f.link = 0;
+    f.pair = 0;
+    f.transition = 0;
+    f.name = src->name + " (freeze)";
+    // A still has no sound and no fades of its own.
+    f.effects.erase(std::remove_if(f.effects.begin(), f.effects.end(),
+                                   [](const Effect &e) { return e.type == "fade" || e.type == "afade"; }),
+                    f.effects.end());
+    // The right half no longer starts a transition from the left half.
+    tmp.clip(right)->transition = 0;
+    if (const Clip *rp = tmp.clip(tmp.clip(right)->link))
+        tmp.clip(rp->id)->transition = 0;
+    const int id = tmp.add_clip(tr0->id, f);
+    if (!id || !tmp.validate().empty())
+        return 0;
+    // Markers after the freeze move with the picture.
+    for (auto &m : tmp.markers)
+        if (m.time >= t)
+            m.time += length;
+    tmp.touch();
+    *this = std::move(tmp);
+    return id;
 }
 
 const Clip *Project::previous_adjacent(int clip_id) const {

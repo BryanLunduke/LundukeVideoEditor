@@ -54,6 +54,8 @@ private:
     };
     struct ClipState {
         std::int64_t next_src = INT64_MIN;  // expected next source sample
+        std::int64_t next_off = INT64_MIN;  // expected next timeline offset (speed changes)
+        std::int64_t drop = 0;              // output samples still to throw away (pre-roll)
         std::string fx_key;
         std::array<Biquad, 3> eq;
         bool eq_on = false;
@@ -67,7 +69,8 @@ private:
 
     void build();
     void fill(const Track &track, std::int64_t at, int n, float *out);
-    void read_clip(const Clip &c, std::int64_t src_sample, int n, float *out);
+    // n samples of a clip from `off` timeline samples after its start.
+    void read_clip(const Clip &c, std::int64_t off, int n, float *out);
     AudioSource &source(const Clip &clip);
     std::string track_signature() const;
 

@@ -13,7 +13,11 @@
 
 namespace lve {
 
-constexpr int kProjectFormat = 1;
+// Format 2 adds clip speed, freeze frames, keyframes and captions. A file
+// that uses none of them is still written as format 1, so older versions
+// open it; they refuse a format 2 file with a clear message.
+constexpr int kProjectFormat = 2;
+int project_format_needed(const Project &project);
 
 std::string project_to_xml(const Project &project, const std::string &base_dir);
 // `missing` gets media paths that do not exist on this computer.

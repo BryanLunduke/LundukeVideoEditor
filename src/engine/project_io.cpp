@@ -4,6 +4,7 @@
 
 #include <glib.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -125,9 +126,17 @@ std::string relative_path(const std::string &path, const std::string &base_dir) 
     return out.empty() ? "." : out;
 }
 
+int project_format_needed(const Project &p) {
+    for (const auto &t : p.tracks)
+        for (const auto &c : t.clips)
+            if (c.speed != 1.0 || c.hold > 0)
+                return 2;
+    return 1;
+}
+
 std::string project_to_xml(const Project &p, const std::string &base) {
     std::string x = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
-    x += "<lve" + attr_i("version", kProjectFormat) + attr_i("width", p.width) + attr_i("height", p.height) +
+    x += "<lve" + attr_i("version", project_format_needed(p)) + attr_i("width", p.width) + attr_i("height", p.height) +
          attr("fps", std::to_string(p.fps_num) + "/" + std::to_string(p.fps_den)) + attr_i("rate", p.sample_rate) +
          attr_i("next-id", p.next_id()) + attr_i("in", p.in_point) + attr_i("out", p.out_point) + ">\n";
     for (const auto &m : p.media) {
@@ -151,7 +160,8 @@ std::string project_to_xml(const Project &p, const std::string &base) {
                  attr_i("length", c.source_length) + attr_i("link", c.link) + attr_i("pair", c.pair) +
                  attr_i("fit", c.fit) + (c.fill ? attr_i("fill", 1) : std::string()) + attr("x", c.xf.x) + attr("y", c.xf.y) + attr("scale", c.xf.scale) +
                  attr("opacity", c.xf.opacity) + attr("rotation", c.xf.rotation) + attr("volume", c.volume) +
-                 attr_i("transition", c.transition) +
+                 attr_i("transition", c.transition) + (c.speed != 1.0 ? attr("speed", c.speed) : std::string()) +
+                 (c.hold > 0 ? attr_i("hold", c.hold) : std::string()) +
                  (c.transition_type != TransitionType::Crossfade
                       ? attr("transition-type", std::string(transition_key(c.transition_type)))
                       : std::string()) +
@@ -335,6 +345,8 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
         c.xf.rotation = get_d(n, v, "rotation", 0);
         c.volume = get_d(n, v, "volume", 1);
         c.transition = get_i(n, v, "transition", 0);
+        c.speed = std::clamp(get_d(n, v, "speed", 1.0), Project::kMinSpeed, Project::kMaxSpeed);
+        c.hold = std::max<long long>(0, get_i(n, v, "hold", 0));
         // Unknown types (a newer file) fall back to a crossfade.
         if (!transition_from_key(get_s(n, v, "transition-type", "crossfade"), c.transition_type))
             c.transition_type = TransitionType::Crossfade;

@@ -148,6 +148,15 @@ test_relink = executable(
 )
 test('relink', test_relink, timeout: 120)
 
+# Clip speed (pitch kept) and freeze frames.
+test_speed = executable(
+  'test_speed',
+  files('tests/test_speed.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('speed', test_speed, timeout: 180)
+
 test_history = executable(
   'test_history',
   files('tests/test_history.cpp'),

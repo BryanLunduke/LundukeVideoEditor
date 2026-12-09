@@ -5,9 +5,11 @@
 // FFmpeg, so it can be tested on its own.
 //
 // Times are microseconds (int64_t). A clip plays source time [in, out) at
-// timeline time [start, start + (out - in)).
+// timeline time [start, start + (out - in) / speed). A freeze frame (hold > 0)
+// shows source time `in` for `hold` microseconds.
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -102,11 +104,33 @@ struct Clip {
     Micros transition = 0;
     TransitionType transition_type = TransitionType::Crossfade;
 
-    Micros duration() const { return out - in; }
+    // Playback speed (media clips): 0.25 to 4; 1 = normal. Sound keeps its
+    // pitch. Linked partners share it.
+    double speed = 1.0;
+    // A freeze frame: hold the frame at `in` for this long (0 = a normal clip).
+    Micros hold = 0;
+
+    Micros duration() const {
+        if (hold > 0)
+            return hold;
+        if (speed == 1.0)
+            return out - in;
+        return Micros(std::llround(double(out - in) / speed));
+    }
     Micros end() const { return start + duration(); }
     bool covers(Micros t) const { return t >= start && t < end(); }
     // Source time for a timeline time.
-    Micros source_time(Micros t) const { return in + (t - start); }
+    Micros source_time(Micros t) const {
+        if (hold > 0)
+            return in;
+        if (speed == 1.0)
+            return in + (t - start);
+        return in + Micros(std::llround(double(t - start) * speed));
+    }
+    // Source length for a timeline length (trims at this speed).
+    Micros source_span(Micros timeline) const {
+        return speed == 1.0 ? timeline : Micros(std::llround(double(timeline) * speed));
+    }
     const Effect *effect(const std::string &type) const;
 };
 
@@ -240,6 +264,16 @@ public:
     // closes: later clips on the same tracks (and their partners) move left.
     // Returns false if nothing was removed. `rippled` says if the gap closed.
     bool remove(int clip_id, bool with_link = true, bool ripple = false, bool *rippled = nullptr);
+    // Change a clip's speed (and its linked partner's). The clip gets longer
+    // or shorter from its start; later clips on the same tracks (and their
+    // partners) move to make room or close up. False, changing nothing, if
+    // that would make anything overlap.
+    bool set_speed(int clip_id, double speed, bool with_link = true);
+    static constexpr double kMinSpeed = 0.25, kMaxSpeed = 4.0;
+    // Freeze frame: split the clip under t (and its linked partner) and put a
+    // still of that frame, `length` long, between the halves; everything
+    // after on those tracks moves right. Returns the freeze clip id, or 0.
+    int freeze_frame(int clip_id, Micros t, Micros length);
     // Crossfade length into this clip from the one before it (0 removes).
     // Clamped to the shorter of the two clips; applied to the linked partner
     // too. Returns the length set, or -1 if there is no clip right before.

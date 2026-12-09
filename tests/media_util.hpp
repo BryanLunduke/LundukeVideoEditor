@@ -81,6 +81,42 @@ inline void make_video(const std::string &path, int w, int h, int frames, int fp
     wr.finish();
 }
 
+// A stereo 48 kHz WAV of `seconds`, sample value from fn(sample index).
+inline void make_audio(const std::string &path, double seconds, const std::function<float(std::int64_t)> &fn) {
+    lve::WriterOptions o;
+    o.video = false;
+    o.audio = true;
+    o.audio_codec = "pcm_s16le";
+    lve::Writer wr(path, o);
+    const int fs = wr.audio_frame_size() > 0 ? wr.audio_frame_size() : 1024;
+    const std::int64_t total = std::int64_t(seconds * 48000);
+    for (std::int64_t s = 0; s < total; s += fs) {
+        lve::FramePtr f = lve::make_frame();
+        f->nb_samples = fs;
+        f->format = wr.audio_format();
+        f->sample_rate = 48000;
+        AVChannelLayout st = AV_CHANNEL_LAYOUT_STEREO;
+        av_channel_layout_copy(&f->ch_layout, &st);
+        av_frame_get_buffer(f.get(), 0);
+        for (int i = 0; i < fs; ++i) {
+            const float v = s + i < total ? fn(s + i) : 0.f;
+            if (f->format == AV_SAMPLE_FMT_S16) {
+                reinterpret_cast<std::int16_t *>(f->data[0])[2 * i] = std::int16_t(v * 32767);
+                reinterpret_cast<std::int16_t *>(f->data[0])[2 * i + 1] = std::int16_t(v * 32767);
+            } else if (f->format == AV_SAMPLE_FMT_FLTP) {
+                reinterpret_cast<float *>(f->extended_data[0])[i] = v;
+                reinterpret_cast<float *>(f->extended_data[1])[i] = v;
+            } else {
+                reinterpret_cast<float *>(f->data[0])[2 * i] = v;
+                reinterpret_cast<float *>(f->data[0])[2 * i + 1] = v;
+            }
+        }
+        f->pts = s;
+        wr.audio(f.get());
+    }
+    wr.finish();
+}
+
 // Average luma of a box in a YUV or RGBA frame (RGBA: the green channel).
 inline double luma(const AVFrame *f, int x0, int y0, int w, int h) {
     double sum = 0;

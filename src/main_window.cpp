@@ -177,6 +177,7 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
         (void)track;
     });
     inspector_->signal_transition.connect([this](TransitionType type) { cmd_transition(type); });
+    inspector_->signal_freeze.connect([this] { cmd_freeze(); });
     bin_->signal_activate.connect([this](const std::string &id) { place_from_bin(id); });
     bin_->signal_locate.connect([this](const std::string &path) {
         if (locate_media(path)) {
@@ -326,6 +327,9 @@ void MainWindow::build_actions() {
     add_action("undo", [this] { editor_.undo(); });
     add_action("redo", [this] { editor_.redo(); });
     add_action("split", [this] { cmd_split(); });
+    add_action("freeze", [this] { cmd_freeze(); });
+    for (int pc : {25, 50, 75, 100, 150, 200, 400})
+        add_action("speed-" + std::to_string(pc), [this, pc] { cmd_speed(pc / 100.0); });
     add_action("delete", [this] { cmd_delete(false); });
     add_action("ripple-delete", [this] { cmd_delete(true); });
     add_action("select-none", [this] { editor_.select(0); });
@@ -495,6 +499,21 @@ void MainWindow::build_menu() {
     item(*edit, "Select _None", "select-none", "Escape");
 
     auto *clip = top(menubar_, "_Clip");
+    {
+        auto *sp = Gtk::manage(new Gtk::MenuItem("Spee_d", true));
+        auto *sm = Gtk::manage(new Gtk::Menu());
+        sp->set_submenu(*sm);
+        item(*sm, "25 % (Slow motion)", "speed-25");
+        item(*sm, "50 %", "speed-50");
+        item(*sm, "75 %", "speed-75");
+        item(*sm, "_Normal (100 %)", "speed-100");
+        item(*sm, "150 %", "speed-150");
+        item(*sm, "200 % (Fast)", "speed-200");
+        item(*sm, "400 %", "speed-400");
+        clip->append(*sp);
+    }
+    item(*clip, "_Freeze Frame", "freeze", "f");
+    sep(*clip);
     item(*clip, "_Link / Unlink Audio", "toggle-link", "<Primary>l");
     item(*clip, "_Detach Audio", "detach-audio");
     sep(*clip);
@@ -718,6 +737,10 @@ void MainWindow::update_actions() {
     enable("duplicate", any);
     enable("paste", !editor_.clipboard.empty());
     enable("split", p.duration() > 0);
+    const bool timed = editable && c->kind == ClipKind::Media;
+    enable("freeze", p.duration() > 0);  // uses the clip under the playhead
+    for (int pc : {25, 50, 75, 100, 150, 200, 400})
+        enable("speed-" + std::to_string(pc), timed && c->hold == 0);
     enable("toggle-link", editable && (c->link || (c->pair && p.clip(c->pair))));
     enable("detach-audio", editable && c->link && p.track_of(id)->kind != TrackKind::Audio);
     const bool can_trans = editable && p.previous_adjacent(id);
@@ -1191,6 +1214,51 @@ void MainWindow::cmd_split() {
            : "No clip under the playhead to split");
 }
 
+void MainWindow::cmd_speed(double speed) {
+    const int id = editor_.selected();
+    const Clip *c = editor_.project.clip(id);
+    if (!c || c->kind != ClipKind::Media) {
+        hint("Select a video or audio clip to change its speed");
+        return;
+    }
+    const bool linked = timeline_->linked;
+    if (editor_.edit("Clip speed", [=](Project &p) { return p.set_speed(id, speed, linked); }))
+        hint("Speed " + std::to_string(int(std::lround(speed * 100))) + " %" +
+             (speed != 1.0 ? " \u00b7 the sound keeps its pitch" : ""));
+}
+
+void MainWindow::cmd_freeze() {
+    const Project &p = editor_.project;
+    const Micros t = p.frame_floor(editor_.playhead());
+    int id = editor_.selected();
+    const Clip *c = p.clip(id);
+    if (!c || !c->covers(t)) {
+        // The top picture clip under the playhead.
+        id = 0;
+        for (const auto &tr : p.tracks)
+            if (tr.picture())
+                for (const auto &cl : tr.clips)
+                    if (cl.kind == ClipKind::Media && cl.covers(t) && cl.hold == 0)
+                        id = cl.id;
+        c = p.clip(id);
+    }
+    if (!c || c->kind != ClipKind::Media || !p.track_of(id)->picture()) {
+        hint("Put the playhead over a video clip to freeze its frame");
+        return;
+    }
+    int made = 0;
+    editor_.edit("Freeze frame", [&](Project &q) {
+        made = q.freeze_frame(id, t, 2 * kSecond);
+        return made != 0;
+    });
+    if (made) {
+        editor_.select(made);
+        hint("Freeze frame: 2 s hold. Drag its edges to change how long it holds.");
+    } else {
+        hint("Can't freeze here (locked track or no room)");
+    }
+}
+
 void MainWindow::cmd_copy(bool cut) {
     const auto ids = editor_.selection();
     if (ids.empty()) {
@@ -1567,6 +1635,21 @@ void MainWindow::clip_menu(int clip, GdkEventButton *e) {
     item(context_menu_, "_Delete", "delete", "Delete");
     item(context_menu_, "Ripple Dele_te", "ripple-delete", "<Shift>Delete");
     sep(context_menu_);
+    {
+        auto *sp = Gtk::manage(new Gtk::MenuItem("Spee_d", true));
+        auto *sm = Gtk::manage(new Gtk::Menu());
+        sp->set_submenu(*sm);
+        item(*sm, "25 % (Slow motion)", "speed-25");
+        item(*sm, "50 %", "speed-50");
+        item(*sm, "75 %", "speed-75");
+        item(*sm, "_Normal (100 %)", "speed-100");
+        item(*sm, "150 %", "speed-150");
+        item(*sm, "200 % (Fast)", "speed-200");
+        item(*sm, "400 %", "speed-400");
+        context_menu_.append(*sp);
+    }
+    item(context_menu_, "_Freeze Frame", "freeze", "f");
+    sep(context_menu_);
     item(context_menu_, "_Link / Unlink Audio", "toggle-link", "<Primary>l");
     item(context_menu_, "Detach _Audio", "detach-audio");
     // Same wording as the Clip menu: five transition types, one Remove.
@@ -1699,6 +1782,7 @@ bool MainWindow::on_key_press_event(GdkEventKey *e) {
             return true;
         }
         case GDK_KEY_s: case GDK_KEY_S: if (!alt) { cmd_split(); return true; } break;
+        case GDK_KEY_f: case GDK_KEY_F: if (!alt && !shift) { cmd_freeze(); return true; } break;
         case GDK_KEY_Delete: case GDK_KEY_BackSpace: cmd_delete(shift); return true;
         case GDK_KEY_i: case GDK_KEY_I: cmd_set_in(true); return true;
         case GDK_KEY_o: case GDK_KEY_O: cmd_set_in(false); return true;
@@ -1822,7 +1906,7 @@ void MainWindow::build_overlays() {
         {{"Space", "Play / pause"}, {"J K L", "Shuttle back / stop / forward"}, {"\u2190 \u2192", "One frame (Shift: 10)"},
          {"\u2191 \u2193", "Previous / next cut"}, {"Home End", "Start / end"}, {"I O", "In / out point"},
          {"M", "Add a marker"}, {"F11", "Fullscreen preview"}, {"Tab", "Focus mode"}},
-        {{"S", "Split at the playhead"}, {"Del", "Delete clip"}, {"Shift Del", "Delete and close the gap"},
+        {{"S", "Split at the playhead"}, {"F", "Freeze frame (2 s hold)"}, {"Del", "Delete clip"}, {"Shift Del", "Delete and close the gap"},
          {"V C", "Select / razor tool"}, {"N", "Snapping on / off"}, {"Alt \u2190 \u2192", "Nudge the clip"},
          {"T", "Add a title"}, {"= - \\", "Zoom in / out / fit"}, {"Ctrl L", "Link / unlink audio"}},
         {{"Ctrl C X V", "Copy / cut / paste clips"}, {"Ctrl D", "Duplicate"}, {"Ctrl A", "Select all"},

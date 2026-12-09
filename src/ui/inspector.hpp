@@ -22,6 +22,7 @@ public:
     void show_effects_tab() { show_page("effects"); }
     sigc::signal<void(bool)> signal_compare;  // Before / After
     sigc::signal<void(lve::TransitionType)> signal_transition;  // "Starts with" picked
+    sigc::signal<void()> signal_freeze;                         // "Freeze Frame" pressed
     // Add an effect to the selected clip (menus use it too).
     void add_effect(const std::string &type);
 
@@ -62,6 +63,10 @@ private:
     Gtk::Grid xf_grid_;
     Gtk::SpinButton *x_ = nullptr, *y_ = nullptr, *scale_ = nullptr, *rot_ = nullptr;
     NumberSlider opacity_{"Opacity", 0, 100, 1, 0, "%"};
+    Card speed_card_{"Speed"};
+    NumberSlider speed_{"Speed", 25, 400, 5, 0, "%"};
+    Gtk::Label speed_note_;
+    Gtk::Button *freeze_btn_ = nullptr;
     Card sound_card_{"Sound"};
     NumberSlider volume_{"Volume", 0, 200, 1, 0, "%"};
     Gtk::Box link_row_{Gtk::ORIENTATION_HORIZONTAL, 6};

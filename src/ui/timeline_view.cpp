@@ -1031,7 +1031,9 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
                 const double k0 = std::max(0.0, std::floor((first - x0 - 1) / (tw + 1)));
                 for (double k = k0; x0 + 1 + k * (tw + 1) < last; k += 1) {
                     const double tx = x0 + 1 + k * (tw + 1);
-                    const Micros src = c.kind == ClipKind::Image ? 0 : c.in + Micros((k * (tw + 1) + tw / 2) / pps_ * kSecond);
+                    const Micros src = c.kind == ClipKind::Image || c.hold > 0
+                                           ? c.in
+                                           : c.in + c.source_span(Micros((k * (tw + 1) + tw / 2) / pps_ * kSecond));
                     int idx = info.interval > 0 ? int(src / info.interval) : 0;
                     idx = std::clamp(idx, 0, info.count - 1);
                     cr->save();
@@ -1080,8 +1082,8 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
             const double amp_max = wh / 2 - 3;
             const double start = x0 + 2 + std::floor(std::max(0.0, first - x0 - 2) / 3) * 3;
             for (double x = start; x < last - 1; x += 3) {
-                const Micros a = c.in + Micros((x - x0) / pps_ * kSecond);
-                const Micros b = c.in + Micros((x + 3 - x0) / pps_ * kSecond);
+                const Micros a = c.in + c.source_span(Micros((x - x0) / pps_ * kSecond));
+                const Micros b = c.in + c.source_span(Micros((x + 3 - x0) / pps_ * kSecond));
                 std::size_t ia = std::size_t(std::max<Micros>(0, a) * Analyzer::kPeaksPerSecond / kSecond);
                 std::size_t ib = std::size_t(std::max<Micros>(0, b) * Analyzer::kPeaksPerSecond / kSecond) + 1;
                 ib = std::min(ib, pk->size());
@@ -1215,8 +1217,19 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
     cr->set_source_rgba(1, 1, 1, 0.16);
     cr->stroke();
 
+    // Speed and freeze frame badges.
+    if ((c.speed != 1.0 || c.hold > 0) && cw > 60) {
+        char buf[32];
+        if (c.hold > 0)
+            std::snprintf(buf, sizeof buf, "❄ Freeze");
+        else
+            std::snprintf(buf, sizeof buf, "%d%%", int(std::lround(c.speed * 100)));
+        const double bx = std::min(x1, canvas_w) - (c.hold > 0 ? 46 : 40);
+        theme::pill(cr, canvas_, std::max(bx, std::max(x0, 0.0) + 4), y + 4, buf, {1.0, 0.82, 0.45}, 7.5);
+    }
+
     // Out-of-sync badge for a split pair (J and L cuts).
-    if (!c.link && c.pair && audio) {
+    if (!c.link && c.pair && audio && c.speed == 1.0) {
         if (const Clip *v = p.clip(c.pair)) {
             const Micros off = (c.start - c.in) - (v->start - v->in);
             if (std::llabs(off) >= p.frame_time(1)) {
@@ -1482,10 +1495,17 @@ void TimelineView::apply_drag(double x, int y, guint state) {
             snap_guide_ = st;
         }
         start = tmp.frame_floor(std::max<Micros>(0, start));
-        Micros new_in = base->in + (start - base->start);
-        if (base->kind == ClipKind::Media)
-            new_in = std::max<Micros>(0, new_in);
-        new_in = std::min(new_in, base->out - tmp.frame_time(1));
+        Micros new_in;
+        if (base->hold > 0) {
+            // A freeze frame: the edge sets how long it holds.
+            start = std::min(start, base->end() - tmp.frame_time(1));
+            new_in = base->in + (start - base->start);
+        } else {
+            new_in = base->in + base->source_span(start - base->start);
+            if (base->kind == ClipKind::Media)
+                new_in = std::max<Micros>(0, new_in);
+            new_in = std::min(new_in, base->out - base->source_span(tmp.frame_time(1)));
+        }
         ok = tmp.trim_in(drag_clip_, new_in, with);
         std::snprintf(label, sizeof label, "Start %s, length %s", format_time(tmp.clip(drag_clip_)->start, tmp.fps()).c_str(),
                       format_time(tmp.clip(drag_clip_)->duration(), tmp.fps()).c_str());
@@ -1507,10 +1527,16 @@ void TimelineView::apply_drag(double x, int y, guint state) {
             end = st;
             snap_guide_ = st;
         }
-        Micros new_out = base->out + (tmp.frame_floor(end) - base->end());
-        if (base->kind == ClipKind::Media && base->source_length > 0)
-            new_out = std::min(new_out, base->source_length);
-        new_out = std::max(new_out, base->in + tmp.frame_time(1));
+        Micros new_out;
+        if (base->hold > 0) {
+            end = std::max(tmp.frame_floor(end), base->start + tmp.frame_time(1));
+            new_out = base->out + (end - base->end());
+        } else {
+            new_out = base->out + base->source_span(tmp.frame_floor(end) - base->end());
+            if (base->kind == ClipKind::Media && base->source_length > 0)
+                new_out = std::min(new_out, base->source_length);
+            new_out = std::max(new_out, base->in + base->source_span(tmp.frame_time(1)));
+        }
         const bool rip = ripple || (state & GDK_SHIFT_MASK);
         ok = tmp.trim_out(drag_clip_, new_out, with, rip);
         std::snprintf(label, sizeof label, "%sLength %s", rip ? "Ripple trim \u00b7 " : "",

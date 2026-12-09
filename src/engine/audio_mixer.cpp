@@ -165,15 +165,36 @@ AudioSource &AudioMixer::source(const Clip &clip) {
     return ref;
 }
 
-void AudioMixer::read_clip(const Clip &c, std::int64_t src, int n, float *out) {
+// The atempo chain for a speed (each atempo takes 0.5 to 100).
+static std::string tempo_chain(double speed) {
+    std::string f;
+    char buf[64];
+    double rest = speed;
+    while (rest < 0.5 - 1e-9) {
+        f += "atempo=0.5,";
+        rest /= 0.5;
+    }
+    std::snprintf(buf, sizeof buf, "atempo=%.6f,", rest);
+    f += buf;
+    return f;
+}
+
+void AudioMixer::read_clip(const Clip &c, std::int64_t off, int n, float *out) {
     auto &slot = states_[c.id];
     if (!slot)
         slot = std::make_unique<ClipState>();
     ClipState &st = *slot;
     const Effect *eq = c.effect("eq");
     const Effect *dn = c.effect("denoise");
+    const bool tempo = c.speed != 1.0;
+    // Source sample for timeline offset `off`.
+    const std::int64_t src = samples(c.in) + (tempo ? std::int64_t(std::llround(double(off) * c.speed)) : off);
     std::string key;
     char buf[512];
+    if (tempo) {
+        std::snprintf(buf, sizeof buf, "sp%.6f;", c.speed);
+        key += buf;
+    }
     if (eq) {
         std::snprintf(buf, sizeof buf, "eq%.3f/%.3f/%.3f;", effect_value(*eq, "bass"), effect_value(*eq, "mid"),
                       effect_value(*eq, "treble"));
@@ -196,21 +217,32 @@ void AudioMixer::read_clip(const Clip &c, std::int64_t src, int n, float *out) {
         avfilter_graph_free(&st.dn);
         st.dn_in = st.dn_out = nullptr;
         st.next_src = INT64_MIN;  // restart the filters cleanly
+        st.next_off = INT64_MIN;
     }
-    const bool continuous = src == st.next_src;
+    const bool continuous = tempo ? off == st.next_off : src == st.next_src;
     if (!continuous) {
         for (auto &b : st.eq)
             b.z1[0] = b.z1[1] = b.z2[0] = b.z2[1] = 0;
     }
 
-    if (dn) {
+    // Noise reduction and speed run through a small graph per clip, fed
+    // from the source in order. A jump (seek) rebuilds it, starting a little
+    // early so the filters have settled by the first sample we keep.
+    if (dn || tempo) {
         if (!continuous || !st.dn) {
             avfilter_graph_free(&st.dn);
             st.dn = avfilter_graph_alloc();
+            std::string chain;
+            if (dn) {
+                std::snprintf(buf, sizeof buf, "afftdn=nr=%.2f:nf=-40,", effect_value(*dn, "amount"));
+                chain += buf;
+            }
+            if (tempo)
+                chain += tempo_chain(c.speed);
             std::snprintf(buf, sizeof buf,
                           "abuffer@in=sample_rate=%d:sample_fmt=flt:channel_layout=stereo:time_base=1/%d,"
-                          "afftdn=nr=%.2f:nf=-40,aformat=sample_fmts=flt,abuffersink@out",
-                          kRate, kRate, effect_value(*dn, "amount"));
+                          "%saformat=sample_fmts=flt,abuffersink@out",
+                          kRate, kRate, chain.c_str());
             AVFilterInOut *ins = nullptr, *outs = nullptr;
             int ret = avfilter_graph_parse_ptr(st.dn, buf, &ins, &outs, nullptr);
             avfilter_inout_free(&ins);
@@ -223,12 +255,17 @@ void AudioMixer::read_clip(const Clip &c, std::int64_t src, int n, float *out) {
                 st.dn_in = avfilter_graph_get_filter(st.dn, "abuffer@in");
                 st.dn_out = avfilter_graph_get_filter(st.dn, "abuffersink@out");
             }
-            st.dn_fed = src;
+            // Pre-roll: 4096 output samples' worth of earlier source (as much
+            // as there is before the clip's own start in the file).
+            const std::int64_t want = tempo ? std::int64_t(std::llround(4096 * c.speed)) : 0;
+            const std::int64_t pre = std::min<std::int64_t>(want, std::max<std::int64_t>(0, src));
+            st.dn_fed = src - pre;
+            st.drop = tempo ? std::int64_t(std::llround(double(pre) / c.speed)) : 0;
             st.dn_pts = 0;
             st.dn_fifo.clear();
         }
     }
-    if (dn && st.dn) {
+    if ((dn || tempo) && st.dn) {
         AudioSource &as = source(c);
         FramePtr got = make_frame();
         for (int guard = 0; st.dn_fifo.size() / 2 < std::size_t(n) && guard < 400; ++guard) {
@@ -246,7 +283,9 @@ void AudioMixer::read_clip(const Clip &c, std::int64_t src, int n, float *out) {
             check(av_buffersrc_add_frame_flags(st.dn_in, f.get(), 0), "denoise push");
             while (av_buffersink_get_frame(st.dn_out, got.get()) >= 0) {
                 const float *d = reinterpret_cast<const float *>(got->data[0]);
-                st.dn_fifo.insert(st.dn_fifo.end(), d, d + std::size_t(got->nb_samples) * 2);
+                std::int64_t k = std::min<std::int64_t>(st.drop, got->nb_samples);
+                st.drop -= k;
+                st.dn_fifo.insert(st.dn_fifo.end(), d + 2 * k, d + std::size_t(got->nb_samples) * 2);
                 av_frame_unref(got.get());
             }
         }
@@ -267,6 +306,7 @@ void AudioMixer::read_clip(const Clip &c, std::int64_t src, int n, float *out) {
             }
     }
     st.next_src = src + n;
+    st.next_off = off + n;
 }
 
 void AudioMixer::fill(const Track &track, std::int64_t at, int n, float *out) {
@@ -292,7 +332,7 @@ void AudioMixer::fill(const Track &track, std::int64_t at, int n, float *out) {
         const int count = int(b - a);
         scratch_.resize(std::size_t(count) * 2);
         try {
-            read_clip(c, samples(c.in) + (a - cs), count, scratch_.data());
+            read_clip(c, a - cs, count, scratch_.data());
         } catch (const std::exception &) {
             failed_[c.id] = c.path;  // offline or unreadable: silence
             continue;
