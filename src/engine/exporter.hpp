@@ -24,6 +24,7 @@ struct ExportSettings {
     std::string video_codec = "libx264";
     std::string audio_codec = "aac";
     std::string speed = "veryfast";  // x264 preset name (see WriterOptions)
+    std::string profile;             // encoder profile (ProRes / DNxHR, see WriterOptions)
     // Encoder pixel format ("" = yuv420p). 10-bit and 4:2:2 / 4:4:4 formats
     // composite in that precision and chroma (FW4).
     std::string pix_fmt;
@@ -47,6 +48,14 @@ struct ExportPreset {
 };
 
 const std::vector<ExportPreset> &export_presets();
+// Is this an image sequence codec (png, tiff)? The path names the first
+// file ("shot.png"); frames are written as shot_000001.png ... beside it,
+// and the sound (if any) as shot.wav.
+bool is_sequence_codec(const std::string &codec);
+// The file pattern a sequence export writes ("dir/shot_%06d.png").
+std::string sequence_pattern(const std::string &path);
+// The pixel format an export composites to when pix_fmt is "".
+AVPixelFormat export_pix_fmt(const ExportSettings &s);
 // Settings for a preset (path left empty). Unknown ids give YouTube 1080p.
 ExportSettings preset_settings(const std::string &id);
 // Rough size of the result, for the dialog.

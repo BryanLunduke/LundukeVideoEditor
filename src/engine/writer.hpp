@@ -18,8 +18,13 @@ struct WriterOptions {
     AVRational fps{30, 1};
     bool video = true;
     bool audio = true;
-    std::string video_codec = "libx264";  // libx264, libvpx-vp9, libsvtav1, libaom-av1
-    std::string audio_codec = "aac";      // aac, libopus, flac, libmp3lame, pcm_s16le
+    // libx264, libx265, libvpx-vp9, libsvtav1, libaom-av1, prores_ks, dnxhd,
+    // ffv1, png, tiff (image sequences: a %06d pattern in the path).
+    std::string video_codec = "libx264";
+    std::string audio_codec = "aac";      // aac, libopus, flac, libmp3lame, pcm_s16le, pcm_s24le
+    // Encoder profile: prores_ks proxy / lt / standard / hq / 4444 / 4444xq,
+    // dnxhd dnxhr_lb / dnxhr_sq / dnxhr_hq / dnxhr_hqx / dnxhr_444.
+    std::string profile;
     // x264 preset name; for the others "veryfast"/"medium"/"slow" map to
     // their own speed settings.
     std::string x264_preset = "veryfast";
@@ -43,7 +48,7 @@ public:
     Writer(const Writer &) = delete;
     Writer &operator=(const Writer &) = delete;
 
-    // pts in 1/fps units. Frame must be yuv420p at the writer size.
+    // pts in 1/fps units. Frame must be in pix_fmt at the writer size.
     void video(AVFrame *frame);
     // Stereo 48 kHz in audio_format(), audio_frame_size() samples, pts in samples.
     void audio(AVFrame *frame);

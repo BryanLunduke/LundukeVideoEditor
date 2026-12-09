@@ -19,6 +19,9 @@ namespace {
 
 struct Format {
     const char *id, *label, *ext, *vcodec, *acodec;
+    const char *profile = "";  // encoder profile (ProRes, DNxHR)
+    const char *pix_fmt = "";  // "" = 8-bit 4:2:0
+    bool crf = true;           // has a quality setting
 };
 // vcodec "" = audio only. "av1" picks the encoder that is installed.
 const Format kFormats[] = {
@@ -27,10 +30,22 @@ const Format kFormats[] = {
     {"mkv", "MKV \u00b7 H.264 + FLAC", "mkv", "libx264", "flac"},
     {"webm-vp9", "WebM \u00b7 VP9 + Opus", "webm", "libvpx-vp9", "libopus"},
     {"webm-av1", "WebM \u00b7 AV1 + Opus", "webm", "av1", "libopus"},
+    // FW3: mastering and hand-off.
+    {"prores-422", "MOV \u00b7 ProRes 422 + PCM", "mov", "prores_ks", "pcm_s24le", "standard", "yuv422p10le", false},
+    {"prores-422hq", "MOV \u00b7 ProRes 422 HQ + PCM", "mov", "prores_ks", "pcm_s24le", "hq", "yuv422p10le", false},
+    {"prores-4444", "MOV \u00b7 ProRes 4444 + PCM", "mov", "prores_ks", "pcm_s24le", "4444", "yuv444p10le", false},
+    {"dnxhr-hq", "MOV \u00b7 DNxHR HQ + PCM", "mov", "dnxhd", "pcm_s24le", "dnxhr_hq", "yuv422p", false},
+    {"dnxhr-hqx", "MOV \u00b7 DNxHR HQX 10-bit + PCM", "mov", "dnxhd", "pcm_s24le", "dnxhr_hqx", "yuv422p10le", false},
+    {"hevc-10bit", "MP4 \u00b7 HEVC 10-bit + AAC", "mp4", "libx265", "aac", "", "yuv420p10le"},
+    {"h264-422-10bit", "MOV \u00b7 H.264 4:2:2 10-bit + PCM", "mov", "libx264", "pcm_s24le", "", "yuv422p10le"},
+    {"ffv1", "MKV \u00b7 FFV1 lossless + FLAC", "mkv", "ffv1", "flac", "", "yuv422p10le", false},
+    {"png-sequence", "PNG sequence (16-bit) + WAV", "png", "png", "pcm_s24le", "", "rgb48be", false},
+    {"tiff-sequence", "TIFF sequence (16-bit) + WAV", "tif", "tiff", "pcm_s24le", "", "rgb48le", false},
     {"opus", "Audio \u00b7 Opus", "opus", "", "libopus"},
     {"flac", "Audio \u00b7 FLAC", "flac", "", "flac"},
     {"mp3", "Audio \u00b7 MP3", "mp3", "", "libmp3lame"},
     {"wav", "Audio \u00b7 WAV", "wav", "", "pcm_s16le"},
+    {"wav24", "Audio \u00b7 WAV 24-bit", "wav", "", "pcm_s24le"},
 };
 
 const Format *format_by_id(const std::string &id) {
@@ -85,8 +100,11 @@ double estimate_seconds(const Project &p, const ExportSettings &s) {
     double per = s.speed == "slow" ? 1.2 : s.speed == "medium" ? 0.55 : 0.28;
     if (s.video_codec == "libsvtav1" || s.video_codec == "libaom-av1")
         per *= 3.0;
-    else if (s.video_codec == "libvpx-vp9")
+    else if (s.video_codec == "libvpx-vp9" || s.video_codec == "libx265")
         per *= 2.5;
+    else if (s.video_codec == "prores_ks" || s.video_codec == "dnxhd" || s.video_codec == "ffv1" ||
+             is_sequence_codec(s.video_codec))
+        per = 0.35;
     const double fps = s.fps_num > 0 ? double(s.fps_num) / std::max(1, s.fps_den) : p.fps();
     return len * (0.12 + per * px) * fps / 30.0 + 1.0;
 }
@@ -121,7 +139,11 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
         auto *ev = Gtk::manage(new Gtk::EventBox());
         ev->get_style_context()->add_class("preset");
         auto *row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 10));
-        auto *g = Gtk::manage(new glyph::Icon(p.id == "audio-only" ? "music" : p.id == "archive" ? "save" : "film", 18));
+        auto *g = Gtk::manage(new glyph::Icon(p.id == "audio-only"                  ? "music"
+                                              : p.id == "archive" || p.id == "ffv1" ? "save"
+                                              : p.ext == "png" || p.ext == "tif"     ? "image"
+                                                                                     : "film",
+                                              18));
         row->pack_start(*g, Gtk::PACK_SHRINK);
         auto *col = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 1));
         auto *n = Gtk::manage(new Gtk::Label());
@@ -145,7 +167,12 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
         preset_cards_[p.id] = ev;
         presets_.pack_start(*ev, Gtk::PACK_SHRINK);
     }
-    left->pack_start(presets_, Gtk::PACK_SHRINK);
+    // Sixteen presets: they scroll.
+    auto *psc = Gtk::manage(new Gtk::ScrolledWindow());
+    psc->set_policy(Gtk::POLICY_NEVER, Gtk::POLICY_AUTOMATIC);
+    psc->set_overlay_scrolling(true);
+    psc->add(presets_);
+    left->pack_start(*psc, Gtk::PACK_EXPAND_WIDGET);
     left->set_size_request(330, -1);
     setup->pack_start(*left, Gtk::PACK_SHRINK);
 
@@ -413,9 +440,12 @@ void ExportDialog::select_preset(const std::string &id) {
 void ExportDialog::on_format() {
     const Format *f = format_by_id(format_.get_active_id());
     const bool video = *f->vcodec;
-    for (auto *w : std::initializer_list<Gtk::Widget *>{&size_, &fps_, &quality_, &speed_})
+    for (auto *w : std::initializer_list<Gtk::Widget *>{&size_, &fps_})
         w->set_sensitive(video);
-    audio_.set_sensitive(std::string(f->acodec) != "flac" && std::string(f->acodec) != "pcm_s16le");
+    // ProRes, DNxHR, FFV1 and image frames have no quality / speed dial.
+    quality_.set_sensitive(video && f->crf);
+    speed_.set_sensitive(video && f->crf && std::string(f->vcodec) != "ffv1");
+    audio_.set_sensitive(std::string(f->acodec) != "flac" && std::string(f->acodec).rfind("pcm_", 0) != 0);
 }
 
 
@@ -432,6 +462,8 @@ void ExportDialog::apply_preset(const std::string &id) {
         fmt = "opus";
     else if (s.video_codec == "libsvtav1" || s.video_codec == "libaom-av1")
         fmt = "webm-av1";
+    else if (format_by_id(id)->id == id)
+        fmt = id;  // the mastering presets have a format of the same name
     else if (s.audio_codec == "flac")
         fmt = "mkv";
     if (!format_.set_active_id(fmt))
@@ -463,9 +495,12 @@ ExportSettings ExportDialog::settings() const {
         s.video_codec = f->vcodec;
         if (s.video_codec == "av1")
             s.video_codec = Writer::encoder_available("libsvtav1") ? "libsvtav1" : "libaom-av1";
-        // CRF scales differ: x264 ~20 is good, VP9/AV1 ~32.
-        const int base = s.video_codec == "libx264" ? (preset_ == "archive" ? 12 : base_crf_ > 26 ? 20 : base_crf_)
-                                                    : (base_crf_ >= 28 ? base_crf_ : 32);
+        s.profile = f->profile;
+        s.pix_fmt = f->pix_fmt;
+        // CRF scales differ: x264 / x265 ~20 is good, VP9/AV1 ~32.
+        const bool x26 = s.video_codec == "libx264" || s.video_codec == "libx265";
+        const int base = x26 ? (preset_ == "archive" ? 12 : base_crf_ > 26 ? 20 : base_crf_)
+                             : (base_crf_ >= 28 ? base_crf_ : 32);
         s.crf = std::clamp(base + std::atoi(quality_.get_active_id().c_str()), 0, 60);
         s.speed = speed_.get_active_id();
         const std::string sz = size_.get_active_id();
@@ -500,7 +535,30 @@ void ExportDialog::update_estimate() {
     const ExportSettings s = settings();
     estimate_.set_text("About " + human_size(estimate_bytes(snapshot_, s)) + ", roughly " +
                        human_time(estimate_seconds(snapshot_, s)));
-    status_.set_text("Saves as " + Glib::path_get_basename(s.path));
+    if (s.video && is_sequence_codec(s.video_codec)) {
+        // One numbered file per frame, and the sound beside them.
+        char first[32];
+        std::snprintf(first, sizeof first, "%06d", 1);
+        std::string pat = Glib::path_get_basename(sequence_pattern(s.path));
+        std::string shown;
+        for (std::size_t i = 0; i < pat.size(); ++i) {
+            if (pat.compare(i, 4, "%06d") == 0) {
+                shown += first;
+                i += 3;
+            } else if (pat.compare(i, 2, "%%") == 0) {
+                shown += '%';
+                ++i;
+            } else {
+                shown += pat[i];
+            }
+        }
+        std::string base = Glib::path_get_basename(s.path);
+        base = base.substr(0, base.rfind('.'));
+        status_.set_text("Saves frames as " + shown + ", " + shown.substr(0, shown.size() - 10) + "000002\u2026 and the sound as " +
+                         base + ".wav");
+    } else {
+        status_.set_text("Saves as " + Glib::path_get_basename(s.path));
+    }
 }
 
 void ExportDialog::start() {
@@ -520,7 +578,13 @@ void ExportDialog::start() {
         status_.set_text("The folder does not exist.");
         return;
     }
-    if (Glib::file_test(s.path, Glib::FILE_TEST_EXISTS)) {
+    std::string probe_path = s.path;
+    if (s.video && is_sequence_codec(s.video_codec)) {
+        char buf[4096];
+        std::snprintf(buf, sizeof buf, sequence_pattern(s.path).c_str(), 1);
+        probe_path = buf;
+    }
+    if (Glib::file_test(probe_path, Glib::FILE_TEST_EXISTS)) {
         Gtk::MessageDialog d(*this, "Replace \u201c" + Glib::path_get_basename(s.path) + "\u201d?", false,
                              Gtk::MESSAGE_QUESTION, Gtk::BUTTONS_NONE, true);
         d.set_secondary_text("A file with this name is already in the folder. It is only replaced when the export finishes.");
@@ -529,7 +593,7 @@ void ExportDialog::start() {
         if (d.run() != Gtk::RESPONSE_ACCEPT)
             return;
     }
-    target_ = s.path;
+    target_ = probe_path;  // a sequence's first frame
     cancel_ = false;
     done_ = false;
     fraction_ = 0;

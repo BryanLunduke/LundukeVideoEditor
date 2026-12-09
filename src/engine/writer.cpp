@@ -71,6 +71,24 @@ Writer::Writer(const std::string &path, const WriterOptions &o) {
             av_opt_set_int(venc_->priv_data, "crf", o.crf, 0);
             if (o.gop == 1)
                 av_opt_set(venc_->priv_data, "x264-params", "keyint=1", 0);
+        } else if (o.video_codec == "libx265") {
+            av_opt_set(venc_->priv_data, "preset", o.x264_preset.c_str(), 0);
+            av_opt_set_int(venc_->priv_data, "crf", o.crf, 0);
+            av_opt_set(venc_->priv_data, "x265-params", o.gop == 1 ? "log-level=error:keyint=1" : "log-level=error", 0);
+            // Apple players want hvc1 in MP4 / MOV.
+            venc_->codec_tag = MKTAG('h', 'v', 'c', '1');
+        } else if (o.video_codec == "prores_ks") {
+            av_opt_set(venc_->priv_data, "profile", o.profile.empty() ? "hq" : o.profile.c_str(), 0);
+            av_opt_set(venc_->priv_data, "vendor", "apl0", 0);
+        } else if (o.video_codec == "dnxhd") {
+            av_opt_set(venc_->priv_data, "profile", o.profile.empty() ? "dnxhr_hq" : o.profile.c_str(), 0);
+        } else if (o.video_codec == "ffv1") {
+            // Version 3: per-slice CRCs, multithreaded slices, all intra.
+            av_opt_set_int(venc_->priv_data, "level", 3, 0);
+            av_opt_set_int(venc_->priv_data, "slicecrc", 1, 0);
+            av_opt_set_int(venc_->priv_data, "slices", 16, 0);
+            av_opt_set_int(venc_->priv_data, "coder", 1, 0);
+            venc_->gop_size = 1;
         } else if (o.video_codec == "libvpx-vp9") {
             venc_->bit_rate = 0;
             av_opt_set_int(venc_->priv_data, "crf", o.crf, 0);

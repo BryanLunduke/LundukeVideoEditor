@@ -286,6 +286,15 @@ test_grade = executable(
 )
 test('grade', test_grade, timeout: 300)
 
+# FW3: mastering and hand-off export formats.
+test_formats = executable(
+  'test_formats',
+  files('tests/test_formats.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('formats', test_formats, timeout: 300)
+
 test_export = executable(
   'test_export',
   files('tests/test_export.cpp'),
