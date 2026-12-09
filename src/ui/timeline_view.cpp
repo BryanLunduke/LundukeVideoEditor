@@ -567,6 +567,50 @@ int TimelineView::clip_at(double x, int y, int *edge) const {
     return 0;
 }
 
+static const char *fade_type(const Track &t) { return t.kind == TrackKind::Audio ? "afade" : "fade"; }
+
+void TimelineView::fade_handles(const Clip &c, const Row &r, double *in_x, double *out_x, double *cy) const {
+    const double x0 = x_of(c.start), x1 = x_of(c.end());
+    double fin = 0, fout = 0;
+    if (const Effect *f = c.effect(fade_type(*editor_.project.track(r.track)))) {
+        if (f->enabled) {
+            fin = effect_value(*f, "in") * pps_;
+            fout = effect_value(*f, "out") * pps_;
+        }
+    }
+    // Inside the trim grab zone's reach so both stay usable.
+    *in_x = x0 + std::max(fin, double(kEdge) + 5);
+    *out_x = x1 - 1.5 - std::max(fout, double(kEdge) + 5);
+    *cy = r.y + 2 + 6;
+}
+
+int TimelineView::fade_handle_at(double x, int y, int *side) const {
+    const Row *r = row_at(y);
+    if (!r)
+        return 0;
+    const Track *t = editor_.project.track(r->track);
+    if (!t || t->locked)
+        return 0;
+    for (const auto &c : t->clips) {
+        const double x0 = x_of(c.start), x1 = x_of(c.end());
+        if (x1 - x0 < 44 || x < x0 || x > x1)
+            continue;
+        double ix, ox, cy;
+        fade_handles(c, *r, &ix, &ox, &cy);
+        if (std::fabs(y - cy) > 6)
+            continue;
+        if (std::fabs(x - ix) <= 6) {
+            *side = -1;
+            return c.id;
+        }
+        if (std::fabs(x - ox) <= 6) {
+            *side = 1;
+            return c.id;
+        }
+    }
+    return 0;
+}
+
 Micros TimelineView::snap(Micros t, const std::vector<int> &exclude, bool *snapped) {
     if (snapped)
         *snapped = false;
@@ -1217,6 +1261,21 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
     cr->set_source_rgba(1, 1, 1, 0.16);
     cr->stroke();
 
+    // Fade handles: knobs on the top corners of the selected or hovered
+    // clip. Drag one in to fade in or out; the shape shows the fade.
+    if ((sel || hover_clip_ == c.id) && x1 - x0 >= 44 && !t.locked) {
+        double ix, ox, cy;
+        fade_handles(c, r, &ix, &ox, &cy);
+        for (double hx : {ix, ox}) {
+            cr->arc(hx, cy, 4.5, 0, 2 * M_PI);
+            cr->set_source_rgba(0.08, 0.08, 0.1, 0.9);
+            cr->fill_preserve();
+            cr->set_source_rgba(1, 1, 1, 0.95);
+            cr->set_line_width(1.4);
+            cr->stroke();
+        }
+    }
+
     // Speed and freeze frame badges.
     if ((c.speed != 1.0 || c.hold > 0) && cw > 60) {
         char buf[32];
@@ -1224,8 +1283,8 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
             std::snprintf(buf, sizeof buf, "❄ Freeze");
         else
             std::snprintf(buf, sizeof buf, "%d%%", int(std::lround(c.speed * 100)));
-        const double bx = std::min(x1, canvas_w) - (c.hold > 0 ? 46 : 40);
-        theme::pill(cr, canvas_, std::max(bx, std::max(x0, 0.0) + 4), y + 4, buf, {1.0, 0.82, 0.45}, 7.5);
+        const double bx = std::min(x1, canvas_w) - (c.hold > 0 ? 50 : 44);
+        theme::pill(cr, canvas_, std::max(bx, std::max(x0, 0.0) + 4), y + h - 19, buf, {1.0, 0.82, 0.45}, 7.5);
     }
 
     // Out-of-sync badge for a split pair (J and L cuts).
@@ -1340,6 +1399,20 @@ bool TimelineView::on_press(GdkEventButton *e) {
             signal_seek.emit(editor_.project.frame_floor(t));
         }
         return true;
+    }
+    if (e->button == 1 && tool_ == Tool::Select && !(e->state & (GDK_CONTROL_MASK | GDK_SHIFT_MASK))) {
+        int side = 0;
+        if (const int fid = fade_handle_at(e->x, int(e->y), &side)) {
+            editor_.select(fid);
+            drag_clip_ = fid;
+            drag_x0_ = e->x;
+            drag_y0_ = int(e->y);
+            drag_base_ = editor_.project;
+            drag_started_ = false;
+            drag_bubble_.clear();
+            drag_ = side < 0 ? Drag::FadeIn : Drag::FadeOut;
+            return true;
+        }
     }
     int edge = 0;
     const int id = clip_at(e->x, int(e->y), &edge);
@@ -1551,6 +1624,40 @@ void TimelineView::apply_drag(double x, int y, guint state) {
         }
         break;
     }
+    case Drag::FadeIn:
+    case Drag::FadeOut: {
+        const bool in = drag_ == Drag::FadeIn;
+        const Track *t = drag_base_.track_of(drag_clip_);
+        const char *type = fade_type(*t);
+        const double len = double(base->duration()) / kSecond;
+        // Pointer distance from the clip's edge, in seconds, to 0.1 s.
+        const double edge_x = in ? x_of(base->start) : x_of(base->end());
+        double v = (in ? x - edge_x : edge_x - x) / pps_;
+        v = std::clamp(std::round(v * 10) / 10, 0.0, std::min(10.0, len));
+        Clip *c = tmp.clip(drag_clip_);
+        Effect *f = nullptr;
+        for (auto &e : c->effects)
+            if (e.type == type)
+                f = &e;
+        if (!f) {
+            Effect e = make_effect(type);
+            e.params["in"] = 0;
+            e.params["out"] = 0;
+            c->effects.push_back(e);
+            f = &c->effects.back();
+        }
+        f->enabled = true;
+        // The two fades may not overlap.
+        const double other = f->params[in ? "out" : "in"];
+        v = std::min(v, std::max(0.0, len - other));
+        f->params[in ? "in" : "out"] = v;
+        tmp.touch();
+        ok = true;
+        std::snprintf(label, sizeof label, "%s %.1f s", in ? "Fade in" : "Fade out", v);
+        signal_hint.emit(std::string(label) + (v > 0 ? "" : " (no fade)"));
+        drag_bubble_ = label;
+        break;
+    }
     case Drag::Volume: {
         const Track *t = drag_base_.track_of(drag_clip_);
         const Row *r = row_of(t->id);
@@ -1646,6 +1753,8 @@ bool TimelineView::on_motion(GdkEventMotion *e) {
             const char *label = drag_ == Drag::Move      ? "Move clip"
                                 : drag_ == Drag::MoveMany ? "Move clips"
                                 : drag_ == Drag::Volume  ? "Clip volume"
+                                : drag_ == Drag::FadeIn  ? "Fade in"
+                                : drag_ == Drag::FadeOut ? "Fade out"
                                 : drag_ == Drag::TrimIn  ? "Trim clip start"
                                                          : "Trim clip end";
             editor_.begin_drag(label);
@@ -1654,13 +1763,19 @@ bool TimelineView::on_motion(GdkEventMotion *e) {
         return true;
     }
     int edge = 0;
+    int fside = 0;
+    const int fid = tool_ == Tool::Select ? fade_handle_at(e->x, int(e->y), &fside) : 0;
     const int id = clip_at(e->x, int(e->y), &edge);
+    if (fid)
+        edge = 2 * fside;  // a fade handle: its own cursor
     if (id != hover_clip_ || edge != hover_edge_ || tool_ == Tool::Razor) {
         hover_clip_ = id;
         hover_edge_ = edge;
         if (auto win = canvas_.get_window()) {
             if (tool_ == Tool::Razor)
                 win->set_cursor(Gdk::Cursor::create(canvas_.get_display(), "crosshair"));
+            else if (edge == 2 || edge == -2)
+                win->set_cursor(Gdk::Cursor::create(canvas_.get_display(), "col-resize"));
             else if (edge)
                 win->set_cursor(Gdk::Cursor::create(canvas_.get_display(), edge < 0 ? "w-resize" : "e-resize"));
             else
@@ -1738,7 +1853,7 @@ bool TimelineView::cancel_drag() {
         return true;
     }
     if ((drag_ != Drag::Move && drag_ != Drag::MoveMany && drag_ != Drag::TrimIn && drag_ != Drag::TrimOut &&
-         drag_ != Drag::Volume) ||
+         drag_ != Drag::Volume && drag_ != Drag::FadeIn && drag_ != Drag::FadeOut) ||
         !drag_started_)
         return false;
     drag_ = Drag::None;

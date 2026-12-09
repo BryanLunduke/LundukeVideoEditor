@@ -61,7 +61,7 @@ private:
         std::string short_name;
     };
     bool fit_pending_ = false;
-    enum class Drag { None, Scrub, Move, TrimIn, TrimOut, Volume, Box, MoveMany };
+    enum class Drag { None, Scrub, Move, TrimIn, TrimOut, Volume, Box, MoveMany, FadeIn, FadeOut };
 
     void layout();
     void rebuild_headers();
@@ -69,6 +69,11 @@ private:
     const Row *row_at(int y) const;
     const Row *row_of(int track) const;
     int clip_at(double x, int y, int *edge) const;  // edge: -1 left, 1 right, 0 body
+    // A fade handle (top corner knob) under the pointer: the clip, and
+    // side -1 for the fade in, 1 for the fade out.
+    int fade_handle_at(double x, int y, int *side) const;
+    // Where a clip's fade handles sit.
+    void fade_handles(const lve::Clip &c, const Row &r, double *in_x, double *out_x, double *cy) const;
     double x_of(lve::Micros t) const;
     lve::Micros time_at(double x) const;
     lve::Micros snap(lve::Micros t, const std::vector<int> &exclude, bool *snapped);
