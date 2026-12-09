@@ -195,7 +195,10 @@ void Inspector::build_clip_tab() {
     audio_box_.pack_start(volume_, Gtk::PACK_SHRINK);
     clip_box_.pack_start(audio_box_, Gtk::PACK_SHRINK);
 
-    clip_box_.pack_start(*heading("Edit"), Gtk::PACK_SHRINK);
+    auto *edit_heading = heading("Edit");
+    edit_heading->set_name("edit-heading");
+    clip_box_.pack_start(*edit_heading, Gtk::PACK_SHRINK);
+    linked_.set_data("heading", edit_heading);
     linked_.set_tooltip_text("Linked video and audio move and trim together (Ctrl+L)");
     linked_.signal_toggled().connect([this] {
         if (syncing_)
@@ -512,6 +515,7 @@ void Inspector::sync() {
                                                                &audio_box_, &linked_})
         w->set_visible(any);
     xfade_->get_parent()->set_visible(any);
+    static_cast<Gtk::Widget *>(linked_.get_data("heading"))->set_visible(any);
     if (any) {
         const bool audio = t->kind == TrackKind::Audio;
         const char *kind = c->kind == ClipKind::Text ? "Text" : c->kind == ClipKind::Image ? "Image" : audio ? "Audio" : "Video";

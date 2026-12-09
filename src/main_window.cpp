@@ -174,7 +174,7 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     update_title();
     update_actions();
     update_status();
-    vertical_.set_position(560);
+    vertical_.set_position(520);
     top_left_.set_position(270);
     top_right_.set_position(1440 - 270 - 330);
 
@@ -1287,9 +1287,9 @@ void MainWindow::bench_step() {
         int ticks;
     };
     static const Phase phases[] = {
-        {"play Full (real time)", "full", false, true, false, 90},
-        {"play Half (real time)", "half", false, true, false, 90},
-        {"play Half + proxies (real time)", "half", true, true, false, 90},
+        {"play Full (real time)", "full", false, true, false, 105},
+        {"play Half (real time)", "half", false, true, false, 105},
+        {"play Half + proxies (real time)", "half", true, true, false, 105},
         {"play Full (uncapped)", "full", false, true, true, 70},
         {"play Half (uncapped)", "half", false, true, true, 70},
         {"scrub Full", "full", false, false, false, 104},
@@ -1342,12 +1342,15 @@ void MainWindow::bench_step() {
                         bench_clip_ = c.id;
         }
     }
-    if (bench_tick_ == 10) {
+    // Measure after a warm-up: 1 s for graphs and decoders, 2.5 s when
+    // playing (the sound server can take a second to start a stream).
+    if (bench_tick_ == (p.play && !p.uncapped ? 25 : 10)) {
         bench_t0_ = Clock::now();
         bench_displayed0_ = preview_->area().displayed();
         const auto s = engine.stats();
         bench_rendered0_ = s.rendered;
         bench_skipped0_ = s.skipped;
+        bench_pos0_ = engine.position();
     }
     if (!p.play && bench_tick_ >= 10 && (bench_tick_ - 10) % 4 == 0 && bench_tick_ < p.ticks - 2) {
         if (bench_phase_ == 8) {
@@ -1374,9 +1377,10 @@ void MainWindow::bench_step() {
         const double secs = ms_since(bench_t0_) / 1000.0;
         const auto s = engine.stats();
         if (p.play) {
-            bench_log("%-34s shown %5.1f fps, rendered %5.1f fps, skipped %ld frames in %.1f s\n", p.name,
+            bench_log("%-34s shown %5.1f fps, rendered %5.1f fps, skipped %ld frames in %.1f s, clock %.2fx\n", p.name,
                       (preview_->area().displayed() - bench_displayed0_) / secs, (s.rendered - bench_rendered0_) / secs,
-                      s.skipped - bench_skipped0_, secs);
+                      s.skipped - bench_skipped0_, secs,
+                      p.uncapped ? 0.0 : double(engine.position() - bench_pos0_) / kSecond / secs);
         } else {
             const Summary q = summarize(bench_samples_);
             bench_log("%-34s %zu samples, request to screen: median %.0f ms, p95 %.0f ms, max %.0f ms\n", p.name,

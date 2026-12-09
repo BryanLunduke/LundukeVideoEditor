@@ -74,8 +74,11 @@ bool AudioOutput::write(const float *samples, int n) {
     if (av_new_packet(pkt_, bytes) < 0)
         return false;
     std::memcpy(pkt_->data, samples, std::size_t(bytes));
-    pkt_->pts = pkt_->dts = written_;
-    pkt_->duration = n;
+    // The pulse muxer sets the stream time base itself (microseconds) in
+    // write_header, and reports its timestamp in that base.
+    const AVRational tb = ctx_->streams[0]->time_base;
+    pkt_->pts = pkt_->dts = av_rescale_q(written_, AVRational{1, 48000}, tb);
+    pkt_->duration = av_rescale_q(written_ + n, AVRational{1, 48000}, tb) - pkt_->pts;
     pkt_->stream_index = 0;
     const int ret = av_write_frame(ctx_, pkt_);
     av_packet_unref(pkt_);
@@ -91,7 +94,8 @@ std::int64_t AudioOutput::played() const {
     int64_t dts = 0, wall = 0;
     if (av_get_output_timestamp(ctx_, 0, &dts, &wall) < 0)
         return written_;
-    return std::max<int64_t>(0, std::min<int64_t>(dts, written_));
+    const std::int64_t samples = av_rescale_q(dts, ctx_->streams[0]->time_base, AVRational{1, 48000});
+    return std::max<int64_t>(0, std::min<int64_t>(samples, written_));
 }
 
 }  // namespace lve

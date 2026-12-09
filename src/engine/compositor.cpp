@@ -517,6 +517,11 @@ FramePtr Compositor::render(Micros t) {
             FramePtr f = ref_frame(frames[i].get());
             f->pts = pts;
             f->pict_type = AV_PICTURE_TYPE_NONE;
+            // The graph is built without colour tags (the output conversion
+            // states BT.709); untagged frames keep buffersrc from warning
+            // about "changing" properties.
+            f->colorspace = AVCOL_SPC_UNSPECIFIED;
+            f->color_range = AVCOL_RANGE_UNSPECIFIED;
             check(av_buffersrc_add_frame_flags(g->inputs[i].src, f.get(), AV_BUFFERSRC_FLAG_KEEP_REF), "push frame");
             if (g->inputs[i].alpha) {
                 FramePtr a = ref_frame(g->inputs[i].alpha_frame.get());

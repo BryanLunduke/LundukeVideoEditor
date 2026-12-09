@@ -52,6 +52,7 @@ private:
         int y = 0, h = 0;
         std::string short_name;
     };
+    bool fit_pending_ = false;
     enum class Drag { None, Scrub, Move, TrimIn, TrimOut, Volume };
 
     void layout();

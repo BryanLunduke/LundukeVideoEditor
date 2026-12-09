@@ -6,6 +6,9 @@
 #include "launch.hpp"
 
 #include <glib.h>
+extern "C" {
+#include <libavutil/log.h>
+}
 
 #include <clocale>
 #include <cstdio>
@@ -68,6 +71,10 @@ int run_export(const LaunchRequest &r) {
 int main(int argc, char **argv) {
     // Media libraries parse and print numbers with the C locale.
     std::setlocale(LC_NUMERIC, "C");
+    // Encoders and decoders are chatty; keep warnings and errors only
+    // (LVE_DEBUG=1 shows everything).
+    if (!g_getenv("LVE_DEBUG"))
+        av_log_set_level(AV_LOG_WARNING);
 
     // Help, version and export must not create a window or need a display.
     const LaunchRequest request = parse_launch_args(argc, argv);

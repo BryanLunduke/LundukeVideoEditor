@@ -2,6 +2,8 @@
 
 #include "preview_engine.hpp"
 
+#include <glib.h>
+
 #include "../engine/audio_mixer.hpp"
 #include "audio_output.hpp"
 
@@ -200,6 +202,7 @@ void PreviewEngine::audio_run(Micros start) {
     }
     const Micros duration = snap.duration();
     const std::int64_t wall0 = now_us();
+    const bool debug = g_getenv("LVE_DEBUG_AUDIO") != nullptr;
     std::int64_t written = 0;
     std::vector<float> buf;
     while (!audio_stop_) {
@@ -243,6 +246,9 @@ void PreviewEngine::audio_run(Micros start) {
         }
         audio_clock_ = start + av_rescale(played, kSecond, AudioMixer::kRate);
         audio_clock_wall_ = now_us();
+        if (debug && (written / n) % 47 == 0)
+            std::fprintf(stderr, "audio: wall %.2f written %.2f played %.2f\n", (now_us() - wall0) / 1e6,
+                         double(written) / AudioMixer::kRate, double(played) / AudioMixer::kRate);
         if (start + av_rescale(written, kSecond, AudioMixer::kRate) > duration + kSecond / 4)
             break;
     }
@@ -335,6 +341,10 @@ void PreviewEngine::run() {
                 if (audio_running_ && audio_clock_wall_ != 0) {
                     // The sound card's clock, smoothed between its updates.
                     now = audio_clock_ + std::min<std::int64_t>(40000, now_us() - audio_clock_wall_);
+                } else if (audio_running_ && std::chrono::duration<double>(Clock::now() - play_wall).count() < 1.5) {
+                    // Sound is starting: hold the first frame until it plays
+                    // (the picture follows the sound, never runs ahead of it).
+                    now = play_base;
                 } else {
                     const double el = std::chrono::duration<double, std::micro>(Clock::now() - play_wall).count();
                     now = play_base + Micros(el * speed);

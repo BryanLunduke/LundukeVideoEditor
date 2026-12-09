@@ -121,4 +121,5 @@ private:
     std::vector<double> bench_samples_;
     FILE *bench_file_ = nullptr;
     int bench_clip_ = 0;
+    lve::Micros bench_pos0_ = 0;
 };

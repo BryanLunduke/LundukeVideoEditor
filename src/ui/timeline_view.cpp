@@ -108,6 +108,10 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
     outer_.pack_start(headers_, Gtk::PACK_SHRINK);
     outer_.pack_start(right_, Gtk::PACK_EXPAND_WIDGET);
     vscroll_.add(outer_);
+    canvas_.signal_size_allocate().connect([this](Gtk::Allocation &a) {
+        if (fit_pending_ && a.get_width() > 1)
+            Glib::signal_idle().connect_once([this] { zoom_to_fit(); });
+    });
     hspacer_.set_size_request(kHeaderWidth, -1);
     hbar_.pack_start(hspacer_, Gtk::PACK_SHRINK);
     hbar_.pack_start(hscroll_, Gtk::PACK_EXPAND_WIDGET);
@@ -176,6 +180,12 @@ void TimelineView::set_zoom(double pps, double anchor) {
 }
 
 void TimelineView::zoom_to_fit() {
+    if (canvas_.get_allocated_width() <= 1 || !canvas_.get_mapped()) {
+        // Not laid out yet: fit once it has a width.
+        fit_pending_ = true;
+        return;
+    }
+    fit_pending_ = false;
     const double d = std::max(1.0, double(editor_.project.duration()) / kSecond);
     const double w = std::max(200, canvas_.get_allocated_width() - 20);
     pps_ = std::clamp(w / d, 1.0, 600.0);
@@ -836,8 +846,10 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
         cr->set_source_rgb(1, 1, 1);
         cr->set_line_width(1.3);
         const double bx = x0 + cw - 12, by = y + 7;
+        cr->begin_new_path();
         cr->arc(bx - 2.5, by, 3, 0, 2 * M_PI);
         cr->stroke();
+        cr->begin_new_path();
         cr->arc(bx + 2.5, by, 3, 0, 2 * M_PI);
         cr->stroke();
     }
