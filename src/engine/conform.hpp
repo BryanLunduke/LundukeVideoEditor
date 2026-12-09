@@ -82,7 +82,8 @@ struct ScanInfo {
     int repeated = 0;  // frames with a repeated field (telecine)
     int stored_order = 0;  // AVFieldOrder in the file
 };
-ScanInfo detect_scan(const std::string &path, int frames = 240);
+// STOP (optional) ends the scan early, for a window that is closing.
+ScanInfo detect_scan(const std::string &path, int frames = 240, const std::atomic<bool> *stop = nullptr);
 const char *scan_name(int field);
 
 // Optical-flow cache: render `path` through plan.cache_filters into

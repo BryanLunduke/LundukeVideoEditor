@@ -227,7 +227,7 @@ const char *scan_name(int field) {
     }
 }
 
-ScanInfo detect_scan(const std::string &path, int frames) {
+ScanInfo detect_scan(const std::string &path, int frames, const std::atomic<bool> *stop) {
     ScanInfo info;
     std::unique_ptr<VideoSource> src;
     try {
@@ -263,7 +263,7 @@ ScanInfo detect_scan(const std::string &path, int frames) {
     };
     FramePtr last = make_frame();
     bool have = false;
-    for (int i = 0; i < frames && f; ++i) {
+    for (int i = 0; i < frames && f && !(stop && *stop); ++i) {
         FramePtr fr = ref_frame(f);
         fr->pts = src->pts();
         fr->colorspace = AVCOL_SPC_UNSPECIFIED;

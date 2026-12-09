@@ -100,6 +100,7 @@ private:
     void start_job(bool detect);
     bool poll_job();
     std::thread job_;
+    sigc::connection job_poll_;  // the 200 ms poll of a running job
     std::atomic<bool> job_stop_{false}, job_done_{false};
     std::atomic<double> job_progress_{0};
     bool job_detect_ = false;
