@@ -2,6 +2,10 @@
 
 #include "media.hpp"
 
+extern "C" {
+#include <libavutil/display.h>
+}
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -30,6 +34,23 @@ AVCodecContext *open_decoder(AVStream *st, int threads) {
 
 }  // namespace
 
+int stream_rotation(const AVStream *st) {
+    if (!st || !st->codecpar)
+        return 0;
+    const AVPacketSideData *sd = av_packet_side_data_get(st->codecpar->coded_side_data,
+                                                         st->codecpar->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
+    if (!sd || sd->size < 9 * sizeof(std::int32_t))
+        return 0;
+    const double ccw = av_display_rotation_get(reinterpret_cast<const std::int32_t *>(sd->data));
+    if (std::isnan(ccw))
+        return 0;
+    int cw = -int(std::lround(ccw));
+    cw = ((cw % 360) + 360) % 360;
+    // Only quarter turns; anything else is left alone.
+    cw = int(std::lround(cw / 90.0)) * 90 % 360;
+    return cw;
+}
+
 // ---------------------------------------------------------------- video
 
 VideoSource::VideoSource(const std::string &path, int threads) {
@@ -42,9 +63,11 @@ VideoSource::VideoSource(const std::string &path, int threads) {
             fmt_->streams[i]->discard = AVDISCARD_ALL;
     dec_ = open_decoder(fmt_->streams[stream_], threads);
     pkt_ = av_packet_alloc();
+    rotation_ = stream_rotation(fmt_->streams[stream_]);
 }
 
 VideoSource::~VideoSource() {
+    avfilter_graph_free(&rot_graph_);
     av_packet_free(&pkt_);
     avcodec_free_context(&dec_);
     avformat_close_input(&fmt_);
@@ -54,7 +77,63 @@ AVRational VideoSource::sar() const {
     AVRational r = av_guess_sample_aspect_ratio(fmt_, fmt_->streams[stream_], nullptr);
     if (r.num <= 0 || r.den <= 0)
         r = AVRational{1, 1};
+    if (quarter_turn())
+        std::swap(r.num, r.den);
     return r;
+}
+
+const AVFrame *VideoSource::frame_at(Micros t) { return upright(decoded_at(t)); }
+
+const AVFrame *VideoSource::upright(const AVFrame *f) {
+    if (!rotation_ || !f)
+        return f;
+    if (f == rotated_from_ && cur_pts_ == rotated_pts_ && rotated_)
+        return rotated_.get();
+    if (!rot_graph_ || f->width != rot_w_ || f->height != rot_h_ || f->format != rot_fmt_) {
+        avfilter_graph_free(&rot_graph_);
+        rot_graph_ = avfilter_graph_alloc();
+        const AVStream *st = fmt_->streams[stream_];
+        AVRational sar = av_guess_sample_aspect_ratio(fmt_, const_cast<AVStream *>(st), nullptr);
+        if (sar.num <= 0 || sar.den <= 0)
+            sar = AVRational{1, 1};
+        const char *turn = rotation_ == 90 ? "transpose=dir=clock" : rotation_ == 270 ? "transpose=dir=cclock"
+                                                                                       : "hflip,vflip";
+        char desc[512];
+        std::snprintf(desc, sizeof desc,
+                      "buffer@in=video_size=%dx%d:pix_fmt=%d:time_base=1/1000000:pixel_aspect=%d/%d,%s,"
+                      "buffersink@out",
+                      f->width, f->height, f->format, sar.num, sar.den, turn);
+        AVFilterInOut *ins = nullptr, *outs = nullptr;
+        int ret = avfilter_graph_parse_ptr(rot_graph_, desc, &ins, &outs, nullptr);
+        avfilter_inout_free(&ins);
+        avfilter_inout_free(&outs);
+        if (ret >= 0)
+            ret = avfilter_graph_config(rot_graph_, nullptr);
+        if (ret < 0) {
+            avfilter_graph_free(&rot_graph_);
+            rotation_ = 0;  // cannot turn it: show it as stored rather than nothing
+            return f;
+        }
+        rot_in_ = avfilter_graph_get_filter(rot_graph_, "buffer@in");
+        rot_out_ = avfilter_graph_get_filter(rot_graph_, "buffersink@out");
+        rot_w_ = f->width;
+        rot_h_ = f->height;
+        rot_fmt_ = f->format;
+    }
+    FramePtr in = ref_frame(f);
+    in->pts = 0;
+    // The graph is built untagged, like the compositor's.
+    in->colorspace = AVCOL_SPC_UNSPECIFIED;
+    in->color_range = AVCOL_RANGE_UNSPECIFIED;
+    if (av_buffersrc_add_frame_flags(rot_in_, in.get(), AV_BUFFERSRC_FLAG_KEEP_REF) < 0)
+        return f;
+    FramePtr out = make_frame();
+    if (av_buffersink_get_frame(rot_out_, out.get()) < 0)
+        return f;
+    rotated_ = std::move(out);
+    rotated_from_ = f;
+    rotated_pts_ = cur_pts_;
+    return rotated_.get();
 }
 
 Micros VideoSource::duration() const {
@@ -119,7 +198,7 @@ void VideoSource::seek(Micros t) {
     cur_pts_ = next_pts_ = INT64_MIN;
 }
 
-const AVFrame *VideoSource::frame_at(Micros t) {
+const AVFrame *VideoSource::decoded_at(Micros t) {
     // Timeline and stream times are both rounded to microseconds; a frame
     // due within a millisecond of t is the one on screen.
     t += 1000;
@@ -375,6 +454,9 @@ bool probe_media(const std::string &path, MediaItem &out, std::string *error) {
             m.has_video = true;
             m.width = st->codecpar->width;
             m.height = st->codecpar->height;
+            const int rot = stream_rotation(st);
+            if (rot == 90 || rot == 270)
+                std::swap(m.width, m.height);
             AVRational fr = st->avg_frame_rate.num > 0 ? st->avg_frame_rate : st->r_frame_rate;
             m.fps = fr.num > 0 && fr.den > 0 ? av_q2d(fr) : 0;
             codecs = codec_label(st->codecpar->codec_id);

@@ -121,6 +121,15 @@ test_clipboard = executable(
 )
 test('clipboard', test_clipboard)
 
+# Camera rotation flags (portrait phone video) are honoured.
+test_rotation = executable(
+  'test_rotation',
+  files('tests/test_rotation.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('rotation', test_rotation, timeout: 120)
+
 test_history = executable(
   'test_history',
   files('tests/test_history.cpp'),

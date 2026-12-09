@@ -2,6 +2,10 @@
 
 #include "writer.hpp"
 
+extern "C" {
+#include <libavutil/display.h>
+}
+
 #include <cstdlib>
 #include <cstring>
 
@@ -85,6 +89,13 @@ Writer::Writer(const std::string &path, const WriterOptions &o) {
         check(avcodec_open2(venc_, codec, nullptr), "open " + o.video_codec);
         vst_ = avformat_new_stream(fmt_, nullptr);
         avcodec_parameters_from_context(vst_->codecpar, venc_);
+        if (o.rotation % 360) {
+            AVPacketSideData *sd = av_packet_side_data_new(&vst_->codecpar->coded_side_data,
+                                                           &vst_->codecpar->nb_coded_side_data,
+                                                           AV_PKT_DATA_DISPLAYMATRIX, 9 * sizeof(int32_t), 0);
+            if (sd)
+                av_display_rotation_set(reinterpret_cast<int32_t *>(sd->data), double(o.rotation));  // clockwise
+        }
         vst_->time_base = venc_->time_base;
         vst_->avg_frame_rate = o.fps;
     }

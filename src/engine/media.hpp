@@ -23,12 +23,17 @@ public:
 
     // The frame on screen at source time t (the last frame with pts <= t).
     // The returned frame is owned by the source and valid until the next call.
+    // Frames come upright: a camera's rotation flag (portrait phone video)
+    // is applied here, so thumbnails, proxies, preview and export agree.
     const AVFrame *frame_at(Micros t);
 
-    int width() const { return dec_->width; }
-    int height() const { return dec_->height; }
+    // Upright size (width and height swap for a 90 or 270 degree turn).
+    int width() const { return quarter_turn() ? dec_->height : dec_->width; }
+    int height() const { return quarter_turn() ? dec_->width : dec_->height; }
     AVPixelFormat pix_fmt() const { return dec_->pix_fmt; }
     AVRational sar() const;
+    // Clockwise turn applied to the decoded frames: 0, 90, 180 or 270.
+    int rotation() const { return rotation_; }
     Micros duration() const;
     int seeks() const { return seeks_; }
     int decoded() const { return decoded_; }
@@ -37,6 +42,17 @@ private:
     bool decode_next(AVFrame *out);
     Micros pts_of(const AVFrame *f) const;
     void seek(Micros t);
+    const AVFrame *decoded_at(Micros t);
+    const AVFrame *upright(const AVFrame *f);
+    bool quarter_turn() const { return rotation_ == 90 || rotation_ == 270; }
+
+    int rotation_ = 0;
+    AVFilterGraph *rot_graph_ = nullptr;
+    AVFilterContext *rot_in_ = nullptr, *rot_out_ = nullptr;
+    int rot_w_ = 0, rot_h_ = 0, rot_fmt_ = -1;
+    FramePtr rotated_;
+    const AVFrame *rotated_from_ = nullptr;
+    Micros rotated_pts_ = INT64_MIN;
 
     AVFormatContext *fmt_ = nullptr;
     AVCodecContext *dec_ = nullptr;
@@ -83,6 +99,10 @@ private:
     bool positioned_ = false;
     int seeks_ = 0;
 };
+
+// Clockwise degrees (0, 90, 180, 270) a stream asks to be turned on
+// playback (its display matrix), the way ffmpeg's autorotate reads it.
+int stream_rotation(const AVStream *st);
 
 // Probe a file for the media bin. Returns false (and sets error) if it is
 // not something we can use.
