@@ -5,7 +5,8 @@
 # Build-Depends for this script (it is not a dpkg-buildpackage source package):
 # meson, ninja-build, g++, pkg-config, libgtkmm-3.0-dev, libavformat-dev,
 # libavcodec-dev, libavfilter-dev, libavutil-dev, libswscale-dev,
-# libswresample-dev, libepoxy-dev, dpkg-dev, plus xvfb and xauth.
+# libswresample-dev, libavdevice-dev, libglib2.0-dev, libepoxy-dev, dpkg-dev,
+# plus xvfb and xauth.
 set -eu
 
 # Match the other LCOS apps: a package build has a display available. If the
@@ -100,10 +101,17 @@ Architecture: amd64
 Installed-Size: ${SIZE}
 Maintainer: LCOS <lcos@lunduke.com>
 Homepage: https://lunduke.com
-Depends: ${SHLIBS_DEPS}, librsvg2-common, desktop-file-utils, gtk-update-icon-cache
+Depends: ${SHLIBS_DEPS}, librsvg2-common, desktop-file-utils, gtk-update-icon-cache, shared-mime-info
 Description: Lunduke Video Editor, a simple GTK 3 video editor for LCOS
  Lunduke Video Editor is a simple, fast non-linear video editor for the
  XLibre desktop. It uses GTK 3 and FFmpeg's libraries, with no Qt.
+ .
+ Video, overlay and audio tracks; linked audio and video that can be
+ unlinked and trimmed on their own; split, trim, ripple delete, snapping
+ and markers; text and image overlays edited on the preview; live video
+ and audio effects with a crossfade; background proxies; and one-dialog
+ export with presets. Projects are saved as .lve files with autosave and
+ crash recovery.
  .
  This is an early development build.
 CTRL
@@ -118,9 +126,27 @@ if [ "$1" = "configure" ]; then
   if command -v gtk-update-icon-cache >/dev/null 2>&1; then
     gtk-update-icon-cache -q /usr/share/icons/hicolor >/dev/null 2>&1 || true
   fi
+  if command -v update-mime-database >/dev/null 2>&1; then
+    update-mime-database /usr/share/mime >/dev/null 2>&1 || true
+  fi
 fi
 exit 0
 POST
+# Removal: drop our MIME type from the database too.
+cat > "$DEST/DEBIAN/postrm" << 'POSTRM'
+#!/bin/sh
+set -e
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+  if command -v update-mime-database >/dev/null 2>&1; then
+    update-mime-database /usr/share/mime >/dev/null 2>&1 || true
+  fi
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || true
+  fi
+fi
+exit 0
+POSTRM
+chmod 0755 "$DEST/DEBIAN/postrm"
 chmod 0755 "$DEST/DEBIAN/postinst"
 
 (

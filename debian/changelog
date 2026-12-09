@@ -1,3 +1,29 @@
+lunduke-video-editor (0.1.0-1) UNRELEASED; urgency=medium
+
+  * v0.1 MVP on the spike engine, Layout A (Classic):
+    - .lve project files (atomic save, relative media paths, missing media
+      reported), autosave every minute and crash recovery, undo/redo.
+    - Import by dialog or drag and drop; media bin with thumbnails;
+      Titles and Transitions tabs.
+    - Timeline: move between tracks, trim, ripple trim, split (razor and
+      at the playhead), delete, ripple delete, snapping, zoom, markers,
+      in/out points; linked audio/video with unlink, detach and
+      independent audio trims (J/L cuts); per-track mute, solo, lock,
+      hide and volume; per-clip volume line.
+    - Preview: scrub, frame step, J/K/L, Full/Half/Quarter, meters,
+      fullscreen, monitor volume, sound through PulseAudio, background
+      proxies; text, image and picture-in-picture moved and resized on
+      the preview with a safe-area guide.
+    - Effects: brightness/contrast, colour, blur, sharpen, vignette,
+      black and white, sepia, crop, fade, audio volume, audio fade, EQ,
+      noise reduction, and crossfades; live, with before/after.
+    - Export dialog: presets plus custom format, size, frame rate,
+      quality, speed, audio and loudness; progress and cancel; never
+      leaves half a file. Headless `--export`.
+  * Tests for the model, undo, project files and export.
+
+ -- LCOS <lcos@lunduke.com>  Wed, 09 Dec 2026 03:30:00 +0000
+
 lunduke-video-editor (0.1.0~spike-1) UNRELEASED; urgency=medium
 
   * Initial skeleton: Meson build, an empty Layout A (Classic) gtkmm-3

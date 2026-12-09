@@ -178,4 +178,10 @@ install_data(
   install_dir: join_paths(get_option('datadir'), 'icons/hicolor/scalable/apps'),
 )
 
+install_data(
+  'data/org.lunduke.LundukeVideoEditor.mime.xml',
+  rename: 'org.lunduke.LundukeVideoEditor.xml',
+  install_dir: join_paths(get_option('datadir'), 'mime/packages'),
+)
+
 install_man('data/lunduke-video-editor.1')
