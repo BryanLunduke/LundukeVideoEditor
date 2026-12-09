@@ -21,7 +21,8 @@ public:
     AudioOutput &operator=(const AudioOutput &) = delete;
 
     // 48 kHz stereo float. False (with a reason) if there is no sound server.
-    bool open(std::string *error);
+    // stream: the name the sound server shows ("Preview", "Source Monitor").
+    bool open(std::string *error, const char *stream = "Preview");
     void close();
     bool is_open() const { return ctx_ != nullptr; }
     // Interleaved stereo, n frames. Blocks while the device buffer is full.

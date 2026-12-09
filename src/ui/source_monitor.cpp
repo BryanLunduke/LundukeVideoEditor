@@ -81,7 +81,7 @@ SourceMonitor::SourceMonitor() : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 4) {
     controls_.pack_start(*sb, Gtk::PACK_SHRINK);
     controls_.pack_start(*play_btn_, Gtk::PACK_SHRINK);
     controls_.pack_start(*sf, Gtk::PACK_SHRINK);
-    speed_label_.get_style_context()->add_class("tcode-dim");
+    speed_label_.get_style_context()->add_class("tcode");
     speed_label_.set_tooltip_text("Shuttle speed (J / K / L)");
     controls_.pack_start(speed_label_, Gtk::PACK_SHRINK);
     controls_.pack_end(*bo, Gtk::PACK_SHRINK);

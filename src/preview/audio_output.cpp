@@ -14,7 +14,7 @@ namespace lve {
 
 AudioOutput::~AudioOutput() { close(); }
 
-bool AudioOutput::open(std::string *error) {
+bool AudioOutput::open(std::string *error, const char *stream) {
     close();
     static std::once_flag once;
     std::call_once(once, [] { avdevice_register_all(); });
@@ -41,7 +41,7 @@ bool AudioOutput::open(std::string *error) {
     st->time_base = AVRational{1, 48000};
     AVDictionary *opts = nullptr;
     av_dict_set(&opts, "name", "Lunduke Video Editor", 0);
-    av_dict_set(&opts, "stream_name", "Preview", 0);
+    av_dict_set(&opts, "stream_name", stream, 0);
     av_dict_set(&opts, "buffer_duration", "80", 0);  // ms: low latency, no crackle
     // Start playing as soon as data arrives instead of waiting for the
     // server's pre-buffer (which can delay the start by a second).

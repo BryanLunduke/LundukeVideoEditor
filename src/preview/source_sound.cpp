@@ -70,7 +70,7 @@ void SourceSound::run(std::string path, Micros from, double speed, Micros length
         dev = out_.is_open();
         if (!dev) {
             std::string err;
-            dev = out_.open(&err);
+            dev = out_.open(&err, "Source Monitor");
             if (!dev) {
                 out_failed_ = true;
                 std::fprintf(stderr, "source monitor sound: %s\n", err.c_str());
