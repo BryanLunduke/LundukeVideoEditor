@@ -941,6 +941,11 @@ void MainWindow::cmd_export() {
     });
     export_->signal_finished.connect([this](bool ok, std::string path) {
         export_chip_.hide();
+        // Finished while hidden: nothing will show it again, so let it go.
+        Glib::signal_idle().connect_once([this] {
+            if (export_ && !export_->get_visible() && !export_->running())
+                export_.reset();
+        });
         if (ok) {
             toast("Exported " + Glib::path_get_basename(path), path);
             auto app = get_application();
@@ -1400,14 +1405,19 @@ bool MainWindow::on_key_press_event(GdkEventKey *e) {
         case GDK_KEY_k: case GDK_KEY_K: preview_->shuttle(0); return true;
         case GDK_KEY_l: case GDK_KEY_L: preview_->shuttle(1); return true;
         case GDK_KEY_Left:
+            if (!alt && preview_->picture_focused() && preview_->nudge(shift ? -10 : -1, 0)) return true;
             if (alt) cmd_nudge(shift ? -10 : -1); else preview_->step(shift ? -10 : -1);
             return true;
         case GDK_KEY_Right:
+            if (!alt && preview_->picture_focused() && preview_->nudge(shift ? 10 : 1, 0)) return true;
             if (alt) cmd_nudge(shift ? 10 : 1); else preview_->step(shift ? 10 : 1);
             return true;
         case GDK_KEY_Home: preview_->seek(0); return true;
         case GDK_KEY_End: preview_->seek(dur); return true;
         case GDK_KEY_Up: case GDK_KEY_Down: {
+            if (preview_->picture_focused() &&
+                preview_->nudge(0, (e->keyval == GDK_KEY_Up ? -1 : 1) * (shift ? 10 : 1)))
+                return true;
             // Previous / next edit point.
             const Micros now = editor_.playhead();
             auto pts = editor_.project.snap_points({});
@@ -1498,6 +1508,10 @@ void MainWindow::build_overlays() {
     });
     palette_entry_.signal_key_press_event().connect(
         [this](GdkEventKey *e) {
+            if (e->keyval == GDK_KEY_Escape) {
+                hide_overlays();
+                return true;
+            }
             if (e->keyval != GDK_KEY_Down && e->keyval != GDK_KEY_Up)
                 return false;
             auto *row = palette_list_.get_selected_row();
@@ -1656,7 +1670,7 @@ void MainWindow::show_palette() {
             l->set_xalign(0);
             b->pack_start(*l, Gtk::PACK_SHRINK);
             auto *pth = Gtk::manage(new Gtk::Label(c.path));
-            pth->get_style_context()->add_class("dim");
+            pth->get_style_context()->add_class("cmd-path");
             b->pack_start(*pth, Gtk::PACK_SHRINK);
             if (!c.accel.empty()) {
                 auto *k = Gtk::manage(new Gtk::Label(c.accel));

@@ -837,7 +837,9 @@ bool Inspector::render_next_thumb() {
         return false;
     const Thumb &th = thumbs_[thumb_next_++];
     // A frame of this clip alone, at the playhead if it is over the clip.
-    const Micros t = std::clamp(editor_.playhead(), c->start, std::max(c->start, c->end() - p.frame_time(1)));
+    Micros t = std::clamp(editor_.playhead(), c->start, std::max(c->start, c->end() - p.frame_time(1)));
+    if (th.type == "fade")  // the start and end are black; show it part way in
+        t = c->start + std::min<Micros>(c->duration() / 2, kSecond / 4);
     // Key on what the picture depends on: the clip's own settings and time.
     char key[160];
     std::snprintf(key, sizeof key, "%s|%d|%lld|%lld|%lld|%s", c->path.c_str(), id, (long long)t, (long long)c->in,

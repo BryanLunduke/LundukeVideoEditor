@@ -71,10 +71,10 @@ void draw_transition(const Cairo::RefPtr<Cairo::Context> &cr, TransitionType typ
         fill(b, w * (1 - t), 0, w, h);
         break;
     }
-    if (t < 0.5)
-        label("A", 8, h - 8);
-    else
-        label("B", w - 16, h - 8);
+    if (t <= 0.0)
+        label("A", 6, h - 7);
+    else if (t >= 1.0)
+        label("B", w - 15, h - 7);
 }
 
 }  // namespace
@@ -430,7 +430,25 @@ void MediaBin::build_transitions() {
             theme::rounded_rect(cr, 0.5, 0.5, w - 1, h - 1, 7);
             cr->save();
             cr->clip();
-            draw_transition(cr, type, w, h, *hover >= 0 ? *hover : 0.45);
+            if (*hover >= 0) {
+                draw_transition(cr, type, w, h, *hover);
+            } else {
+                // At rest: A, the middle of the transition, B.
+                const double pw = std::floor(w / 3);
+                for (int k = 0; k < 3; ++k) {
+                    cr->save();
+                    const double x0 = k * pw, ww = k == 2 ? w - 2 * pw : pw;
+                    cr->rectangle(x0, 0, ww, h);
+                    cr->clip();
+                    cr->translate(x0, 0);
+                    draw_transition(cr, type, ww, h, k == 0 ? 0.0 : k == 1 ? 0.5 : 1.0);
+                    cr->restore();
+                }
+                cr->set_source_rgba(0, 0, 0, 0.55);
+                for (int k = 1; k < 3; ++k)
+                    cr->rectangle(k * pw - 0.5, 0, 1, h);
+                cr->fill();
+            }
             cr->restore();
             theme::rounded_rect(cr, 0.5, 0.5, w - 1, h - 1, 7);
             cr->set_source_rgba(1, 1, 1, *hover >= 0 ? 0.35 : 0.1);

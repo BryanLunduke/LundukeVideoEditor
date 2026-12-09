@@ -197,6 +197,9 @@ button.playbtn:hover { background-color: #36c24e; }
 .kbd { font-family: Monospace; font-size: 8.5pt; font-weight: bold; background-color: #343b43; color: #f1f4f7; border-radius: 4px; padding: 1px 6px; border-bottom: 2px solid #12151a; }
 .cmd-row { padding: 6px 10px; border-radius: 6px; }
 .cmd-row:selected { background-color: #2b5233; }
+.cmd-row .cmd-path { color: @lve_dim; font-size: 8pt; }
+.cmd-row:selected .cmd-path { color: #b9d8bf; }
+entry placeholder, entry .placeholder { color: alpha(@lve_dim, 0.8); }
 .swatch { min-width: 20px; min-height: 20px; padding: 0; border-radius: 10px; border: 2px solid alpha(#000, 0.5); }
 .swatch:checked { border-color: #ffffff; }
 .focus-mode .lve-toolbar { opacity: 0.6; }
