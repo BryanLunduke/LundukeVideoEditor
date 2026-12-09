@@ -51,6 +51,7 @@ engine_lib = static_library(
     'src/engine/samples.cpp',
     'src/engine/colour.cpp',
     'src/engine/grade.cpp',
+    'src/engine/conform.cpp',
     'src/engine/loudness.cpp',
     'src/engine/scopes.cpp',
   ),
@@ -395,3 +396,12 @@ install_data(
 )
 
 install_man('data/lunduke-video-editor.1')
+
+# FW11: frame-rate and interlace conform.
+test_conform = executable(
+  'test_conform',
+  files('tests/test_conform.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('conform', test_conform, timeout: 300)

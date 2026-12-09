@@ -19,6 +19,7 @@
 
 #include "av.hpp"
 #include "colour.hpp"
+#include "conform.hpp"
 #include "effects.hpp"
 #include "media.hpp"
 #include "timeline.hpp"
@@ -148,7 +149,14 @@ private:
     std::map<int, std::unique_ptr<FrameSource>> sources_;
     AVPixelFormat work_ = AV_PIX_FMT_YUV420P;       // the working format
     AVPixelFormat work_alpha_ = AV_PIX_FMT_YUVA420P;
-    std::map<int, std::string> source_paths_;  // the clip path each source was opened for
+    std::map<int, std::string> source_paths_;  // the clip path (and conform) each source was opened for
+    struct PlanInfo {
+        ConformPlan plan;
+        int field_order = 0;
+        double fps = 0;
+        bool cache_used = false;
+    };
+    std::map<int, PlanInfo> plans_;  // FW11, per open source
     std::map<int, std::pair<std::string, FramePtr>> stills_;  // clip -> (content key, frame)
     std::map<std::string, std::pair<int, int>> image_sizes_;
     std::map<int, std::string> offline_clips_;  // clip -> the path that failed (a relinked clip gets another try)

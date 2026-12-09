@@ -253,7 +253,8 @@ std::string project_to_xml(const Project &p, const std::string &base) {
             }
             if (c.interp.any())
                 x += "      <interpret" + attr_i("space", c.interp.space) + attr_i("range", c.interp.range) +
-                     attr("fps", c.interp.fps) + attr_i("field", c.interp.field) + "/>\n";
+                     attr("fps", c.interp.fps) + attr_i("field", c.interp.field) +
+                     (c.interp.motion ? attr_i("motion", c.interp.motion) : std::string()) + "/>\n";
             for (const auto &kv : c.keys)
                 for (const Key &k : kv.second)
                     x += "      <key" + attr("p", kv.first) + attr_i("t", k.t) + attr("v", k.v) + "/>\n";
@@ -545,7 +546,8 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
         in.range = int(std::clamp<long long>(get_i(n, v, "range", 0), 0, 2));
         const double f = get_d(n, v, "fps", 0);
         in.fps = std::isfinite(f) && f > 0 && f <= 1000 ? f : 0;
-        in.field = int(std::clamp<long long>(get_i(n, v, "field", 0), 0, 3));
+        in.field = int(std::clamp<long long>(get_i(n, v, "field", 0), 0, 4));
+        in.motion = int(std::clamp<long long>(get_i(n, v, "motion", 0), 0, 2));
     } else if (std::strcmp(el, "param") == 0 && st.effect) {
         st.effect->params[get_s(n, v, "name")] = get_d(n, v, "value", 0);
     }

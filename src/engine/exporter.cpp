@@ -2,6 +2,8 @@
 
 #include "exporter.hpp"
 
+#include "conform.hpp"
+
 #include "audio_mixer.hpp"
 #include "compositor.hpp"
 
@@ -297,6 +299,45 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
             wav = std::make_unique<Writer>(wav_tmp, ao);
         }
         Writer *audio_out = wav ? wav.get() : writer.get();
+
+        // FW11: clips set to optical flow need their render; make any that
+        // are missing first (the preview blends until then; export does not).
+        if (s.video) {
+            std::atomic<bool> stop{false};
+            for (const Track &t : project.tracks) {
+                if (!t.picture() || t.hidden)
+                    continue;
+                for (const Clip &c : t.clips) {
+                    if (c.kind != ClipKind::Media || c.interp.motion != 2 || c.end() <= start || c.start >= end)
+                        continue;
+                    int order = 0;
+                    double fps = 0;
+                    try {
+                        VideoSource probe(c.path);
+                        order = probe.field_order();
+                        const AVRational fr = probe.frame_rate();
+                        fps = fr.num > 0 ? av_q2d(fr) : 0;
+                    } catch (const std::exception &) {
+                        continue;  // offline: left out like any missing file
+                    }
+                    const ConformPlan plan = conform_plan(c, order, fps, project.fps());
+                    if (plan.cache.empty() || g_file_test(plan.cache.c_str(), G_FILE_TEST_EXISTS))
+                        continue;
+                    std::string err;
+                    const bool ok = render_conform_cache(c.path, plan, [&](double) {
+                        if (s.progress && !s.progress(0))
+                            stop = true;
+                    }, &stop, &err);
+                    if (stop) {
+                        r.cancelled = true;
+                        throw AvError("cancelled");
+                    }
+                    if (!ok)
+                        std::fprintf(stderr, "lunduke-video-editor: optical flow for %s: %s (blending instead)\n",
+                                     c.path.c_str(), err.c_str());
+                }
+            }
+        }
 
         // Loudness (PW4): measure the mix first, then a fixed gain (and a
         // limiter if the peaks need it). The written sound is measured too.

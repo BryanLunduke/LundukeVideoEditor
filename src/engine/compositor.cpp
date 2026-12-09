@@ -2,8 +2,12 @@
 
 #include "compositor.hpp"
 
+#include "conform.hpp"
+
 #include "grade.hpp"
 #include "overlay_render.hpp"
+
+#include <glib.h>
 
 #include <algorithm>
 #include <chrono>
@@ -156,31 +160,78 @@ ColourTags Compositor::layer_colour(const Clip &c, FrameSource &src) const {
 }
 
 FrameSource &Compositor::source(const Clip &clip) {
+    // FW11: what the clip's frames need (deinterlace, inverse telecine,
+    // frame blending, an optical-flow render). Part of the key, so a change
+    // of settings opens the source again.
+    auto plan_key = [&](const ConformPlan &pl) { return clip.path + "|" + pl.filters + "|" + pl.cache; };
     auto it = sources_.find(clip.id);
-    if (it != sources_.end() && source_paths_[clip.id] == clip.path)
-        return *it->second;
-    if (it != sources_.end())
-        sources_.erase(it);  // relinked to another file
-    std::string path = clip.path;
-    if (opt_.proxy_for) {
-        const std::string proxy = opt_.proxy_for(clip.path);
-        if (!proxy.empty())
-            path = proxy;
+    if (it != sources_.end()) {
+        auto pi = plans_.find(clip.id);
+        if (pi != plans_.end() && conform_plan(clip, pi->second.field_order, pi->second.fps, project_.fps()).filters ==
+                                      pi->second.plan.filters &&
+            source_paths_[clip.id] == plan_key(pi->second.plan) &&
+            (pi->second.plan.cache.empty() || pi->second.cache_used == bool(g_file_test(pi->second.plan.cache.c_str(), G_FILE_TEST_EXISTS))))
+            return *it->second;
+        sources_.erase(it);  // relinked to another file, or new conform settings
     }
     int threads = opt_.decoder_threads;
     if (const char *env = std::getenv("LVE_DECODER_THREADS"))
         threads = std::atoi(env);
-    std::unique_ptr<FrameSource> src;
+    // The original's scan type and rate decide the plan (a proxy is
+    // progressive and may be at another size).
+    std::unique_ptr<VideoSource> original;
     try {
-        src = std::make_unique<VideoSource>(path, threads);
+        original = std::make_unique<VideoSource>(clip.path, threads);
     } catch (const std::exception &) {
-        if (path == clip.path)
+        // The original is offline: a proxy still plays, as it is.
+        const std::string proxy = opt_.proxy_for ? opt_.proxy_for(clip.path) : std::string();
+        if (proxy.empty())
             throw;
-        src = std::make_unique<VideoSource>(clip.path, threads);  // broken proxy: use the original
+        auto src = std::make_unique<VideoSource>(proxy, threads);
+        FrameSource &ref = *src;
+        sources_[clip.id] = std::move(src);
+        source_paths_[clip.id] = clip.path + "|offline";
+        plans_.erase(clip.id);
+        return ref;
+    }
+    const int field_order = original->field_order();
+    const AVRational fr = original->frame_rate();
+    const double fps = fr.num > 0 ? av_q2d(fr) : 0;
+    const ConformPlan plan = conform_plan(clip, field_order, fps, project_.fps());
+    PlanInfo info{plan, field_order, fps, false};
+    std::unique_ptr<FrameSource> src;
+    if (!plan.cache.empty() && g_file_test(plan.cache.c_str(), G_FILE_TEST_EXISTS)) {
+        try {
+            src = std::make_unique<VideoSource>(plan.cache, threads);
+            info.cache_used = true;
+        } catch (const std::exception &) {
+        }
+    }
+    if (!src && !plan.filters.empty()) {
+        // Conformed clips read the original: a proxy has lost the fields.
+        src = std::make_unique<ConformSource>(std::move(original), plan.filters);
+    }
+    if (!src) {
+        std::string path = clip.path;
+        if (opt_.proxy_for) {
+            const std::string proxy = opt_.proxy_for(clip.path);
+            if (!proxy.empty())
+                path = proxy;
+        }
+        if (path == clip.path) {
+            src = std::move(original);
+        } else {
+            try {
+                src = std::make_unique<VideoSource>(path, threads);
+            } catch (const std::exception &) {
+                src = std::move(original);  // broken proxy: use the original
+            }
+        }
     }
     FrameSource &ref = *src;
     sources_[clip.id] = std::move(src);
-    source_paths_[clip.id] = clip.path;
+    source_paths_[clip.id] = plan_key(plan);
+    plans_[clip.id] = info;
     return ref;
 }
 

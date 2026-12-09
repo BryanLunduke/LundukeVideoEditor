@@ -84,6 +84,22 @@ AVRational VideoSource::sar() const {
 
 const AVFrame *VideoSource::frame_at(Micros t) { return upright(decoded_at(t)); }
 
+const AVFrame *VideoSource::next_frame() {
+    if (!cur_)
+        return nullptr;
+    if (!next_) {
+        FramePtr f = make_frame();
+        if (!decode_next(f.get()))
+            return nullptr;
+        next_pts_ = pts_of(f.get());
+        next_ = std::move(f);
+    }
+    cur_ = std::move(next_);
+    cur_pts_ = next_pts_;
+    next_.reset();
+    return upright(cur_.get());
+}
+
 ColourTags VideoSource::colour() const {
     const AVCodecParameters *cp = fmt_->streams[stream_]->codecpar;
     ColourTags t;

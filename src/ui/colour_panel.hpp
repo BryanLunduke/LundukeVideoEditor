@@ -12,7 +12,10 @@
 
 #include <gtkmm.h>
 
+#include <atomic>
 #include <functional>
+#include <map>
+#include <thread>
 
 // A colour wheel: drag anywhere to move the dot (relative, half speed;
 // Shift for fine); double-click puts it back in the middle. x, y in -1..1 (inside the unit circle).
@@ -62,6 +65,7 @@ private:
 class ColourPanel : public Gtk::Box {
 public:
     explicit ColourPanel(Editor &editor);
+    ~ColourPanel() override;
     void sync();
     // Copy / paste / reset the selected clip's grade (menus use them too).
     void copy_grade();
@@ -86,6 +90,24 @@ private:
     Gtk::SpinButton *rate_ = nullptr;
     Gtk::CheckButton rate_on_{"Play at"};
     Gtk::Label interp_note_;
+    // FW11: scan detection and frame-rate conform.
+    Gtk::Button detect_{"Detect"};
+    Gtk::ComboBoxText motion_;
+    Gtk::Box flow_row_{Gtk::ORIENTATION_HORIZONTAL, 6};
+    Gtk::Button flow_btn_{"Render optical flow"};
+    Gtk::ProgressBar flow_bar_;
+    Gtk::Label flow_note_;
+    void start_job(bool detect);
+    bool poll_job();
+    std::thread job_;
+    std::atomic<bool> job_stop_{false}, job_done_{false};
+    std::atomic<double> job_progress_{0};
+    bool job_detect_ = false;
+    int job_clip_ = 0;
+    std::string job_path_, job_error_;
+    int job_field_ = 0;
+    std::map<std::string, int> detected_;  // path -> ScanInfo field
+    std::map<std::string, int> orders_;    // path -> stored field order
 
     Card lut_card_{"LUT"};
     Gtk::Label lut_name_;

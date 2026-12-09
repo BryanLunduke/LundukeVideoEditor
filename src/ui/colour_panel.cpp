@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "colour_panel.hpp"
 
+#include "../engine/conform.hpp"
 #include "../engine/grade.hpp"
 #include "glyphs.hpp"
 #include "theme.hpp"
@@ -346,15 +347,22 @@ ColourPanel::ColourPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 1
         space_.append("1", "BT.709 (HD)");
         space_.append("2", "BT.601 (SD)");
         space_.append("3", "BT.2020");
-        space_.append("4", "BT.2020 PQ (HDR)");
-        space_.append("5", "BT.2020 HLG (HDR)");
+        space_.append("4", "BT.2020 PQ");
+        space_.append("5", "BT.2020 HLG");
         range_.append("0", "From the file");
         range_.append("1", "Limited (16\u2013235)");
         range_.append("2", "Full (0\u2013255)");
         field_.append("0", "From the file");
         field_.append("1", "Progressive");
-        field_.append("2", "Interlaced, top field first");
-        field_.append("3", "Interlaced, bottom field first");
+        field_.append("2", "Interlaced, top first");
+        field_.append("3", "Interlaced, bottom first");
+        field_.append("4", "Telecined 3:2");
+        motion_.append("0", "Nearest frame");
+        motion_.append("1", "Blend frames");
+        motion_.append("2", "Optical flow");
+        motion_.set_tooltip_text("When the clip's frame rate is not the film's: repeat or drop frames, blend "
+                                 "neighbouring frames, or make new ones from the motion (slow; rendered once)");
+        detect_.set_tooltip_text("Look at the picture to tell progressive, interlaced and telecined footage apart");
         space_.set_tooltip_text("The colours the file was made in. Change it when the file says the wrong thing.");
         range_.set_tooltip_text("Washed-out or crushed blacks usually mean the range is read wrong.");
         field_.set_tooltip_text("Interlaced footage is deinterlaced when it plays and exports.");
@@ -367,9 +375,13 @@ ColourPanel::ColourPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 1
         rrow->pack_start(*rate_, Gtk::PACK_SHRINK);
         rrow->pack_start(*Gtk::manage(new Gtk::Label("fps")), Gtk::PACK_SHRINK);
         rate_on_.set_tooltip_text("Play every frame at this rate: 60 fps footage at 24 plays in smooth slow motion");
+        auto *frow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
+        frow->pack_start(field_, Gtk::PACK_EXPAND_WIDGET);
+        frow->pack_start(detect_, Gtk::PACK_SHRINK);
+        field_.set_hexpand(true);
         int row = 0;
         for (auto pr : {std::pair<const char *, Gtk::Widget *>{"Colours", &space_}, {"Range", &range_},
-                        {"Fields", &field_}, {"Frame rate", rrow}}) {
+                        {"Fields", frow}, {"Frame rate", rrow}, {"Rate mismatch", &motion_}}) {
             g->attach(*row_label(pr.first), 0, row);
             pr.second->set_hexpand(true);
             g->attach(*pr.second, 1, row++);
@@ -380,6 +392,18 @@ ColourPanel::ColourPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 1
         interp_note_.set_max_width_chars(24);
         interp_note_.get_style_context()->add_class("dim-label");
         b.pack_start(interp_note_, Gtk::PACK_SHRINK);
+        flow_bar_.set_valign(Gtk::ALIGN_CENTER);
+        flow_bar_.set_hexpand(true);
+        flow_row_.pack_start(flow_btn_, Gtk::PACK_SHRINK);
+        flow_row_.pack_start(flow_bar_, Gtk::PACK_EXPAND_WIDGET);
+        b.pack_start(flow_row_, Gtk::PACK_SHRINK);
+        flow_note_.set_xalign(0);
+        flow_note_.set_line_wrap(true);
+        flow_note_.set_max_width_chars(24);
+        flow_note_.get_style_context()->add_class("dim-label");
+        b.pack_start(flow_note_, Gtk::PACK_SHRINK);
+        detect_.signal_clicked().connect([this] { start_job(true); });
+        flow_btn_.signal_clicked().connect([this] { start_job(false); });
         auto set_int = [this](Gtk::ComboBoxText &cb, const char *label, int Interpret::*field) {
             cb.signal_changed().connect([this, &cb, label, field] {
                 const int v = std::atoi(cb.get_active_id().c_str());
@@ -394,6 +418,7 @@ ColourPanel::ColourPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 1
         set_int(space_, "Interpret colours", &Interpret::space);
         set_int(range_, "Interpret range", &Interpret::range);
         set_int(field_, "Interpret fields", &Interpret::field);
+        set_int(motion_, "Frame-rate conform", &Interpret::motion);
         auto rate_changed = [this] {
             const double fps = rate_on_.get_active() ? rate_->get_value() : 0.0;
             rate_->set_sensitive(rate_on_.get_active());
@@ -709,8 +734,42 @@ void ColourPanel::sync() {
             if (c->interp.fps > 0 && m && m->fps > 0)
                 note += " Playing at " + Glib::ustring::format(std::fixed, std::setprecision(0), 100.0 * c->interp.fps / m->fps) +
                         " % speed, frame for frame.";
+            motion_.set_active_id(std::to_string(c->interp.motion));
+            // FW11: what the clip needs and what the film is.
+            auto oi = orders_.find(c->path);
+            if (oi == orders_.end()) {
+                int o = 0;
+                try {
+                    o = VideoSource(c->path).field_order();
+                } catch (const std::exception &) {
+                }
+                oi = orders_.emplace(c->path, o).first;
+            }
+            const int order = oi->second;
+            double sfps = m ? m->fps : 0;
+            const ConformPlan plan = conform_plan(*c, order, sfps, p.fps());
+            const double need = p.fps() * c->speed;
+            if (sfps > 0 && std::fabs(sfps * (c->interp.field == 4 ? 0.8 : 1.0) - need) / need > 0.002 && c->hold == 0)
+                note += std::string(note.empty() ? "" : "\n") + "The film needs " +
+                        Glib::ustring::format(std::fixed, std::setprecision(3), need) +
+                        " source frames a second: frames are " +
+                        (c->interp.motion == 1 ? "blended." : c->interp.motion == 2 ? "made from the motion." : "repeated or dropped.");
+            auto det = detected_.find(c->path);
+            if (det != detected_.end())
+                note += std::string(note.empty() ? "" : "\n") + "Detected: " + scan_name(det->second) + ".";
             interp_note_.set_text(note);
             interp_note_.set_visible(!note.empty());
+            const bool busy = job_.joinable();
+            detect_.set_sensitive(!busy);
+            const bool flow = c->interp.motion == 2 && !plan.cache.empty();
+            const bool ready = flow && Glib::file_test(plan.cache, Glib::FILE_TEST_EXISTS);
+            flow_row_.set_visible(flow && (!ready || (busy && !job_detect_)));
+            flow_btn_.set_sensitive(!busy);
+            flow_note_.set_visible(flow);
+            flow_note_.set_text(ready ? "Optical flow is rendered and used in the preview and export."
+                                : busy && !job_detect_ ? "Rendering\u2026 the preview blends frames until it is done."
+                                : !job_error_.empty() ? "Optical flow failed: " + job_error_
+                                : "The preview blends frames until this is rendered. Export renders it first.");
         }
         const Grade &g = c->grade;
         lut_name_.set_text(g.lut.empty() ? "None" : Glib::path_get_basename(g.lut));
@@ -741,4 +800,79 @@ void ColourPanel::sync() {
         grade_note_.set_visible(!grade_note_.get_text().empty());
     }
     syncing_ = false;
+}
+
+ColourPanel::~ColourPanel() {
+    job_stop_ = true;
+    if (job_.joinable())
+        job_.join();
+}
+
+void ColourPanel::start_job(bool detect) {
+    if (job_.joinable())
+        return;
+    const Clip *c = editor_.project.clip(editor_.selected());
+    if (!c || c->kind != ClipKind::Media)
+        return;
+    job_detect_ = detect;
+    job_clip_ = c->id;
+    job_path_ = c->path;
+    job_error_.clear();
+    job_stop_ = false;
+    job_done_ = false;
+    job_progress_ = 0;
+    if (detect) {
+        detect_.set_label("Looking\u2026");
+        job_ = std::thread([this] {
+            job_field_ = detect_scan(job_path_).field;
+            job_done_ = true;
+        });
+    } else {
+        int order = 0;
+        double fps = 0;
+        try {
+            VideoSource probe(c->path);
+            order = probe.field_order();
+            const AVRational fr = probe.frame_rate();
+            fps = fr.num > 0 ? av_q2d(fr) : 0;
+        } catch (const std::exception &e) {
+            job_error_ = e.what();
+            sync();
+            return;
+        }
+        const ConformPlan plan = conform_plan(*c, order, fps, editor_.project.fps());
+        job_ = std::thread([this, plan] {
+            std::string err;
+            if (!render_conform_cache(job_path_, plan, [this](double f) { job_progress_ = f; }, &job_stop_, &err))
+                job_error_ = err;
+            job_done_ = true;
+        });
+    }
+    Glib::signal_timeout().connect([this] { return poll_job(); }, 200);
+    sync();
+}
+
+bool ColourPanel::poll_job() {
+    flow_bar_.set_fraction(job_progress_.load());
+    if (!job_done_)
+        return true;
+    job_.join();
+    if (job_detect_) {
+        detect_.set_label("Detect");
+        detected_[job_path_] = job_field_;
+        const int id = job_clip_, field = job_field_;
+        if (field > 0)
+            editor_.edit("Interpret fields", [id, field](Project &p) {
+                Clip *c = p.clip(id);
+                if (!c || !p.editable(id) || c->interp.field == field)
+                    return false;
+                c->interp.field = field;
+                p.touch();
+                return true;
+            });
+    } else {
+        editor_.signal_media.emit();  // reopen the decoders: the render is ready
+    }
+    sync();
+    return false;
 }

@@ -111,10 +111,17 @@ struct Interpret {
     int space = 0;
     int range = 0;    // 0 auto, 1 limited, 2 full
     double fps = 0;   // 0 = the file's rate; else play the frames at this rate
-    int field = 0;    // 0 auto, 1 progressive, 2 top field first, 3 bottom field first
-    bool any() const { return space || range || fps > 0 || field; }
+    // 0 auto (the file's field order), 1 progressive, 2 top field first,
+    // 3 bottom field first (2 and 3 are deinterlaced with bwdif), 4 telecined
+    // 3:2 (inverse telecine: fieldmatch + decimate back to the film frames).
+    int field = 0;
+    // FW11: a clip whose frame rate is not the film's: 0 nearest frame (drop
+    // or repeat), 1 blend neighbouring frames, 2 optical flow (minterpolate,
+    // rendered once to a cached ProRes file; blend until it is ready).
+    int motion = 0;
+    bool any() const { return space || range || fps > 0 || field || motion; }
     bool operator==(const Interpret &o) const {
-        return space == o.space && range == o.range && fps == o.fps && field == o.field;
+        return space == o.space && range == o.range && fps == o.fps && field == o.field && motion == o.motion;
     }
 };
 

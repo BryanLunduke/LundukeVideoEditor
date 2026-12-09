@@ -57,6 +57,11 @@ public:
     Micros duration() const;
     int seeks() const { return seeks_; }
     int decoded() const { return decoded_; }
+    // Sequential reading (FW11 conform): the frame after the one last
+    // returned, or null at the end; pts() is the source time of the frame
+    // last returned by frame_at() or next_frame().
+    const AVFrame *next_frame();
+    Micros pts() const { return cur_pts_; }
 
 private:
     bool decode_next(AVFrame *out);
