@@ -28,6 +28,9 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
     get_style_context()->add_class("lve-preview");
     engine_ = std::make_unique<PreviewEngine>(editor_.project, editor_.mutex);
     engine_->set_proxy_lookup([this](const std::string &path) { return editor_.analyzer.proxy_for(path); });
+    engine_->set_conform_proxy_lookup([this](const std::string &path, const lve::ConformPlan &plan) {
+        return editor_.analyzer.conform_proxy_for(path, plan);
+    });
     engine_->set_notify([this] { frame_ready_.emit(); });
     frame_ready_.connect(sigc::mem_fun(*this, &PreviewPanel::on_frame));
     area_.on_drawn = [this] { on_drawn(); };

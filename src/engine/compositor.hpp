@@ -40,6 +40,8 @@ struct CompositorOptions {
     AVPixelFormat out_format = AV_PIX_FMT_RGBA;  // RGBA preview, YUV420P export
     // Proxy file for a media path, or "" for none. Used when set.
     std::function<std::string(const std::string &)> proxy_for;
+    // Fix 6: proxy for a conformed clip (Analyzer::conform_proxy_for), "" for none.
+    std::function<std::string(const std::string &, const ConformPlan &)> conform_proxy_for;
     int decoder_threads = 0;  // 0 = FFmpeg picks
     // Decoders for clips more than this far from the frame being rendered
     // are closed, and their memory returned. Reopening costs a seek.

@@ -182,7 +182,9 @@ Analyzer::~Analyzer() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         quit_ = true;
+        quitting_ = true;
         queue_.clear();
+        conform_queue_.clear();
     }
     cv_.notify_all();
     for (auto &t : threads_)
@@ -272,6 +274,24 @@ bool Analyzer::load_cached(const MediaItem &m, Result &r) const {
     return complete;
 }
 
+std::string Analyzer::conform_proxy_for(const std::string &path, const ConformPlan &plan) {
+    if (!conform_proxy_wanted(plan))
+        return {};
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = items_.find(path);
+    if (it == items_.end() || !wants_proxy(it->second))
+        return {};
+    const int w = proxy_width(it->second.width, divisor_);
+    const std::string file = conform_proxy_file(path, plan, w);
+    if (exists(file))
+        return file;
+    if (proxies_ && conform_known_.insert(file).second) {
+        conform_queue_.push_back(ConformJob{path, file, plan, w});
+        cv_.notify_all();
+    }
+    return {};
+}
+
 std::string Analyzer::proxy_for(const std::string &path) const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = results_.find(path);
@@ -310,7 +330,8 @@ AnalyzerStatus Analyzer::status() const {
 
 bool Analyzer::wait_idle(int timeout_ms) {
     std::unique_lock<std::mutex> lock(mutex_);
-    return idle_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] { return queue_.empty() && busy_ == 0; });
+    return idle_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                             [&] { return queue_.empty() && conform_queue_.empty() && busy_ == 0; });
 }
 
 void Analyzer::run() {
@@ -318,24 +339,57 @@ void Analyzer::run() {
     setpriority(PRIO_PROCESS, pid_t(syscall(SYS_gettid)), 10);
     for (;;) {
         MediaItem item;
+        ConformJob job;
+        bool conform = false;
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            cv_.wait(lock, [&] { return quit_ || (!queue_.empty() && !paused_); });
+            cv_.wait(lock, [&] { return quit_ || ((!queue_.empty() || !conform_queue_.empty()) && !paused_); });
             if (quit_)
                 return;
-            // The first queued file nobody is working on.
+            // The first queued file nobody is working on; then conform proxies.
             auto it = std::find_if(queue_.begin(), queue_.end(), [&](const MediaItem &m) { return !working_.count(m.path); });
-            if (it == queue_.end()) {
+            if (it == queue_.end() && !conform_queue_.empty()) {
+                job = conform_queue_.front();
+                conform_queue_.pop_front();
+                conform = true;
+                ++busy_;
+                gchar *base = g_path_get_basename(job.path.c_str());
+                current_ = std::string(base) + " (conformed)";
+                g_free(base);
+                progress_ = 0;
+            } else if (it == queue_.end()) {
                 lock.unlock();
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 continue;
+            } else {
+                item = *it;
+                queue_.erase(it);
+                working_.insert(item.path);
+                ++busy_;
+                current_ = item.name;
+                progress_ = 0;
             }
-            item = *it;
-            queue_.erase(it);
-            working_.insert(item.path);
-            ++busy_;
-            current_ = item.name;
-            progress_ = 0;
+        }
+        if (conform) {
+            std::string err;
+            if (!render_conform_proxy(job.path, job.plan, job.width, job.file, &quitting_,
+                                      [this] {
+                                          if (paused_)
+                                              wait_unpaused();
+                                      },
+                                      &err) &&
+                err != "cancelled")
+                std::fprintf(stderr, "lunduke-video-editor: conform proxy for %s: %s\n", job.path.c_str(), err.c_str());
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                --busy_;
+                if (busy_ == 0)
+                    current_.clear();
+                if (queue_.empty() && conform_queue_.empty() && busy_ == 0)
+                    idle_cv_.notify_all();
+            }
+            notify(job.path);
+            continue;
         }
         try {
             work(item);
@@ -348,7 +402,7 @@ void Analyzer::run() {
             --busy_;
             if (busy_ == 0)
                 current_.clear();
-            if (queue_.empty() && busy_ == 0)
+            if (queue_.empty() && conform_queue_.empty() && busy_ == 0)
                 idle_cv_.notify_all();
         }
         notify(item.path);

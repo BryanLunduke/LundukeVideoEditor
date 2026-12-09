@@ -50,6 +50,8 @@ public:
     // the lookup has one.
     void set_quality(double scale);
     void set_proxy_lookup(std::function<std::string(const std::string &)> fn);
+    // Fix 6: proxies of conformed clips (used when proxies are on).
+    void set_conform_proxy_lookup(std::function<std::string(const std::string &, const ConformPlan &)> fn);
     // PF1: use proxies at every quality (Full included), or never.
     void set_use_proxies(bool on);
     bool use_proxies() const { return use_proxies_; }
@@ -114,6 +116,7 @@ private:
     bool compare_ = false;
     double compare_split_ = 0.5;
     std::function<std::string(const std::string &)> proxy_for_;
+    std::function<std::string(const std::string &, const ConformPlan &)> conform_proxy_for_;
     std::atomic<bool> playing_{false};
     std::atomic<double> speed_{1.0};
     std::atomic<bool> uncapped_{false};

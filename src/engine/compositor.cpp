@@ -216,7 +216,18 @@ FrameSource &Compositor::source(const Clip &clip) {
     const ConformPlan plan = conform_plan(clip, field_order, fps, project_.fps());
     PlanInfo info{plan, field_order, fps, false};
     std::unique_ptr<FrameSource> src;
-    if (!plan.cache.empty() && g_file_test(plan.cache.c_str(), G_FILE_TEST_EXISTS)) {
+    // Fix 6: a conformed clip's own proxy (made from the conformed frames).
+    if (opt_.conform_proxy_for && conform_proxy_wanted(plan)) {
+        const std::string px = opt_.conform_proxy_for(clip.path, plan);
+        if (!px.empty()) {
+            try {
+                src = std::make_unique<VideoSource>(px, threads);
+                info.cache_used = !plan.cache.empty() && g_file_test(plan.cache.c_str(), G_FILE_TEST_EXISTS);
+            } catch (const std::exception &) {
+            }
+        }
+    }
+    if (!src && !plan.cache.empty() && g_file_test(plan.cache.c_str(), G_FILE_TEST_EXISTS)) {
         try {
             src = std::make_unique<VideoSource>(plan.cache, threads);
             info.cache_used = true;

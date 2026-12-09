@@ -20,6 +20,7 @@ extern "C" {
 #include <libavfilter/buffersrc.h>
 #include <libavformat/avformat.h>
 #include <libavutil/opt.h>
+#include <libswscale/swscale.h>
 }
 
 namespace lve {
@@ -578,6 +579,105 @@ bool render_conform_cache(const std::string &path, const ConformPlan &plan,
         return true;
     } catch (const std::exception &e) {
         cleanup();
+        if (error)
+            *error = e.what();
+        return false;
+    }
+}
+
+bool conform_proxy_wanted(const ConformPlan &plan) {
+    return !plan.filters.empty() || (!plan.cache.empty() && g_file_test(plan.cache.c_str(), G_FILE_TEST_EXISTS));
+}
+
+std::string conform_proxy_file(const std::string &path, const ConformPlan &plan, int width) {
+    const bool cached = !plan.cache.empty() && g_file_test(plan.cache.c_str(), G_FILE_TEST_EXISTS);
+    const std::string id = Analyzer::key_for(path) + "|" + plan.filters + "|" + (cached ? plan.cache : std::string()) +
+                           "|" + std::to_string(width);
+    gchar *sum = g_compute_checksum_for_string(G_CHECKSUM_SHA1, id.c_str(), -1);
+    const std::string key = std::string(sum).substr(0, 24);
+    g_free(sum);
+    return cache_dir("proxies") + "/conform-" + key + ".mp4";
+}
+
+bool render_conform_proxy(const std::string &path, const ConformPlan &plan, int width, const std::string &dst,
+                          const std::atomic<bool> *stop, const std::function<void()> &wait, std::string *error) {
+    const std::string tmp = dst.substr(0, dst.size() - 4) + ".part.mp4";
+    SwsContext *sws = nullptr;
+    try {
+        auto original = std::make_unique<VideoSource>(path, 2);
+        const Micros dur = original->duration();
+        AVRational rate = plan.out_fps > 0 ? av_d2q(plan.out_fps, 1001000) : original->frame_rate();
+        if (rate.num <= 0)
+            rate = AVRational{30, 1};
+        std::unique_ptr<FrameSource> src;
+        if (!plan.cache.empty() && g_file_test(plan.cache.c_str(), G_FILE_TEST_EXISTS))
+            src = std::make_unique<VideoSource>(plan.cache, 2);
+        else if (!plan.filters.empty())
+            src = std::make_unique<ConformSource>(std::move(original), plan.filters);
+        else
+            throw std::runtime_error("nothing to conform");
+        const int sw = src->width(), sh = src->height();
+        const int pw = std::max(2, width & ~1), ph = std::max(2, int(std::lround(double(pw) * sh / std::max(1, sw))) & ~1);
+        const ColourTags tags = resolve_colour(src->colour(), sw, sh, src->pix_fmt());
+        WriterOptions wo;
+        wo.colour = tags;
+        wo.width = pw;
+        wo.height = ph;
+        wo.fps = rate;
+        wo.audio = false;
+        wo.x264_preset = "ultrafast";
+        wo.crf = 22;
+        wo.gop = 1;
+        wo.threads = 2;
+        auto writer = std::make_unique<Writer>(tmp, wo);
+        FramePtr pf = make_frame();
+        pf->width = pw;
+        pf->height = ph;
+        pf->format = AV_PIX_FMT_YUV420P;
+        check(av_frame_get_buffer(pf.get(), 0), "proxy frame");
+        bool cancelled = false;
+        for (std::int64_t k = 0;; ++k) {
+            const Micros t = av_rescale(k, kSecond * rate.den, rate.num);
+            if (t >= dur)
+                break;
+            if (wait)
+                wait();
+            if (stop && stop->load()) {
+                cancelled = true;
+                break;
+            }
+            const AVFrame *f = src->frame_at(t);
+            if (!f)
+                break;
+            sws = sws_getCachedContext(sws, f->width, f->height, AVPixelFormat(f->format), pw, ph, AV_PIX_FMT_YUV420P,
+                                       SWS_BILINEAR, nullptr, nullptr, nullptr);
+            if (!sws)
+                throw std::runtime_error("proxy scaler");
+            const int full = is_full_range(tags) ? 1 : 0;
+            const int *co = sws_getCoefficients(SWS_CS_DEFAULT);
+            sws_setColorspaceDetails(sws, co, full, co, full, 0, 1 << 16, 1 << 16);
+            check(av_frame_make_writable(pf.get()), "proxy writable");
+            sws_scale(sws, f->data, f->linesize, 0, f->height, pf->data, pf->linesize);
+            pf->pts = k;
+            writer->video(pf.get());
+        }
+        sws_freeContext(sws);
+        sws = nullptr;
+        if (cancelled) {
+            writer.reset();
+            g_unlink(tmp.c_str());
+            if (error)
+                *error = "cancelled";
+            return false;
+        }
+        writer->finish();
+        writer.reset();
+        if (g_rename(tmp.c_str(), dst.c_str()) != 0)
+            throw std::runtime_error("cannot move the proxy into the cache");
+        return true;
+    } catch (const std::exception &e) {
+        sws_freeContext(sws);
+        g_unlink(tmp.c_str());
         if (error)
             *error = e.what();
         return false;

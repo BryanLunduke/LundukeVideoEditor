@@ -96,4 +96,17 @@ bool render_conform_cache(const std::string &path, const ConformPlan &plan,
                           std::string *error, int threads = 0);
 int conform_render_threads();
 
+// Fix 6: a preview proxy of a conformed clip: its frames as the preview
+// would read them (the optical-flow render when it exists, else the
+// plan's filters on the original), at the conform's rate, `width` wide,
+// all-intra H.264 (as media proxies). The file name changes with the plan
+// and with the optical-flow render appearing, so a stale one is never used.
+std::string conform_proxy_file(const std::string &path, const ConformPlan &plan, int width);
+// Is there anything to make a conform proxy of?
+bool conform_proxy_wanted(const ConformPlan &plan);
+// Renders it (atomically). wait() is called between frames (the analyzer
+// pauses there while the preview plays).
+bool render_conform_proxy(const std::string &path, const ConformPlan &plan, int width, const std::string &dst,
+                          const std::atomic<bool> *stop, const std::function<void()> &wait, std::string *error);
+
 }  // namespace lve

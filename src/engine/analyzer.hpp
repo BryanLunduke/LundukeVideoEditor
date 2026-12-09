@@ -7,8 +7,11 @@
 // (for anything bigger than 720p) an all-intra proxy at half or a quarter
 // of the source width (PF1) for smooth preview at any quality. Results are cached under ~/.cache/lunduke-video-editor,
 // keyed by path, size and modification time, so a reopened project is ready
-// at once. Export always reads the original files.
+// at once. Export always reads the original files. Fix 6: conformed clips
+// (deinterlaced, inverse telecined, blended, optical flow) get proxies of
+// their conformed frames too, made after the media work.
 
+#include "conform.hpp"
 #include "timeline.hpp"
 
 #include <atomic>
@@ -68,6 +71,10 @@ public:
 
     // Thread-safe queries. Empty / false until ready.
     std::string proxy_for(const std::string &path) const;
+    // Fix 6: the proxy of a conformed clip (deinterlaced, inverse telecined,
+    // blended or optical flow), or "" and it is queued (when proxies are on
+    // and the file is big enough to want one). notify(path) when made.
+    std::string conform_proxy_for(const std::string &path, const ConformPlan &plan);
     bool thumbs(const std::string &path, ThumbStrip &out) const;
     std::shared_ptr<const std::vector<std::uint8_t>> peaks(const std::string &path) const;  // 100 per second
     AnalyzerStatus status() const;
@@ -85,6 +92,11 @@ private:
         std::shared_ptr<const std::vector<std::uint8_t>> peaks;
         bool want_proxy = false;
     };
+    struct ConformJob {
+        std::string path, file;
+        ConformPlan plan;
+        int width = 0;
+    };
     void run();
     void work(const MediaItem &item);
     bool load_cached(const MediaItem &item, Result &r) const;
@@ -97,6 +109,9 @@ private:
     void wait_unpaused();
 
     std::deque<MediaItem> queue_;
+    std::deque<ConformJob> conform_queue_;
+    std::set<std::string> conform_known_;  // conform proxy files queued, made or failed
+    std::atomic<bool> quitting_{false};
     std::set<std::string> known_;
     std::set<std::string> working_;  // being worked on now
     std::map<std::string, MediaItem> items_;

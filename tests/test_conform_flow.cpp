@@ -3,6 +3,7 @@
 // gives the same frames (same count, same times, near-identical pictures)
 // as one long render, and is faster.
 
+#include "../src/engine/analyzer.hpp"
 #include "../src/engine/conform.hpp"
 #include "check.hpp"
 #include "film_util.hpp"
@@ -126,6 +127,89 @@ int main() {
     CHECK(!g_file_test(pl.cache.c_str(), G_FILE_TEST_EXISTS));
     for (int i = 0; i < 4; ++i)
         CHECK(!g_file_test((pl.cache + ".part" + std::to_string(i) + ".mov").c_str(), G_FILE_TEST_EXISTS));
+
+    // ---- Conform proxies: a 1080p clip blended 24 -> 30 gets a proxy of
+    // the conformed frames, made in the background and used by the preview.
+    {
+        const std::string big = dir + "/big.mkv";
+        tu::write_video(big, 1920, 1080, AV_PIX_FMT_YUV420P, {}, 24, [&](AVFrame *f, int i) {
+            tu::fill_plane(f, 0, 60 + 6 * i);
+            tu::fill_plane(f, 1, 128);
+            tu::fill_plane(f, 2, 128);
+        }, "ffv1", {24, 1});
+        MediaItem m;
+        CHECK(probe_media(big, m, nullptr));
+        Analyzer an;
+        an.add(m);
+        CHECK(an.wait_idle(120000));
+        Clip bc;
+        bc.path = big;
+        bc.out = kSecond;
+        bc.interp.motion = 1;  // blend
+        const ConformPlan bp = conform_plan(bc, 0, 24, 30);
+        CHECK(!bp.filters.empty() && conform_proxy_wanted(bp));
+        int notified = 0;
+        an.set_notify([&](const std::string &p) { notified += p == big; });
+        CHECK(an.conform_proxy_for(big, bp).empty());  // queued
+        CHECK(an.wait_idle(120000));
+        const std::string px = an.conform_proxy_for(big, bp);
+        std::printf("conform proxy: %s (notified %d)\n", px.c_str(), notified);
+        CHECK(!px.empty() && g_file_test(px.c_str(), G_FILE_TEST_EXISTS) && notified >= 1);
+        CHECK(px.find("/proxies/conform-") != std::string::npos);
+        CHECK(!g_file_test((px.substr(0, px.size() - 4) + ".part.mp4").c_str(), G_FILE_TEST_EXISTS));
+        if (!px.empty()) {
+            VideoSource v(px);
+            int n = 0;
+            for (const AVFrame *f = v.frame_at(0); f; f = v.next_frame())
+                ++n;
+            std::printf("conform proxy: %dx%d %.2f fps, %d frames\n", v.width(), v.height(), av_q2d(v.frame_rate()), n);
+            CHECK(v.width() == 960 && v.height() == 540);
+            CHECK(std::fabs(av_q2d(v.frame_rate()) - 30) < 0.01 && n >= 28 && n <= 31);
+            // 13/30 s is between source frames 10 and 11 (luma 120 and 126):
+            // blended, as the conform makes it.
+            const AVFrame *f = v.frame_at(kSecond * 13 / 30);
+            const int y = f ? f->data[0][100 * f->linesize[0] + 100] : 0;
+            std::printf("conform proxy: luma at 13/30 s %d\n", y);
+            CHECK(y > 120 && y < 126);
+        }
+        // The compositor takes it when given the hook.
+        {
+            Project p = tu::one_clip_project(big, 1920, 1080, kSecond);
+            p.fps_num = 30;
+            p.tracks[0].clips[0].interp.motion = 1;
+            int asked = 0;
+            CompositorOptions o;
+            o.scale = 0.5;
+            o.conform_proxy_for = [&](const std::string &path, const ConformPlan &plan) {
+                ++asked;
+                return an.conform_proxy_for(path, plan);
+            };
+            Compositor comp(p, o);
+            CHECK(comp.render(kSecond / 2) != nullptr);
+            CHECK(comp.render(kSecond / 2 + kSecond / 30) != nullptr);
+            CHECK(asked == 1);  // looked up once, when the source opened
+        }
+        // No conform: no proxy. A new optical-flow render: a new proxy name.
+        Clip plain = bc;
+        plain.interp.motion = 0;
+        CHECK(an.conform_proxy_for(big, conform_plan(plain, 0, 30, 30)).empty());
+        Clip of = bc;
+        of.interp.motion = 2;
+        const ConformPlan op = conform_plan(of, 0, 24, 30);
+        const std::string before = conform_proxy_file(big, op, 960);
+        g_file_set_contents(op.cache.c_str(), "x", 1, nullptr);
+        CHECK(conform_proxy_file(big, op, 960) != before);
+        g_unlink(op.cache.c_str());
+        // Proxies off: nothing queued.
+        an.set_proxies(false);
+        Clip fast = bc;
+        fast.speed = 2.0;
+        const ConformPlan fp = conform_plan(fast, 0, 24, 30);
+        CHECK(an.conform_proxy_for(big, fp).empty());
+        CHECK(an.wait_idle(5000));
+        CHECK(!g_file_test(conform_proxy_file(big, fp, 960).c_str(), G_FILE_TEST_EXISTS));
+        an.set_notify(nullptr);
+    }
     tu::rm_tree(dir);
     if (failures)
         std::fprintf(stderr, "%d failures\n", failures);

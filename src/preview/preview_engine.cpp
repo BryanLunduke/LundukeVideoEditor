@@ -76,6 +76,13 @@ void PreviewEngine::set_use_proxies(bool on) {
     cv_.notify_all();
 }
 
+void PreviewEngine::set_conform_proxy_lookup(std::function<std::string(const std::string &, const ConformPlan &)> fn) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    conform_proxy_for_ = std::move(fn);
+    rebuild_ = true;
+    dirty_ = true;
+}
+
 void PreviewEngine::set_proxy_lookup(std::function<std::string(const std::string &)> fn) {
     std::lock_guard<std::mutex> lock(mutex_);
     proxy_for_ = std::move(fn);
@@ -317,6 +324,7 @@ void PreviewEngine::run() {
         Clock::time_point stime{};
         double scale;
         std::function<std::string(const std::string &)> proxy_for;
+        std::function<std::string(const std::string &, const ConformPlan &)> conform_proxy_for;
         std::uint64_t cur_session;
         {
             std::unique_lock<std::mutex> lock(mutex_);
@@ -328,6 +336,7 @@ void PreviewEngine::run() {
             rebuild_ = false;
             scale = scale_;
             proxy_for = proxy_for_;
+            conform_proxy_for = conform_proxy_for_;
             compare = compare_;
             split = compare_split_;
             if (seek_pending_) {
@@ -363,8 +372,10 @@ void PreviewEngine::run() {
             co.fast_scaling = true;
             // Proxies at any quality when switched on (PF1); export never
             // uses them.
-            if (use_proxies_)
+            if (use_proxies_) {
                 co.proxy_for = proxy_for;
+                co.conform_proxy_for = conform_proxy_for;
+            }
             comp_ = std::make_unique<Compositor>(snapshot_, co);
             co.effects = false;
             before_ = std::make_unique<Compositor>(snapshot_, co);
