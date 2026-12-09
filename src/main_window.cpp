@@ -5,6 +5,7 @@
 #include "engine/captions.hpp"
 
 #include "engine/effects.hpp"
+#include "engine/interchange.hpp"
 #include "engine/grade.hpp"
 #include "engine/overlay_render.hpp"
 #include "engine/project_io.hpp"
@@ -392,6 +393,10 @@ void MainWindow::build_actions() {
     add_action("toggle-link", [this] { cmd_toggle_link(); });
     add_action("detach-audio", [this] { cmd_detach_audio(); });
     add_action("sync-sound", [this] { cmd_sync_sound(); });
+    add_action("export-edl", [this] { cmd_export_edit(0); });
+    add_action("export-fcpxml", [this] { cmd_export_edit(1); });
+    add_action("export-otio", [this] { cmd_export_edit(2); });
+    add_action("import-edl", [this] { cmd_import_edl(); });
     add_action("crossfade", [this] { cmd_crossfade(true); });
     add_action("dip-black", [this] { cmd_transition(TransitionType::DipBlack); });
     add_action("dip-white", [this] { cmd_transition(TransitionType::DipWhite); });
@@ -548,6 +553,15 @@ void MainWindow::build_menu() {
     item(*file, "_Import Media\u2026", "import", "<Primary>i");
     item(*file, "_Relink Missing Media\u2026", "relink");
     item(*file, "_Export\u2026", "export", "<Primary>e");
+    // FW5: hand the edit to a colourist or sound mixer.
+    auto *handoff = Gtk::manage(new Gtk::MenuItem("Export the _Edit As", true));
+    auto *hsub = Gtk::manage(new Gtk::Menu());
+    item(*hsub, "_EDL (CMX 3600, one per track)\u2026", "export-edl");
+    item(*hsub, "_Final Cut Pro XML\u2026", "export-fcpxml");
+    item(*hsub, "_OpenTimelineIO\u2026", "export-otio");
+    handoff->set_submenu(*hsub);
+    file->append(*handoff);
+    item(*file, "Import an E_DL\u2026", "import-edl");
     sep(*file);
     item(*file, "Project Se_ttings\u2026", "project-settings");
     sep(*file);
@@ -903,6 +917,8 @@ void MainWindow::update_actions() {
     enable("no-crossfade", editable && c->transition > 0);
     enable("reset-placement", editable && c->kind != ClipKind::Text && p.track_of(id)->picture());
     enable("export", p.duration() > 0);
+    for (const char *a : {"export-edl", "export-fcpxml", "export-otio"})
+        enable(a, !edl_tracks(p).empty());
     enable("add-video-track", p.count_tracks(TrackKind::Video) < Project::kMaxVideoTracks);
     enable("add-overlay-track", p.count_tracks(TrackKind::Overlay) < Project::kMaxOverlayTracks);
     enable("add-audio-track", p.count_tracks(TrackKind::Audio) < Project::kMaxAudioTracks);
@@ -1578,6 +1594,111 @@ void MainWindow::cmd_captions_export() {
         return;
     }
     hint("Saved " + std::to_string(cues.size()) + " caption(s) to " + Glib::path_get_basename(path));
+}
+
+// FW5: EDL (one file per track), FCPXML or OTIO.
+void MainWindow::cmd_export_edit(int kind) {
+    const Project &p = editor_.project;
+    const auto tracks = edl_tracks(p);
+    if (tracks.empty()) {
+        hint("Nothing to hand off: no media clips on the timeline");
+        return;
+    }
+    static const char *ext[] = {".edl", ".fcpxml", ".otio"};
+    static const char *title[] = {"Export EDL", "Export Final Cut Pro XML", "Export OpenTimelineIO"};
+    Gtk::FileChooserDialog d(*this, title[kind], Gtk::FILE_CHOOSER_ACTION_SAVE);
+    d.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
+    d.add_button("_Save", Gtk::RESPONSE_ACCEPT);
+    d.set_do_overwrite_confirmation(true);
+    d.set_current_folder(start_folder(editor_.path()));
+    std::string base = editor_.path().empty() ? "Edit" : Glib::path_get_basename(editor_.path());
+    if (base.size() > 4 && base.substr(base.size() - 4) == ".lve")
+        base.resize(base.size() - 4);
+    d.set_current_name(base + ext[kind]);
+    if (kind == 0 && tracks.size() > 1) {
+        auto *note = Gtk::manage(new Gtk::Label("One EDL per track: \u201cname - Video 1.edl\u201d and so on. "
+                                                "Effects, grades and titles don't travel."));
+        note->set_line_wrap(true);
+        d.set_extra_widget(*note);
+        note->show();
+    }
+    if (d.run() != Gtk::RESPONSE_ACCEPT)
+        return;
+    std::string path = d.get_filename();
+    d.hide();
+    const std::size_t el = std::strlen(ext[kind]);
+    if (path.size() < el || g_ascii_strcasecmp(path.c_str() + path.size() - el, ext[kind]) != 0)
+        path += ext[kind];
+    std::string stem = Glib::path_get_basename(path);
+    stem.resize(stem.size() - el);
+    std::vector<std::string> written;
+    try {
+        if (kind == 0) {
+            bool markers = true;
+            for (int id : tracks) {
+                std::string f = path;
+                if (tracks.size() > 1) {
+                    std::string tn = p.track(id)->name;
+                    for (char &c : tn)
+                        if (c == '/')
+                            c = '-';
+                    f = Glib::build_filename(Glib::path_get_dirname(path), stem + " - " + tn + ".edl");
+                }
+                Glib::file_set_contents(f, export_edl(p, id, stem + " " + p.track(id)->name, markers));
+                markers = false;  // markers once, with the bottom track
+                written.push_back(Glib::path_get_basename(f));
+            }
+        } else {
+            Glib::file_set_contents(path, kind == 1 ? export_fcpxml(p, stem) : export_otio(p, stem));
+            written.push_back(Glib::path_get_basename(path));
+        }
+    } catch (const Glib::Error &e) {
+        message(*this, "Couldn't save the edit", e.what());
+        return;
+    }
+    hint(written.size() == 1 ? "Saved " + written[0]
+                             : "Saved " + std::to_string(written.size()) + " EDLs: " + written.front() + " \u2026");
+}
+
+void MainWindow::cmd_import_edl() {
+    Gtk::FileChooserDialog d(*this, "Import an EDL", Gtk::FILE_CHOOSER_ACTION_OPEN);
+    d.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
+    d.add_button("_Import", Gtk::RESPONSE_ACCEPT);
+    d.set_current_folder(start_folder(editor_.path()));
+    auto f = Gtk::FileFilter::create();
+    f->set_name("Edit decision lists (*.edl)");
+    f->add_pattern("*.edl");
+    f->add_pattern("*.EDL");
+    d.add_filter(f);
+    if (d.run() != Gtk::RESPONSE_ACCEPT)
+        return;
+    const std::string path = d.get_filename();
+    d.hide();
+    std::string text;
+    try {
+        text = Glib::file_get_contents(path);
+    } catch (const Glib::Error &e) {
+        message(*this, "Couldn't read the EDL", e.what());
+        return;
+    }
+    std::set<std::string> before;
+    for (const auto &m : editor_.project.media)
+        before.insert(m.path);
+    EdlReport r;
+    const bool ok = editor_.edit("Import EDL", [&](Project &p) { return import_edl(p, text, Glib::path_get_dirname(path), r); });
+    if (!ok) {
+        message(*this, "Couldn't import the EDL", r.error);
+        return;
+    }
+    for (const auto &m : editor_.project.media)
+        if (!before.count(m.path))
+            editor_.analyzer.add(m);
+    std::string msg = "Imported " + std::to_string(r.clips) + " clip(s) onto " + std::to_string(r.tracks.size()) + " new track(s)";
+    if (r.missing)
+        msg += "; " + std::to_string(r.missing) + " offline (File \u203a Relink Missing Media)";
+    if (r.skipped)
+        msg += "; " + std::to_string(r.skipped) + " event(s) skipped";
+    hint(msg);
 }
 
 void MainWindow::cmd_caption_add() {

@@ -47,6 +47,7 @@ engine_lib = static_library(
     'src/engine/compositor.cpp',
     'src/engine/audio_mixer.cpp',
     'src/engine/audio_sync.cpp',
+    'src/engine/interchange.cpp',
     'src/engine/writer.cpp',
     'src/engine/exporter.cpp',
     'src/engine/samples.cpp',
@@ -424,3 +425,16 @@ test_audio_sync = executable(
   install: false,
 )
 test('audio_sync', test_audio_sync, timeout: 120)
+
+# FW5: EDL / FCPXML / OTIO.
+test_interchange = executable(
+  'test_interchange',
+  files('tests/test_interchange.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('interchange', test_interchange, timeout: 60)
+# Read back by OpenTimelineIO when it is installed (skipped otherwise).
+test('interchange_otio', find_program('python3'),
+  args: [files('tests/interchange_otio.py'), test_interchange.full_path()],
+  depends: test_interchange, timeout: 60)

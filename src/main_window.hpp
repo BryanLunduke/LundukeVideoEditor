@@ -96,6 +96,8 @@ private:
     void cmd_add_text(const std::string &preset);
     void cmd_add_adjustment();
     void cmd_sync_sound();  // FW9
+    void cmd_export_edit(int kind);  // FW5: 0 EDL, 1 FCPXML, 2 OTIO
+    void cmd_import_edl();
     void cmd_add_track(lve::TrackKind kind);
     void cmd_remove_empty_tracks();
     void cmd_marker();
