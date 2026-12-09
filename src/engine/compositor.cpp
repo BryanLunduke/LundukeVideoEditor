@@ -161,9 +161,10 @@ ColourTags Compositor::layer_colour(const Clip &c, FrameSource &src) const {
 }
 
 FrameSource &Compositor::source(const Clip &clip) {
-    // FW8: a nested sequence renders itself (opened again after any edit).
+    // FW8: a nested sequence renders itself.
     if (const int seq = sequence_of(clip.path)) {
-        const std::string key = clip.path + "|" + std::to_string(project_.revision());
+        // Kept while what the sequence shows is the same (see nested_signature).
+        const std::string key = clip.path + "|" + nested_sigs_.get(project_, seq);
         auto it = sources_.find(clip.id);
         if (it != sources_.end() && source_paths_[clip.id] == key)
             return *it->second;

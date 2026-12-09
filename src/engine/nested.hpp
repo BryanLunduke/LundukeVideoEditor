@@ -9,8 +9,11 @@
 #include "audio_mixer.hpp"
 #include "compositor.hpp"
 #include "media.hpp"
+#include "nested_sig.hpp"
 
+#include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace lve {
@@ -24,6 +27,8 @@ public:
     AVPixelFormat pix_fmt() const override { return fmt_; }
     AVRational sar() const override { return {1, 1}; }
     ColourTags colour() const override;
+    // How many nested renderers have been opened (tests).
+    static int opened();
 
 private:
     Project view_;
@@ -36,6 +41,7 @@ class NestedAudio : public SampleSource {
 public:
     NestedAudio(const Project &parent, int sequence);
     void read_samples(std::int64_t sample, int n, float *out) override;
+    static int opened();  // tests
 
 private:
     Project view_;

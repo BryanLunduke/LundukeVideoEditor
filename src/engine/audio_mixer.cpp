@@ -161,8 +161,9 @@ void AudioMixer::project_changed() {
 Micros AudioMixer::position() const { return av_rescale(pos_, kSecond, kRate); }
 
 SampleSource &AudioMixer::source(const Clip &clip) {
-    // FW8: a nested sequence's own mix (opened again after any edit).
-    const std::string key = is_sequence_path(clip.path) ? clip.path + "|" + std::to_string(project_.revision()) : clip.path;
+    // FW8: a nested sequence's own mix, kept while the sequence is the same.
+    const std::string key =
+        is_sequence_path(clip.path) ? clip.path + "|" + nested_sigs_.get(project_, sequence_of(clip.path)) : clip.path;
     auto it = sources_.find(clip.id);
     if (it != sources_.end() && it->second.first == key)
         return *it->second.second;

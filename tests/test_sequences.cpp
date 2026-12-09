@@ -5,6 +5,7 @@
 #include "../src/engine/audio_mixer.hpp"
 #include "../src/engine/compositor.hpp"
 #include "../src/engine/exporter.hpp"
+#include "../src/engine/nested.hpp"
 #include "../src/engine/project_io.hpp"
 #include "check.hpp"
 #include "film_util.hpp"
@@ -138,6 +139,51 @@ int main() {
     CHECK(colour_at(p, S / 2) == 'K');
     CHECK(colour_at(p, S + 3 * S / 4) == 'R');
     CHECK(colour_at(p, 2 * S + S / 2) == 'B');
+
+    // The nested renderer and mix are kept across edits that don't change
+    // the sequence, and opened again when something inside it changes.
+    {
+        Project q = p;
+        CompositorOptions o;
+        o.out_format = AV_PIX_FMT_RGBA;
+        Compositor comp(q, o);
+        AudioMixer mix(q, AV_SAMPLE_FMT_FLT, 1024);
+        auto centre = [&](Micros t) {
+            FramePtr f = comp.render(t);
+            int r, g, b;
+            tu::rgba_at(f.get(), f->width / 2, f->height / 2, r, g, b);
+            return r > 180 && g < 60 ? 'R' : b > 180 && r < 60 ? 'B' : '?';
+        };
+        CHECK(centre(S + 3 * S / 4) == 'R');
+        mix.seek(S + 3 * S / 4);
+        mix.next();
+        const int v0 = NestedSource::opened(), a0 = NestedAudio::opened();
+        // Edits outside the nested sequence: a clip added, a marker, a rename.
+        CHECK(q.add_clip(v1, media(blue, 0, S, 10 * S, S)));
+        q.add_marker(9 * S, "elsewhere");
+        CHECK(q.rename_sequence(reel, "Reel One"));
+        q.touch();
+        CHECK(centre(S + 3 * S / 4) == 'R');
+        mix.project_changed();
+        mix.seek(S + 3 * S / 4);
+        mix.next();
+        CHECK(NestedSource::opened() == v0);
+        CHECK(NestedAudio::opened() == a0);
+        // An edit inside it: its red clip becomes blue.
+        for (Sequence &sq : q.sequences)
+            if (sq.id == reel)
+                sq.tracks[0].clips[0].path = blue;
+        q.touch();
+        CHECK(centre(S + 3 * S / 4) == 'B');
+        mix.project_changed();
+        mix.seek(S + 3 * S / 4);
+        mix.next();
+        CHECK(NestedSource::opened() == v0 + 1);
+        CHECK(NestedAudio::opened() == a0 + 1);
+        // Same signature for the same content; different after the edit.
+        CHECK(nested_signature(p, reel) == nested_signature(p, reel));
+        CHECK(nested_signature(p, reel) != nested_signature(q, reel));
+    }
     // Sound: the reel's tone plays under its first second only.
     const double loud = rms(p, S + 3 * S / 4, 5), quiet = rms(p, 2 * S + S / 4, 5);
     std::fprintf(stderr, "nested rms: %.4f during the tone, %.5f after\n", loud, quiet);

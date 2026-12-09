@@ -23,6 +23,7 @@
 #include "effects.hpp"
 #include "media.hpp"
 #include "timeline.hpp"
+#include "nested_sig.hpp"
 
 #include <functional>
 #include <list>
@@ -149,7 +150,8 @@ private:
     std::map<int, std::unique_ptr<FrameSource>> sources_;
     AVPixelFormat work_ = AV_PIX_FMT_YUV420P;       // the working format
     AVPixelFormat work_alpha_ = AV_PIX_FMT_YUVA420P;
-    std::map<int, std::string> source_paths_;  // the clip path (and conform) each source was opened for
+    std::map<int, std::string> source_paths_;
+    NestedSignatures nested_sigs_;  // the clip path (and conform) each source was opened for
     struct PlanInfo {
         ConformPlan plan;
         int field_order = 0;

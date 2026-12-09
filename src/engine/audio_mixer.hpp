@@ -10,6 +10,7 @@
 #include "av.hpp"
 #include "media.hpp"
 #include "timeline.hpp"
+#include "nested_sig.hpp"
 
 #include <array>
 #include <set>
@@ -86,6 +87,7 @@ private:
     std::string signature_;
     AVFilterContext *sink_ = nullptr;
     std::map<int, std::pair<std::string, std::unique_ptr<SampleSource>>> sources_;
+    NestedSignatures nested_sigs_;
     std::map<int, std::unique_ptr<ClipState>> states_;
     std::map<int, std::string> failed_;  // clip -> path that could not be read
     std::int64_t pos_ = 0;      // next sample to feed, timeline samples
