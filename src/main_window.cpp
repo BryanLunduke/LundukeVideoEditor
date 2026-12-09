@@ -794,6 +794,18 @@ void MainWindow::cmd_new() {
     hint("New project");
 }
 
+// Where Open and Import start: the project's folder, else Videos, else home
+// (GTK's default, Recent, is often empty on a fresh install).
+static std::string start_folder(const std::string &project_path) {
+    if (!project_path.empty()) {
+        const std::string dir = Glib::path_get_dirname(project_path);
+        if (Glib::file_test(dir, Glib::FILE_TEST_IS_DIR))
+            return dir;
+    }
+    const char *v = g_get_user_special_dir(G_USER_DIRECTORY_VIDEOS);
+    return v && Glib::file_test(v, Glib::FILE_TEST_IS_DIR) ? v : Glib::get_home_dir();
+}
+
 void MainWindow::cmd_open() {
     if (!confirm_discard())
         return;
@@ -804,6 +816,7 @@ void MainWindow::cmd_open() {
     f->set_name("Lunduke Video Editor projects");
     f->add_pattern("*.lve");
     d.add_filter(f);
+    d.set_current_folder(start_folder(editor_.path()));
     if (d.run() != Gtk::RESPONSE_ACCEPT)
         return;
     const std::string path = d.get_filename();
@@ -868,6 +881,7 @@ void MainWindow::cmd_import() {
     all->set_name("All files");
     all->add_pattern("*");
     d.add_filter(all);
+    d.set_current_folder(start_folder(editor_.path()));
     if (d.run() != Gtk::RESPONSE_ACCEPT)
         return;
     std::vector<std::string> files = d.get_filenames();
