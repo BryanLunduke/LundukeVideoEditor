@@ -12,9 +12,16 @@
 
 namespace lve {
 
+// Rough heap size of a project snapshot (review-1 M2).
+std::size_t approx_bytes(const Project &p);
+
 class History {
 public:
-    explicit History(std::size_t limit = 300) : limit_(limit) {}
+    // At most `limit` undo steps, and the undo and redo snapshots together
+    // stay under `budget` bytes (the newest step is always kept). 128 MB is
+    // about 450 steps of a 200-clip project, or 90 of a 2,000-clip film.
+    static constexpr std::size_t kDefaultBudget = std::size_t(128) << 20;
+    explicit History(std::size_t limit = 300, std::size_t budget = kDefaultBudget) : limit_(limit), budget_(budget) {}
 
     // Call before an edit with the project as it is now.
     void checkpoint(const Project &before, const std::string &label);
@@ -30,6 +37,7 @@ public:
     void clear();
     std::size_t undo_size() const { return undo_.size(); }
     std::size_t redo_size() const { return redo_.size(); }
+    std::size_t bytes() const { return bytes_; }
     // The revision the last undo/redo snapshot had before it was restored
     // (and given a fresh one), so the editor can tell when undo walks back to
     // the saved state (review-1 U5).
@@ -39,9 +47,14 @@ private:
     struct Entry {
         Project project;
         std::string label;
+        std::size_t bytes = 0;
     };
+    void push(std::deque<Entry> &to, Project p, const std::string &label);
+    void trim();
     std::deque<Entry> undo_, redo_;
     std::size_t limit_;
+    std::size_t budget_;
+    std::size_t bytes_ = 0;
     std::uint64_t restored_ = 0;
 };
 
