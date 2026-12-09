@@ -92,7 +92,15 @@ private:
     int decoded_ = 0;
 };
 
-class AudioSource {
+// Stereo float samples at 48 kHz by sample number (a file, or a nested
+// sequence's mix for FW8).
+class SampleSource {
+public:
+    virtual ~SampleSource() = default;
+    virtual void read_samples(std::int64_t sample, int n, float *out) = 0;
+};
+
+class AudioSource : public SampleSource {
 public:
     static constexpr int kRate = 48000;
     explicit AudioSource(const std::string &path);
@@ -104,7 +112,7 @@ public:
     // Past the end, the rest is silence.
     void read(Micros t, int n, float *out);
     // The same, by sample number (exact, for back-to-back reads).
-    void read_samples(std::int64_t sample, int n, float *out);
+    void read_samples(std::int64_t sample, int n, float *out) override;
     int seeks() const { return seeks_; }
 
 private:

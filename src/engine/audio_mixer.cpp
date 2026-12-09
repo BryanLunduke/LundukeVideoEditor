@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "audio_mixer.hpp"
+#include "nested.hpp"
 
 #include "effects.hpp"
 
@@ -159,13 +160,19 @@ void AudioMixer::project_changed() {
 
 Micros AudioMixer::position() const { return av_rescale(pos_, kSecond, kRate); }
 
-AudioSource &AudioMixer::source(const Clip &clip) {
+SampleSource &AudioMixer::source(const Clip &clip) {
+    // FW8: a nested sequence's own mix (opened again after any edit).
+    const std::string key = is_sequence_path(clip.path) ? clip.path + "|" + std::to_string(project_.revision()) : clip.path;
     auto it = sources_.find(clip.id);
-    if (it != sources_.end() && it->second.first == clip.path)
+    if (it != sources_.end() && it->second.first == key)
         return *it->second.second;
-    auto src = std::make_unique<AudioSource>(clip.path);
-    AudioSource &ref = *src;
-    sources_[clip.id] = {clip.path, std::move(src)};
+    std::unique_ptr<SampleSource> src;
+    if (const int seq = sequence_of(clip.path))
+        src = std::make_unique<NestedAudio>(project_, seq);
+    else
+        src = std::make_unique<AudioSource>(clip.path);
+    SampleSource &ref = *src;
+    sources_[clip.id] = {key, std::move(src)};
     return ref;
 }
 
@@ -365,7 +372,7 @@ void AudioMixer::read_clip(const Clip &c, std::int64_t off, int n, float *out) {
         }
     }
     if ((dn || tempo) && st.dn) {
-        AudioSource &as = source(c);
+        SampleSource &as = source(c);
         FramePtr got = make_frame();
         for (int guard = 0; st.dn_fifo.size() / 2 < std::size_t(n) && guard < 400; ++guard) {
             FramePtr f = make_frame();

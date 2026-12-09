@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "compositor.hpp"
+#include "nested.hpp"
 
 #include "conform.hpp"
 
@@ -160,6 +161,20 @@ ColourTags Compositor::layer_colour(const Clip &c, FrameSource &src) const {
 }
 
 FrameSource &Compositor::source(const Clip &clip) {
+    // FW8: a nested sequence renders itself (opened again after any edit).
+    if (const int seq = sequence_of(clip.path)) {
+        const std::string key = clip.path + "|" + std::to_string(project_.revision());
+        auto it = sources_.find(clip.id);
+        if (it != sources_.end() && source_paths_[clip.id] == key)
+            return *it->second;
+        // (A sequence can't contain itself: Project::nest_sequence refuses.)
+        auto src = std::make_unique<NestedSource>(project_, seq, opt_);
+        FrameSource &ref = *src;
+        sources_[clip.id] = std::move(src);
+        source_paths_[clip.id] = key;
+        plans_.erase(clip.id);
+        return ref;
+    }
     // FW11: what the clip's frames need (deinterlace, inverse telecine,
     // frame blending, an optical-flow render). Part of the key, so a change
     // of settings opens the source again.

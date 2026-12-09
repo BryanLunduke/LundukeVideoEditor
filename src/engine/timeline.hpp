@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <set>
 #include <string>
@@ -292,6 +293,24 @@ struct Marker {
     std::string name;
 };
 
+// FW8: a sequence not being edited right now. The one being edited lives
+// in Project::tracks and Project::markers.
+struct Sequence {
+    int id = 0;
+    std::string name;
+    std::vector<Track> tracks;
+    std::vector<Marker> markers;
+    Micros in_point = -1, out_point = -1;
+};
+
+// A clip of another sequence (nesting) is a media clip whose path is
+// "sequence:<id>": trims, speed, links and keyframes work as for any clip.
+inline bool is_sequence_path(const std::string &path) { return path.rfind("sequence:", 0) == 0; }
+inline int sequence_of(const std::string &path) {
+    return is_sequence_path(path) ? std::atoi(path.c_str() + 9) : 0;
+}
+inline std::string sequence_path(int id) { return "sequence:" + std::to_string(id); }
+
 enum class MediaType { Video, Audio, Image };
 
 // A file in the media bin.
@@ -332,6 +351,39 @@ public:
     std::vector<MediaItem> media;
     Micros in_point = -1;   // export range, -1 = not set
     Micros out_point = -1;
+    // FW8: the sequence being edited (tracks, markers and range above) and
+    // the others. Clip ids are unique across all of them.
+    int sequence_id = 1;
+    std::string sequence_name = "Sequence 1";
+    std::vector<Sequence> sequences;
+
+    // A new empty sequence (Video 1 and Audio 1); returns its id. Not opened.
+    int new_sequence(const std::string &name);
+    // A copy of a sequence (the open one or a stored one), with new clip
+    // and track ids; returns its id.
+    int duplicate_sequence(int id, const std::string &name);
+    // Open another sequence for editing; the current one is stored.
+    bool open_sequence(int id);
+    bool rename_sequence(int id, const std::string &name);
+    // Remove a stored sequence that no other sequence uses as a clip.
+    bool delete_sequence(int id);
+    bool sequence_used(int id) const;
+    // Every sequence id, the open one included, in order of id.
+    std::vector<int> sequence_ids() const;
+    std::string sequence_title(int id) const;
+    Micros sequence_duration(int id) const;
+    // The project with sequence `id` open (for rendering a nested clip).
+    Project with_sequence_open(int id) const;
+    // Does sequence `outer` contain `inner` (directly or deeper)? Nesting
+    // inner into outer is refused when inner contains outer.
+    bool sequence_contains(int outer, int inner) const;
+    // A clip that plays sequence `id` (picture and/or linked sound), put
+    // in at `at` with an insert edit. 0, changing nothing, on failure or
+    // when that would nest a sequence in itself.
+    int nest_sequence(int id, int vtrack, int atrack, Micros at);
+    // Move the selected clips into a new sequence and put one nested clip
+    // in their place. Returns the new sequence id, or 0.
+    int nest_clips(const std::vector<int> &ids, const std::string &name);
 
     int add_track(TrackKind kind, const std::string &name);
     // Removes an empty track. Returns false if it has clips.

@@ -73,7 +73,7 @@ private:
     void fill(const Track &track, std::int64_t at, int n, float *out);
     // n samples of a clip from `off` timeline samples after its start.
     void read_clip(const Clip &c, std::int64_t off, int n, float *out);
-    AudioSource &source(const Clip &clip);
+    SampleSource &source(const Clip &clip);
     std::string track_signature() const;
 
     const Project &project_;
@@ -85,7 +85,7 @@ private:
     std::vector<int> input_track_;
     std::string signature_;
     AVFilterContext *sink_ = nullptr;
-    std::map<int, std::pair<std::string, std::unique_ptr<AudioSource>>> sources_;
+    std::map<int, std::pair<std::string, std::unique_ptr<SampleSource>>> sources_;
     std::map<int, std::unique_ptr<ClipState>> states_;
     std::map<int, std::string> failed_;  // clip -> path that could not be read
     std::int64_t pos_ = 0;      // next sample to feed, timeline samples

@@ -48,6 +48,7 @@ engine_lib = static_library(
     'src/engine/audio_mixer.cpp',
     'src/engine/audio_sync.cpp',
     'src/engine/interchange.cpp',
+    'src/engine/nested.cpp',
     'src/engine/writer.cpp',
     'src/engine/exporter.cpp',
     'src/engine/samples.cpp',
@@ -448,3 +449,12 @@ test_three_point = executable(
   install: false,
 )
 test('three_point', test_three_point)
+
+# FW8: sequences and nesting.
+test_sequences = executable(
+  'test_sequences',
+  files('tests/test_sequences.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('sequences', test_sequences, timeout: 120)
