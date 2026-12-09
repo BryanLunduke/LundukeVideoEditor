@@ -72,10 +72,46 @@ int main() {
         const Clip *arr = at(p, s.a1, 4 * S);
         CHECK(ar && arr && ar->link == arr->id && arr->in == 2 * S);
         CHECK(p.clip(s.vb)->start == 6 * S && p.clip(s.ab)->start == 6 * S);
-        // Music spans the insert point: it stays.
-        CHECK(p.clip(s.music)->start == 0 && p.clip(s.music)->end() == 10 * S);
+        // Sync lock: Music spans the insert point, so it splits and its
+        // right half moves with everything else (2..4 s is a gap).
+        CHECK(p.clip(s.music)->start == 0 && p.clip(s.music)->end() == 2 * S);
+        const Clip *mr = at(p, s.a2, 4 * S);
+        CHECK(mr && mr->name == "Music" && mr->start == 4 * S && mr->in == 2 * S && mr->end() == 12 * S);
+        CHECK(at(p, s.a2, 3 * S) == nullptr);
         CHECK(p.markers.size() == 1 && p.markers[0].time == 7 * S);
         CHECK(p.validate().empty());
+    }
+    // Sync lock on every unlocked track: a linked overlay (V2 + Music)
+    // spanning the insert splits as a pair, and the halves stay linked;
+    // a locked track is left alone.
+    {
+        Setup s = make();
+        Project &p = s.p;
+        const int v3 = p.add_track(TrackKind::Video, "V3 locked");
+        const int ov = p.add_clip(s.v2, media("Logo", 0, 6 * S, 1 * S));
+        const int lk = p.add_clip(v3, media("Locked", 0, 8 * S, 0));
+        p.track(v3)->locked = true;
+        // Music is linked to the overlay for this case.
+        p.link(ov, s.music);
+        const int id = p.three_point(src, s.v1, s.a1, 2 * S, false);
+        CHECK(id > 0);
+        const Clip *ol = p.clip(ov);
+        CHECK(ol && ol->start == 1 * S && ol->end() == 2 * S);
+        const Clip *orr = at(p, s.v2, 4 * S);
+        CHECK(orr && orr->name == "Logo" && orr->start == 4 * S && orr->in == 1 * S && orr->end() == 9 * S);
+        const Clip *mr = at(p, s.a2, 4 * S);
+        CHECK(orr && mr && orr->link == mr->id && mr->link == orr->id);
+        CHECK(p.clip(lk)->start == 0 && p.clip(lk)->end() == 8 * S);  // locked: untouched
+        CHECK(p.track(v3)->clips.size() == 1);
+        // Every unlocked track moved by the same 2 s after the insert point.
+        CHECK(p.clip(s.vb)->start == 6 * S);
+        CHECK(p.validate().empty());
+    }
+    // A clip on a locked target can't take an insert.
+    {
+        Setup s = make();
+        s.p.track(s.v1)->locked = true;
+        CHECK(s.p.three_point(src, s.v1, s.a1, 2 * S, false) == 0);
     }
     // Insert at a cut (4 s): nothing split; B moves right.
     {

@@ -1545,8 +1545,12 @@ int Project::three_point(const Clip &src, int vtrack, int atrack, Micros at, boo
             }
         }
     } else {
+        // Sync lock: every unlocked track opens up at the insert point, so
+        // a clip spanning it on any of them is split and its right half
+        // moves with the rest. Locked tracks stay as they are.
+        t.split_all(at);
         for (int tid : targets)
-            if (const int id = under(tid, at); id && !t.split(id, at, true))
+            if (under(tid, at))
                 return 0;
         for (Track &tr : t.tracks) {
             if (tr.locked)
