@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -401,6 +402,22 @@ public:
     // The clip right before this one on its track, ending where it starts
     // (within one frame), or nullptr.
     const Clip *previous_adjacent(int clip_id) const;
+    // The clip right after this one, starting where it ends, or nullptr.
+    const Clip *next_adjacent(int clip_id) const;
+
+    // FW7 trim edits. All or nothing: false, changing nothing, if a clip
+    // would run out of media, get shorter than a frame, or overlap.
+    // Roll: move the cut at the end of `clip_id` (into the clip right after
+    // it) by `delta`; the two clips change length, nothing else moves.
+    bool roll(int clip_id, Micros delta, bool with_link = true);
+    // Slip: show a later (delta > 0) or earlier part of the media in the
+    // same place and length. delta is in source time. Keyframes stay where
+    // they are on the timeline.
+    bool slip(int clip_id, Micros delta, bool with_link = true);
+    // Slide: move the clip along the timeline between its neighbours, which
+    // get longer or shorter to keep the cuts closed; its own content and
+    // length stay the same.
+    bool slide(int clip_id, Micros delta, bool with_link = true);
 
     // Several clips at once (multi-select). All or nothing: on failure the
     // project is unchanged.
@@ -492,6 +509,9 @@ public:
 
 private:
     bool fits(const Track &track, const Clip &clip, int ignore_id, int ignore_id2) const;
+    // Every clip on these tracks in range, at least a frame long and not
+    // overlapping (FW7 edits check their result with it).
+    bool trim_valid(const std::set<int> &track_ids) const;
     void sort_track(Track &track);
     int next_id_ = 1;
     std::uint64_t revision_ = 0;

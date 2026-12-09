@@ -153,6 +153,10 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
         preview_->seek(t);
     });
     timeline_->signal_hint.connect([this](const std::string &t) { hint(t); });
+    timeline_->signal_trim_view.connect([this](Micros a, Micros b, const std::string &la, const std::string &lb) {
+        preview_->show_two_up(a, b, la, lb);
+    });
+    timeline_->signal_trim_view_end.connect([this] { preview_->hide_two_up(); });
     timeline_->signal_clip_menu.connect(sigc::mem_fun(*this, &MainWindow::clip_menu));
     timeline_->signal_clip_activate.connect([this](int id) {
         const Clip *c = editor_.project.clip(id);
@@ -733,25 +737,58 @@ void MainWindow::build_timeline_bar() {
     // Tools: one is on, shown as a lit toggle.
     tool_select_ = glyph::toggle("select", "Select and move (V)", "Select");
     tool_razor_ = glyph::toggle("razor", "Razor: click a clip to split it (C)", "Razor");
+    tool_trim_ = glyph::toggle("trim", "Trim (R): drag a cut to roll it, a clip to slip it, Shift-drag to slide it. "
+                                       "+ or \u2212 then a number of frames trims exactly.", "Trim");
     tool_select_->set_active(true);
-    tool_select_->signal_toggled().connect([this] {
-        if (tool_select_->get_active()) {
-            tool_razor_->set_active(false);
-            timeline_->set_tool(TimelineView::Tool::Select);
-        } else if (!tool_razor_->get_active()) {
-            tool_select_->set_active(true);
-        }
-    });
-    tool_razor_->signal_toggled().connect([this] {
-        if (tool_razor_->get_active()) {
-            tool_select_->set_active(false);
-            timeline_->set_tool(TimelineView::Tool::Razor);
-        } else if (!tool_select_->get_active()) {
-            tool_select_->set_active(true);
-        }
-    });
+    for (auto pr : {std::pair<Gtk::ToggleButton *, TimelineView::Tool>{tool_select_, TimelineView::Tool::Select},
+                    {tool_razor_, TimelineView::Tool::Razor}, {tool_trim_, TimelineView::Tool::Trim}}) {
+        Gtk::ToggleButton *b = pr.first;
+        const TimelineView::Tool t = pr.second;
+        b->signal_toggled().connect([this, b, t] {
+            if (b->get_active()) {
+                set_tool(t);
+            } else if (!tool_select_->get_active() && !tool_razor_->get_active() && !tool_trim_->get_active()) {
+                b->set_active(true);  // one is always on
+            }
+        });
+    }
     timeline_bar_.pack_start(*tool_select_, Gtk::PACK_SHRINK);
     timeline_bar_.pack_start(*tool_razor_, Gtk::PACK_SHRINK);
+    timeline_bar_.pack_start(*tool_trim_, Gtk::PACK_SHRINK);
+    // FW7 numeric trim: "+5" / "-12" frames.
+    {
+        auto *box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 6));
+        box->set_border_width(10);
+        trim_what_.set_xalign(0);
+        trim_what_.get_style_context()->add_class("dim-label");
+        box->pack_start(trim_what_, Gtk::PACK_SHRINK);
+        trim_entry_.set_width_chars(8);
+        trim_entry_.set_placeholder_text("+5 or \u22123");
+        box->pack_start(trim_entry_, Gtk::PACK_SHRINK);
+        box->pack_start(*dim_text("Frames. Enter trims, Esc cancels."), Gtk::PACK_SHRINK);
+        box->show_all();
+        trim_pop_.add(*box);
+        trim_pop_.set_relative_to(*tool_trim_);
+        trim_entry_.signal_activate().connect([this] {
+            const std::string t = trim_entry_.get_text();
+            const char *c = t.c_str();
+            while (*c == ' ')
+                ++c;
+            int sign = 1;
+            if (*c == '+' || *c == '-') {
+                sign = *c == '-' ? -1 : 1;
+                ++c;
+            } else if (std::strncmp(c, "\u2212", 3) == 0) {
+                sign = -1;
+                c += 3;
+            }
+            const int n = std::atoi(c);
+            trim_pop_.popdown();
+            std::string what;
+            timeline_->trim_by_frames(sign * n, &what);
+            hint(what);
+        });
+    }
     auto sep = [this] {
         auto *s = Gtk::manage(new Gtk::Separator(Gtk::ORIENTATION_VERTICAL));
         s->set_margin_top(3);
@@ -2065,6 +2102,22 @@ void MainWindow::cmd_add_text(const std::string &preset) {
     }
 }
 
+void MainWindow::set_tool(TimelineView::Tool t) {
+    timeline_->set_tool(t);
+    tool_select_->set_active(t == TimelineView::Tool::Select);
+    tool_razor_->set_active(t == TimelineView::Tool::Razor);
+    tool_trim_->set_active(t == TimelineView::Tool::Trim);
+}
+
+void MainWindow::open_trim_entry(const std::string &start) {
+    const std::string what = timeline_->trim_target_name();
+    trim_what_.set_text(what.empty() ? "Select a clip first" : what);
+    trim_entry_.set_text(start);
+    trim_pop_.popup();
+    trim_entry_.grab_focus();
+    trim_entry_.set_position(-1);
+}
+
 void MainWindow::cmd_add_adjustment() {
     const Micros t = editor_.project.frame_floor(editor_.playhead());
     int new_id = 0;
@@ -2376,14 +2429,27 @@ bool MainWindow::on_key_press_event(GdkEventKey *e) {
         case GDK_KEY_t: case GDK_KEY_T: cmd_add_text("Lower third"); return true;
         case GDK_KEY_n: case GDK_KEY_N: snap_->set_active(!snap_->get_active()); return true;
         case GDK_KEY_v: case GDK_KEY_V: tool_select_->set_active(true); return true;
+        case GDK_KEY_r: case GDK_KEY_R: tool_trim_->set_active(true); return true;
         case GDK_KEY_c: case GDK_KEY_C:
             if (shift)
                 cmd_caption_add();
             else
                 tool_razor_->set_active(true);
             return true;
-        case GDK_KEY_equal: case GDK_KEY_plus: case GDK_KEY_KP_Add: timeline_->set_zoom(timeline_->zoom() * 1.5); return true;
-        case GDK_KEY_minus: case GDK_KEY_KP_Subtract: timeline_->set_zoom(timeline_->zoom() / 1.5); return true;
+        case GDK_KEY_equal: case GDK_KEY_plus: case GDK_KEY_KP_Add:
+            if (timeline_->tool() == TimelineView::Tool::Trim && e->keyval != GDK_KEY_equal) {
+                open_trim_entry("+");
+                return true;
+            }
+            timeline_->set_zoom(timeline_->zoom() * 1.5);
+            return true;
+        case GDK_KEY_minus: case GDK_KEY_KP_Subtract:
+            if (timeline_->tool() == TimelineView::Tool::Trim) {
+                open_trim_entry("-");
+                return true;
+            }
+            timeline_->set_zoom(timeline_->zoom() / 1.5);
+            return true;
         case GDK_KEY_backslash: timeline_->zoom_to_fit(); return true;
         case GDK_KEY_Escape: editor_.select(0); return true;
         case GDK_KEY_F11: cmd_fullscreen(); return true;
@@ -2498,9 +2564,9 @@ void MainWindow::build_overlays() {
          {"\u2191 \u2193", "Previous / next cut"}, {"Home End", "Start / end"}, {"I O", "In / out point"},
          {"M", "Add a marker"}, {"F11", "Fullscreen preview"}, {"Tab", "Focus mode"}},
         {{"S", "Split at the playhead"}, {"F", "Freeze frame (2 s hold)"}, {"Shift C", "Add a caption at the playhead"}, {"Del", "Delete clip"}, {"Shift Del", "Delete and close the gap"},
-         {"V C", "Select / razor tool"}, {"N", "Snapping on / off"}, {"Alt \u2190 \u2192", "Nudge the clip"},
+         {"V C R", "Select / razor / trim tool"}, {"+ \u2212", "Trim by frames (trim tool)"}, {"N", "Snapping on / off"}, {"Alt \u2190 \u2192", "Nudge the clip"},
          {"T", "Add a title"}, {"= - \\", "Zoom in / out / fit"}, {"Ctrl L", "Link / unlink audio"}},
-        {{"Ctrl C X V", "Copy / cut / paste clips"}, {"Ctrl D", "Duplicate"}, {"Ctrl A", "Select all"},
+        {{"Ctrl C X V", "Copy / cut / paste clips"}, {"Ctrl D", "Duplicate"}, {"Ctrl Alt C V", "Copy / paste a grade"}, {"Ctrl A", "Select all"},
          {"Ctrl K", "Search commands"}, {"Ctrl Z", "Undo"}, {"Shift Ctrl Z", "Redo"}, {"Ctrl S", "Save"},
          {"Ctrl I", "Import"}, {"Ctrl E", "Export"}, {"Ctrl R", "Record a voice-over"}, {"?", "This list"}}};
     for (const auto &g : groups) {
@@ -2513,7 +2579,8 @@ void MainWindow::build_overlays() {
     shortcuts_.pack_start(*dim_text("On the timeline: drag a clip edge to trim (Shift closes the gap), Alt+drag moves "
                                     "one half of a linked clip, Ctrl+wheel zooms, drag the line in a sound clip to set "
                                     "its volume. Ctrl-click or Shift-click adds clips to the selection; drag on empty space for a box. "
-                                    "Double-click a divider to reset it."),
+                                    "Double-click a divider to reset it. Trim tool: drag a cut to roll it, drag a clip to slip "
+                                    "it, Shift+drag to slide it."),
                           Gtk::PACK_SHRINK);
     window_overlay_.add_overlay(shortcuts_);
 

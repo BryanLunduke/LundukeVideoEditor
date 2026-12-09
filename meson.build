@@ -405,3 +405,12 @@ test_conform = executable(
   install: false,
 )
 test('conform', test_conform, timeout: 300)
+
+# FW7: roll, slip and slide.
+test_trim_edits = executable(
+  'test_trim_edits',
+  files('tests/test_trim_edits.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('trim_edits', test_trim_edits)

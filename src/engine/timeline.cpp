@@ -779,6 +779,168 @@ const Clip *Project::previous_adjacent(int clip_id) const {
     return nullptr;
 }
 
+const Clip *Project::next_adjacent(int clip_id) const {
+    const Track *t = track_of(clip_id);
+    const Clip *c = clip(clip_id);
+    if (!t || !c)
+        return nullptr;
+    const Micros tol = frame_time(1);
+    for (std::size_t i = 0; i + 1 < t->clips.size(); ++i)
+        if (t->clips[i].id == clip_id) {
+            const Clip &n = t->clips[i + 1];
+            return std::llabs(n.start - c->end()) <= tol ? &n : nullptr;
+        }
+    return nullptr;
+}
+
+namespace {
+
+// A clip's length changes at its end by `delta` (timeline).
+void grow_end(Clip &c, Micros delta) {
+    if (c.hold > 0)
+        c.hold += delta;
+    else
+        c.out += c.source_span(delta);
+}
+
+// A clip's start moves by `delta` (timeline) and its in point with it, the
+// end staying put.
+void move_start(Clip &c, Micros delta) {
+    if (c.hold > 0)
+        c.hold -= delta;
+    else
+        c.in += c.source_span(delta);
+    c.start += delta;
+}
+
+}  // namespace
+
+bool Project::trim_valid(const std::set<int> &track_ids) const {
+    const Micros frame = frame_time(1);
+    for (int tid : track_ids) {
+        const Track *t = track(tid);
+        if (!t || t->locked)
+            return false;
+        for (std::size_t i = 0; i < t->clips.size(); ++i) {
+            const Clip &c = t->clips[i];
+            if (c.start < 0 || c.duration() < frame - 1)
+                return false;
+            if (c.hold == 0 && c.in >= c.out)
+                return false;
+            if (c.kind == ClipKind::Media && (c.in < 0 || (c.source_length > 0 && c.out > c.source_length)))
+                return false;
+            if (i + 1 < t->clips.size() && c.end() > t->clips[i + 1].start + 1)
+                return false;
+        }
+    }
+    return true;
+}
+
+bool Project::roll(int clip_id, Micros delta, bool with_link) {
+    const Clip *c0 = clip(clip_id);
+    if (!c0 || !editable(clip_id) || delta == 0)
+        return false;
+    const Clip *n0 = next_adjacent(clip_id);
+    if (!n0)
+        return false;
+    Project tmp = *this;
+    std::set<int> tracks;
+    auto roll_pair = [&](int left, int right) {
+        Clip *l = tmp.clip(left);
+        Clip *r = tmp.clip(right);
+        const Micros cut = r->start + delta;
+        grow_end(*l, delta);
+        move_start(*r, delta);
+        r->start = cut;  // keep the cut closed exactly
+        r->transition = std::min({r->transition, r->duration(), l->duration()});
+        tracks.insert(tmp.track_of(left)->id);
+    };
+    roll_pair(clip_id, n0->id);
+    // Linked partners: roll their cut too when they meet the same way;
+    // otherwise trim them so they stay in step with their pictures.
+    if (with_link) {
+        const int lp = c0->link, rp = n0->link;
+        const Clip *lpc = lp ? clip(lp) : nullptr;
+        const Clip *after = lp ? next_adjacent(lp) : nullptr;
+        if (lpc && rp && after && after->id == rp) {
+            roll_pair(lp, rp);
+        } else {
+            if (lpc) {
+                grow_end(*tmp.clip(lp), delta);
+                tracks.insert(tmp.track_of(lp)->id);
+            }
+            if (rp && clip(rp)) {
+                move_start(*tmp.clip(rp), delta);
+                tracks.insert(tmp.track_of(rp)->id);
+            }
+        }
+    }
+    if (!tmp.trim_valid(tracks))
+        return false;
+    *this = std::move(tmp);
+    touch();
+    return true;
+}
+
+bool Project::slip(int clip_id, Micros delta, bool with_link) {
+    const Clip *c0 = clip(clip_id);
+    if (!c0 || !editable(clip_id) || delta == 0 || c0->hold > 0 || c0->kind == ClipKind::Text ||
+        c0->kind == ClipKind::Adjust)
+        return false;
+    Project tmp = *this;
+    std::set<int> tracks;
+    auto slip_one = [&](int id) {
+        Clip *c = tmp.clip(id);
+        c->in += delta;
+        c->out += delta;
+        // Keyframes keep their place on the timeline.
+        for (auto &kv : c->keys)
+            for (Key &k : kv.second)
+                k.t += delta;
+        tracks.insert(tmp.track_of(id)->id);
+    };
+    slip_one(clip_id);
+    if (with_link && c0->link && clip(c0->link))
+        slip_one(c0->link);
+    if (!tmp.trim_valid(tracks))
+        return false;
+    *this = std::move(tmp);
+    touch();
+    return true;
+}
+
+bool Project::slide(int clip_id, Micros delta, bool with_link) {
+    const Clip *c0 = clip(clip_id);
+    if (!c0 || !editable(clip_id) || delta == 0)
+        return false;
+    Project tmp = *this;
+    std::set<int> tracks;
+    auto slide_one = [&](int id) {
+        const Clip *prev = previous_adjacent(id);
+        const Clip *next = next_adjacent(id);
+        Clip *c = tmp.clip(id);
+        c->start += delta;
+        if (prev)
+            grow_end(*tmp.clip(prev->id), delta);
+        if (next) {
+            Clip *n = tmp.clip(next->id);
+            move_start(*n, delta);
+            n->start = c->end();
+            n->transition = std::min(n->transition, n->duration());
+        }
+        c->transition = prev ? std::min(c->transition, tmp.clip(prev->id)->duration()) : 0;
+        tracks.insert(tmp.track_of(id)->id);
+    };
+    slide_one(clip_id);
+    if (with_link && c0->link && clip(c0->link))
+        slide_one(c0->link);
+    if (!tmp.trim_valid(tracks))
+        return false;
+    *this = std::move(tmp);
+    touch();
+    return true;
+}
+
 Micros Project::set_transition(int clip_id, Micros length) {
     Clip *c = clip(clip_id);
     if (!c || !editable(clip_id))

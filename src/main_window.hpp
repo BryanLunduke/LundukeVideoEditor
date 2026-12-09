@@ -167,6 +167,12 @@ private:
     std::unique_ptr<TimelineView> timeline_;
     Gtk::Box timeline_box_{Gtk::ORIENTATION_VERTICAL};
     Gtk::Box timeline_bar_{Gtk::ORIENTATION_HORIZONTAL, 2};
+    Gtk::ToggleButton *tool_trim_ = nullptr;
+    Gtk::Popover trim_pop_;
+    Gtk::Entry trim_entry_;
+    Gtk::Label trim_what_;
+    void open_trim_entry(const std::string &start);
+    void set_tool(TimelineView::Tool t);
     Gtk::ToggleButton *tool_select_ = nullptr, *tool_razor_ = nullptr, *snap_ = nullptr, *ripple_ = nullptr,
                       *link_ = nullptr;
     Gtk::Scale zoom_{Gtk::ORIENTATION_HORIZONTAL};

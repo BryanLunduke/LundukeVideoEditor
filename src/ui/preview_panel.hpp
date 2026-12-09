@@ -43,6 +43,10 @@ public:
     // "false"); display only, never exported.
     void set_exposure_overlay(const std::string &mode, double zebra_ire = 95);
     std::string exposure_overlay() const { return overlay_mode_; }
+    // FW7 two-up trim view over the picture: the frames at timeline times a
+    // and b side by side with labels, until hide_two_up().
+    void show_two_up(lve::Micros a, lve::Micros b, const std::string &label_a, const std::string &label_b);
+    void hide_two_up();
     // Each new preview picture, before overlays (the scopes).
     std::function<void(const AVFrame *)> on_picture;
 
@@ -64,6 +68,15 @@ public:
 
 private:
     std::string overlay_mode_ = "off";
+    struct TwoUp {
+        bool on = false;
+        lve::Micros a = -1, b = -1;  // wanted
+        lve::Micros shown_a = -2, shown_b = -2;
+        std::string la, lb;
+        Glib::RefPtr<Gdk::Pixbuf> pa, pb;
+        sigc::connection idle;
+    } two_up_;
+    void render_two_up();
     double zebra_ire_ = 95;
     int zebra_phase_ = 0;
     struct Box {

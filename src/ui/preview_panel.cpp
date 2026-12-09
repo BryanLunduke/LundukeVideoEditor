@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "preview_panel.hpp"
 
+#include "render_util.hpp"
+
 #include "../engine/scopes.hpp"
 
 #include "../engine/compositor.hpp"
@@ -601,6 +603,35 @@ bool PreviewPanel::on_overlay_draw(const Cairo::RefPtr<Cairo::Context> &cr) {
         cr->set_line_width(1);
         cr->stroke();
     }
+    if (two_up_.on && (two_up_.pa || two_up_.pb)) {
+        // FW7: outgoing and incoming frames side by side over the picture.
+        cr->save();
+        theme::rounded_rect(cr, rx, ry, rw, rh, 8);
+        cr->set_source_rgb(0.04, 0.05, 0.06);
+        cr->fill();
+        const double gap = 8, half = (rw - 3 * gap) / 2;
+        for (int i = 0; i < 2; ++i) {
+            const auto &pb = i == 0 ? two_up_.pa : two_up_.pb;
+            const double x = rx + gap + i * (half + gap);
+            double ih = half * p.height / std::max(1, p.width);
+            const double y = ry + (rh - ih) / 2;
+            if (pb) {
+                cr->save();
+                cr->translate(x, y);
+                cr->scale(half / pb->get_width(), ih / pb->get_height());
+                Gdk::Cairo::set_source_pixbuf(cr, pb, 0, 0);
+                cr->paint();
+                cr->restore();
+            }
+            cr->rectangle(x + 0.5, y + 0.5, half - 1, ih - 1);
+            cr->set_source_rgba(1, 1, 1, i == 0 ? 0.25 : 0.6);
+            cr->set_line_width(1);
+            cr->stroke();
+            theme::text(cr, handles_, x + 4, y + ih + 6, i == 0 ? two_up_.la : two_up_.lb, 9, true, 1, 1, 1, 0.9, 'l', half - 8);
+        }
+        cr->restore();
+        return true;
+    }
     if (compare_) {
         // Draggable Before / After divider with a round grip.
         const double x = std::floor(rx + rw * split_) + 0.5;
@@ -828,4 +859,52 @@ bool PreviewPanel::cancel_drag() {
     guide_x_ = guide_y_ = false;
     handles_.queue_draw();
     return true;
+}
+
+// ---------------------------------------------------------------- FW7 two-up
+
+void PreviewPanel::show_two_up(Micros a, Micros b, const std::string &la, const std::string &lb) {
+    two_up_.on = true;
+    two_up_.a = a;
+    two_up_.b = b;
+    two_up_.la = la;
+    two_up_.lb = lb;
+    // Render after the drag settles a little (a frame each is a decode).
+    if (!two_up_.idle.connected())
+        two_up_.idle = Glib::signal_timeout().connect([this] {
+            render_two_up();
+            return false;
+        }, 60);
+    handles_.queue_draw();
+}
+
+void PreviewPanel::hide_two_up() {
+    two_up_.idle.disconnect();
+    two_up_ = TwoUp{};
+    handles_.queue_draw();
+}
+
+void PreviewPanel::render_two_up() {
+    if (!two_up_.on)
+        return;
+    double rx, ry, rw, rh;
+    const int w = picture_rect(rx, ry, rw, rh) ? std::max(160, int(rw / 2)) : 480;
+    // Each clip's own frame: transitions left out (a crossfade would mix
+    // the two sides of the cut).
+    Project q = editor_.project;
+    for (auto &t : q.tracks)
+        for (auto &c : t.clips)
+            c.transition = 0;
+    if (two_up_.a != two_up_.shown_a || !two_up_.pa) {
+        two_up_.pa = ui::frame_pixbuf(q, two_up_.a, w);
+        two_up_.shown_a = two_up_.a;
+    }
+    if (two_up_.b != two_up_.shown_b || !two_up_.pb) {
+        two_up_.pb = ui::frame_pixbuf(q, two_up_.b, w);
+        two_up_.shown_b = two_up_.b;
+    }
+    handles_.queue_draw();
+    // The edit may have moved on while these were made.
+    if (two_up_.a != two_up_.shown_a || two_up_.b != two_up_.shown_b)
+        show_two_up(two_up_.a, two_up_.b, two_up_.la, two_up_.lb);
 }

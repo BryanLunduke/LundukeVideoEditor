@@ -21,7 +21,10 @@ public:
     explicit TimelineView(Editor &editor);
     ~TimelineView() override;
 
-    enum class Tool { Select, Razor };
+    // Trim (FW7): drag a cut between two clips to roll it, a clip's body
+    // to slip its content, Shift-drag a body to slide it between its
+    // neighbours.
+    enum class Tool { Select, Razor, Trim };
     void set_tool(Tool t);
     Tool tool() const { return tool_; }
     bool snapping = true;
@@ -42,6 +45,14 @@ public:
     bool cancel_drag();
 
     sigc::signal<void(lve::Micros)> signal_seek;  // the user moved the playhead
+    // FW7 two-up trim view: the two frames either side of the edit being
+    // made (timeline times, labels), and its end.
+    sigc::signal<void(lve::Micros, lve::Micros, std::string, std::string)> signal_trim_view;
+    sigc::signal<void()> signal_trim_view_end;
+    // FW7 numeric trim: roll / slip / slide the last trim target (or slip
+    // the selected clip) by a number of frames. False with a reason.
+    bool trim_by_frames(int frames, std::string *what);
+    std::string trim_target_name() const;
     sigc::signal<void(int, GdkEventButton *)> signal_clip_menu;
     sigc::signal<void(int)> signal_clip_activate;  // double click
     sigc::signal<void(std::vector<std::string>, lve::Micros, int)> signal_drop;  // files, time, track
@@ -61,7 +72,11 @@ private:
         std::string short_name;
     };
     bool fit_pending_ = false;
-    enum class Drag { None, Scrub, Move, TrimIn, TrimOut, Volume, Box, MoveMany, FadeIn, FadeOut, VolPoint };
+    enum class Drag { None, Scrub, Move, TrimIn, TrimOut, Volume, Box, MoveMany, FadeIn, FadeOut, VolPoint, Roll, Slip, Slide };
+    // The last roll / slip / slide target (for numeric trims).
+    Drag trim_mode_ = Drag::None;
+    int trim_clip_ = 0;
+    void emit_trim_view(const lve::Project &p, Drag mode, int clip);
 
     void layout();
     void rebuild_headers();
