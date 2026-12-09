@@ -151,4 +151,5 @@ private:
     bool edit_pending_ = false;
     double last_seek_ms_ = 0, last_edit_ms_ = 0;
     float peak_hold_[2] = {0, 0};
+    bool meters_dirty_ = true;
 };
