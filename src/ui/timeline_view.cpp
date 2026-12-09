@@ -173,12 +173,35 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
     media_conn_ = editor_.signal_media.connect([this] {
         thumbs_.clear();
         peaks_.clear();
+        offline_.clear();
         redraw();
+    });
+    // Files can come back (a drive plugged in) or go while the window is in
+    // the background: check again when it gets focus.
+    canvas_.signal_realize().connect([this] {
+        if (auto *win = dynamic_cast<Gtk::Window *>(canvas_.get_toplevel()))
+            focus_conn_ = win->signal_focus_in_event().connect([this](GdkEventFocus *) {
+                if (!offline_.empty()) {
+                    offline_.clear();
+                    redraw();
+                }
+                return false;
+            });
     });
     refresh();
 }
 
+// Whether a clip's file is missing, checked once per path (not a stat per
+// clip per paint).
+bool TimelineView::is_offline(const std::string &path) {
+    auto it = offline_.find(path);
+    if (it == offline_.end())
+        it = offline_.emplace(path, !Glib::file_test(path, Glib::FILE_TEST_EXISTS)).first;
+    return it->second;
+}
+
 TimelineView::~TimelineView() {
+    focus_conn_.disconnect();
     if (zoom_tick_)
         canvas_.remove_tick_callback(zoom_tick_);
     if (settle_tick_)
@@ -1131,8 +1154,9 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
     const Rgb base = clip_color(t, c, audio_index);
     const bool sel = editor_.is_selected(c.id);
     const bool partner = !sel && c.link && editor_.is_selected(c.link);
-    const bool offline = !c.path.empty() && !lve::is_sequence_path(c.path) && !p.media_item(c.path) &&
-                         !Glib::file_test(c.path, Glib::FILE_TEST_EXISTS);
+    // Missing media stays in the bin (so it can be relinked), so being in the
+    // bin says nothing about the file (review-1 B2).
+    const bool offline = !c.path.empty() && !lve::is_sequence_path(c.path) && is_offline(c.path);
     const bool text = c.kind == ClipKind::Text;
     const bool audio = t.kind == TrackKind::Audio;
     const double canvas_w = canvas_.get_allocated_width();
@@ -1208,7 +1232,7 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
                 cr->rectangle(x0, y + hh, cw, h - hh);
                 cr->fill();
             }
-        } else if (h > 24) {
+        } else if (h > 24 && !offline) {
             // Thumbnails not ready yet: a soft shimmer.
             const double phase = std::fmod(g_get_monotonic_time() / 1e6, 1.6) / 1.6;
             auto sh = Cairo::LinearGradient::create(x0 + (phase * 2 - 0.5) * cw, 0, x0 + (phase * 2 - 0.2) * cw, 0);

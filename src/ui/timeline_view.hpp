@@ -217,4 +217,7 @@ private:
     std::map<std::string, std::pair<Cairo::RefPtr<Cairo::Surface>, lve::ThumbStrip>> thumbs_;
     std::map<std::string, std::shared_ptr<const std::vector<std::uint8_t>>> peaks_;
     sigc::connection playhead_conn_, changed_conn_, media_conn_, selection_conn_;
+    sigc::connection focus_conn_;
+    std::map<std::string, bool> offline_;  // path -> missing
+    bool is_offline(const std::string &path);
 };
