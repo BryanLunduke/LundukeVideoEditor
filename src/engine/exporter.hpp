@@ -2,36 +2,75 @@
 #pragma once
 
 // Export runs the timeline through the same Compositor and AudioMixer the
-// preview uses (scale 1.0, yuv420p out) into H.264 + AAC in MP4.
+// preview uses, into the chosen format. It writes to a hidden temporary file
+// next to the target and renames it at the end, so a cancelled or failed
+// export never leaves half a file or damages an older one.
 
 #include "timeline.hpp"
 #include "writer.hpp"
 
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace lve {
 
+struct ExportSettings {
+    std::string path;
+    bool video = true;
+    bool audio = true;
+    int width = 0, height = 0;  // 0 = project size; the project's aspect is kept
+    int fps_num = 0, fps_den = 1;  // 0 = project rate
+    std::string video_codec = "libx264";
+    std::string audio_codec = "aac";
+    std::string speed = "veryfast";  // x264 preset name (see WriterOptions)
+    int crf = 20;
+    int audio_bitrate = 192000;
+    bool loudnorm = false;  // to -14 LUFS (YouTube)
+    Micros start = 0;
+    Micros end = -1;  // -1 = project end
+    // Called after each frame (or audio block) with 0..1; return false to cancel.
+    std::function<bool(double)> progress;
+};
+
+struct ExportPreset {
+    std::string id;
+    std::string name;
+    std::string detail;  // "H.264 + AAC · MP4 · 12 Mbit/s"
+    std::string ext;     // default file extension
+};
+
+const std::vector<ExportPreset> &export_presets();
+// Settings for a preset (path left empty). Unknown ids give YouTube 1080p.
+ExportSettings preset_settings(const std::string &id);
+// Rough size of the result, for the dialog.
+double estimate_bytes(const Project &project, const ExportSettings &s);
+
+struct ExportResult {
+    bool ok = false;
+    bool cancelled = false;
+    std::string error;
+    long frames = 0;
+    double seconds_of_video = 0;
+    double wall_seconds = 0;
+    double realtime_factor = 0;  // seconds_of_video / wall_seconds
+    int graphs_built = 0;
+    int width = 0, height = 0;
+};
+
+// Never throws; failures are in the result.
+ExportResult export_project(const Project &project, const ExportSettings &settings);
+
+// The spike's options, kept for lve-spike and the engine test.
 struct ExportOptions {
     std::string path;
     std::string x264_preset = "veryfast";
     int crf = 20;
     int audio_bitrate = 192000;
     Micros start = 0;
-    Micros end = -1;  // -1 = project end
-    // Called after each video frame with 0..1; return false to cancel.
+    Micros end = -1;
     std::function<bool(double)> progress;
 };
-
-struct ExportResult {
-    bool cancelled = false;
-    long frames = 0;
-    double seconds_of_video = 0;
-    double wall_seconds = 0;
-    double realtime_factor = 0;  // seconds_of_video / wall_seconds
-    int graphs_built = 0;
-};
-
 ExportResult export_project(const Project &project, const ExportOptions &options);
 
 }  // namespace lve

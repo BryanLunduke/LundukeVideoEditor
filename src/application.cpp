@@ -44,7 +44,7 @@ void App::on_activate() {
 void App::ensure_window() {
     if (window_)
         return;
-    window_ = new MainWindow(spike_);
+    window_ = new MainWindow(options_);
     add_window(*window_);
     window_->signal_hide().connect([this] {
         if (!window_)
@@ -71,6 +71,17 @@ void App::install_icon() {
 }
 
 void App::install_accels() {
+    // Single keys (Space, S, Delete, ...) are handled by the window so they
+    // never fire while typing in a text field.
     set_accels_for_action("win.about", {"F1"});
     set_accels_for_action("win.quit", {"<Primary>q"});
+    set_accels_for_action("win.new", {"<Primary>n"});
+    set_accels_for_action("win.open", {"<Primary>o"});
+    set_accels_for_action("win.save", {"<Primary>s"});
+    set_accels_for_action("win.save-as", {"<Primary><Shift>s"});
+    set_accels_for_action("win.import", {"<Primary>i"});
+    set_accels_for_action("win.export", {"<Primary>e"});
+    set_accels_for_action("win.undo", {"<Primary>z"});
+    set_accels_for_action("win.redo", {"<Primary><Shift>z", "<Primary>y"});
+    set_accels_for_action("win.toggle-link", {"<Primary>l"});
 }

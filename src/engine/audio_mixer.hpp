@@ -2,24 +2,30 @@
 #pragma once
 
 // Mixes the audio tracks through one libavfilter graph:
-//   abuffer (one per audio track) -> volume -> amix -> aformat -> abuffersink
-// Clip volume is applied while filling each track's block; track volume and
-// mute live in the graph and change without a rebuild (send_command).
+//   abuffer (one per audio track) -> volume -> amix [-> post] -> aformat -> abuffersink
+// Clip volume, fades, crossfades and per-clip effects (equalizer, noise
+// reduction) are applied while filling each track's block. Track volume,
+// mute and solo live in the graph and change without a rebuild.
 
 #include "av.hpp"
 #include "media.hpp"
 #include "timeline.hpp"
 
+#include <array>
+#include <set>
+#include <atomic>
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace lve {
 
 class AudioMixer {
 public:
-    // frame_size: samples per output frame (1024 for AAC).
-    AudioMixer(const Project &project, AVSampleFormat out_format, int frame_size);
+    // frame_size: samples per output frame (1024 for AAC). `post` is extra
+    // filter text after the mix (export loudness normalisation).
+    AudioMixer(const Project &project, AVSampleFormat out_format, int frame_size, const std::string &post = {});
     ~AudioMixer();
     AudioMixer(const AudioMixer &) = delete;
     AudioMixer &operator=(const AudioMixer &) = delete;
@@ -28,30 +34,61 @@ public:
     void seek(Micros t);
     // The next frame_size samples. pts is in samples (1/48000) from 0.
     FramePtr next();
+    // The project (the object passed in) changed: pick up track volume,
+    // mute and solo, and rebuild if tracks came or went.
+    void project_changed();
     // Live track volume (0 = mute). Returns false if the filter refused.
     bool set_track_volume(int track_id, double volume);
 
     Micros position() const;
+    // Peak level of the last frame, per channel, 0..1+ (for meters).
+    float peak(int channel) const { return peaks_[std::size_t(channel & 1)]; }
     static constexpr int kRate = AudioSource::kRate;
+    static constexpr const char *kLoudnorm = "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000";
 
 private:
+    struct Biquad {
+        double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
+        double z1[2] = {0, 0}, z2[2] = {0, 0};
+        float run(float x, int ch);
+    };
+    struct ClipState {
+        std::int64_t next_src = INT64_MIN;  // expected next source sample
+        std::string fx_key;
+        std::array<Biquad, 3> eq;
+        bool eq_on = false;
+        AVFilterGraph *dn = nullptr;  // noise reduction
+        AVFilterContext *dn_in = nullptr, *dn_out = nullptr;
+        std::int64_t dn_fed = 0;  // next source sample to feed
+        std::int64_t dn_pts = 0;
+        std::vector<float> dn_fifo;  // output samples from next_src on
+        ~ClipState() { avfilter_graph_free(&dn); }
+    };
+
     void build();
     void fill(const Track &track, std::int64_t at, int n, float *out);
+    void read_clip(const Clip &c, std::int64_t src_sample, int n, float *out);
     AudioSource &source(const Clip &clip);
+    std::string track_signature() const;
 
     const Project &project_;
     AVSampleFormat out_format_;
     int frame_size_;
+    std::string post_;
     AVFilterGraph *graph_ = nullptr;
     std::vector<AVFilterContext *> inputs_;
     std::vector<int> input_track_;
+    std::string signature_;
     AVFilterContext *sink_ = nullptr;
-    std::map<int, std::unique_ptr<AudioSource>> sources_;
-    std::int64_t pos_ = 0;       // next sample to feed, timeline samples
-    std::int64_t out_pts_ = 0;   // next output pts
+    std::map<int, std::pair<std::string, std::unique_ptr<AudioSource>>> sources_;
+    std::map<int, std::unique_ptr<ClipState>> states_;
+    std::map<int, std::string> failed_;  // clip -> path that could not be read
+    std::int64_t pos_ = 0;      // next sample to feed, timeline samples
+    std::int64_t out_pts_ = 0;  // next output pts
     std::int64_t in_pts_ = 0;
-    std::vector<float> block_;
     std::vector<float> scratch_;
+    std::vector<float> scratch2_;
+    std::array<std::atomic<float>, 2> peaks_{};
 };
 
 }  // namespace lve

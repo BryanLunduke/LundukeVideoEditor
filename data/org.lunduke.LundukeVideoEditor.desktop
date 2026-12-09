@@ -7,5 +7,6 @@ Terminal=false
 Type=Application
 Categories=AudioVideo;Video;AudioVideoEditing;
 Keywords=Video;Editor;Edit;Cut;Timeline;Movie;
+MimeType=application/x-lunduke-video-editor-project;
 StartupNotify=true
 StartupWMClass=lunduke-video-editor

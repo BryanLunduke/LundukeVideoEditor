@@ -16,15 +16,24 @@ Build-Depends: debhelper-compat (= 13),
  libavutil-dev,
  libswscale-dev,
  libswresample-dev,
+ libavdevice-dev,
+ libglib2.0-dev,
  libepoxy-dev,
  libpango1.0-dev,
  libcairo2-dev
 
 Package: lunduke-video-editor
 Architecture: amd64
-Depends: ${shlibs:Depends}, ${misc:Depends}, librsvg2-common, desktop-file-utils, gtk-update-icon-cache
+Depends: ${shlibs:Depends}, ${misc:Depends}, librsvg2-common, desktop-file-utils, gtk-update-icon-cache, shared-mime-info
 Description: Lunduke Video Editor, a simple GTK 3 video editor for LCOS
  Lunduke Video Editor is a simple, fast non-linear video editor for the
  XLibre desktop. It uses GTK 3 and FFmpeg's libraries, with no Qt.
+ .
+ Video, overlay and audio tracks; linked audio and video that can be
+ unlinked and trimmed on their own; split, trim, ripple delete, snapping
+ and markers; text and image overlays edited on the preview; live video
+ and audio effects with a crossfade; background proxies; and one-dialog
+ export with presets. Projects are saved as .lve files with autosave and
+ crash recovery.
  .
  This is an early development build.

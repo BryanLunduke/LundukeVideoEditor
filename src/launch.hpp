@@ -7,20 +7,20 @@
 #include <vector>
 
 // Command line, kept free of GTK so it can be checked without a display.
-// `--` ends options. `--help` and `--version` are handled before any window.
+// `--` ends options. `--help`, `--version` and `--export` run without a
+// window.
 
 struct LaunchRequest {
     bool help = false;
     bool version = false;
-    std::vector<std::string> items;
+    std::vector<std::string> items;  // project to open
     std::vector<std::string> unknown;
-    // Engine spike (development only): load the sample project from DIR.
-    std::string spike_dir;
-    std::string spike_quality = "half";
-    bool spike_proxies = false;
-    bool spike_play = false;
-    double spike_start = 0;
-    std::string spike_bench;
+    std::string export_out;       // --export OUT: render the project, no window
+    std::string preset = "youtube-1080p";
+    bool list_presets = false;
+    std::string quality;          // --quality full|half|quarter
+    std::string bench;            // --bench FILE
+    bool no_recovery = false;
     std::string error;
 };
 
@@ -35,17 +35,25 @@ inline LaunchRequest parse_launch_args(int argc, char **argv) {
             options = false;
             continue;
         }
-        if (options && (std::strcmp(arg, "--help") == 0 || std::strcmp(arg, "-h") == 0)) {
+        auto flag = [&](const char *name) { return options && std::strcmp(arg, name) == 0; };
+        if (flag("--help") || flag("-h")) {
             request.help = true;
             continue;
         }
-        if (options && std::strcmp(arg, "--version") == 0) {
+        if (flag("--version")) {
             request.version = true;
             continue;
         }
-        // --spike DIR [--quality full|half] [--proxies] [--start S] [--play] [--bench FILE]
+        if (flag("--list-presets")) {
+            request.list_presets = true;
+            continue;
+        }
+        if (flag("--no-recovery")) {
+            request.no_recovery = true;
+            continue;
+        }
         auto value = [&](const char *name, std::string &out) {
-            if (!options || std::strcmp(arg, name) != 0)
+            if (!flag(name))
                 return false;
             if (i + 1 >= argc) {
                 request.error = std::string(name) + " needs a value";
@@ -54,28 +62,20 @@ inline LaunchRequest parse_launch_args(int argc, char **argv) {
             out = argv[++i];
             return true;
         };
-        std::string start;
-        if (value("--spike", request.spike_dir) || value("--quality", request.spike_quality) ||
-            value("--bench", request.spike_bench))
+        if (value("--export", request.export_out) || value("--preset", request.preset) ||
+            value("--quality", request.quality) || value("--bench", request.bench))
             continue;
-        if (value("--start", start)) {
-            request.spike_start = std::atof(start.c_str());
-            continue;
-        }
-        if (options && std::strcmp(arg, "--proxies") == 0) {
-            request.spike_proxies = true;
-            continue;
-        }
-        if (options && std::strcmp(arg, "--play") == 0) {
-            request.spike_play = true;
-            continue;
-        }
         if (options && arg[0] == '-' && arg[1] != '\0') {
             request.unknown.emplace_back(arg);
             continue;
         }
         request.items.emplace_back(arg);
     }
+    if (request.error.empty() && !request.quality.empty() && request.quality != "full" && request.quality != "half" &&
+        request.quality != "quarter")
+        request.error = "--quality must be full, half or quarter";
+    if (request.error.empty() && !request.export_out.empty() && request.items.size() != 1)
+        request.error = "--export needs exactly one PROJECT.lve";
     return request;
 }
 
@@ -83,14 +83,12 @@ inline const char *launch_help_text() {
     return "Usage: lunduke-video-editor [OPTION]... [PROJECT.lve]\n"
            "A simple, fast video editor for LCOS.\n"
            "\n"
-           "  -h, --help     show this help and exit\n"
-           "      --version  print the version and exit\n"
-           "\n"
-           "Engine spike (development):\n"
-           "      --spike DIR          open the sample project made by `lve-spike samples DIR`\n"
-           "      --quality full|half  preview quality (default half)\n"
-           "      --proxies            preview from the 960x540 proxies\n"
-           "      --start SECONDS      start position\n"
-           "      --play               start playing\n"
-           "      --bench FILE         run the scripted preview bench, write FILE, quit\n";
+           "  -h, --help            show this help and exit\n"
+           "      --version         print the version and exit\n"
+           "      --export OUT      export PROJECT.lve to OUT without opening a window\n"
+           "      --preset ID       export preset (default youtube-1080p; see --list-presets)\n"
+           "      --list-presets    list the export presets and exit\n"
+           "      --quality Q       preview quality: full, half (default) or quarter\n"
+           "      --no-recovery     don't offer to recover autosaved work at start\n"
+           "      --bench FILE      run the scripted preview bench on PROJECT.lve, write FILE, quit\n";
 }

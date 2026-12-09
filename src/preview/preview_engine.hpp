@@ -3,13 +3,14 @@
 
 // Live preview: a worker thread renders timeline frames through the
 // Compositor (the same filter graphs export uses) and hands the newest one to
-// the GUI. Playing follows a clock and skips frames it cannot make in time;
-// a seek (scrub) always wins over playback.
-//
-// The spike has no sound output, so the clock is the wall clock. In v0.1 the
-// audio device clock drives it (see docs/PROPOSAL.md 3.4).
+// the GUI. While playing at normal speed an audio thread mixes the sound
+// through the AudioMixer and writes it to the sound card; the samples heard
+// so far are the clock the picture follows, so picture and sound stay in
+// step. Frames that cannot be made in time are skipped. A seek (scrub)
+// always wins over playback.
 
 #include "../engine/compositor.hpp"
+#include "audio_output.hpp"
 #include "../engine/timeline.hpp"
 
 #include <atomic>
@@ -18,12 +19,13 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 
 namespace lve {
 
 struct PreviewFrame {
-    FramePtr frame;          // RGBA
+    FramePtr frame;  // RGBA
     Micros time = 0;
     std::uint64_t seek_id = 0;  // non-zero: the answer to that seek
     std::chrono::steady_clock::time_point seek_requested{};
@@ -31,9 +33,9 @@ struct PreviewFrame {
 };
 
 struct PreviewStats {
-    double render_fps = 0;   // frames rendered per second, last second
+    double render_fps = 0;  // frames rendered per second, last second
     long rendered = 0;
-    long skipped = 0;        // frames the clock skipped while playing
+    long skipped = 0;  // frames the clock skipped while playing
     double last_render_ms = 0;
     double last_seek_ms = 0;  // seek request to frame ready (worker side)
 };
@@ -43,11 +45,17 @@ public:
     PreviewEngine(Project &project, std::mutex &project_mutex);
     ~PreviewEngine();
 
-    // scale 1.0 = Full, 0.5 = Half.
-    void set_quality(double scale, bool proxies);
-    void play();
+    // 1.0 Full, 0.5 Half, 0.25 Quarter. Below Full, proxies are used where
+    // the lookup has one.
+    void set_quality(double scale);
+    void set_proxy_lookup(std::function<std::string(const std::string &)> fn);
+    // New proxies are ready: reopen the decoders.
+    void media_changed();
+    // speed 1 plays with sound; 2, 4 and -1, -2, -4 (J/K/L) play silent.
+    void play(double speed = 1.0);
     void pause();
     bool playing() const { return playing_; }
+    double speed() const { return speed_; }
     // Render as fast as possible instead of following the clock (bench).
     void set_uncapped(bool on) { uncapped_ = on; }
     // Scrub. The newest request wins; returns its id.
@@ -55,8 +63,17 @@ public:
     // The project changed: show the current frame again.
     void refresh();
     Micros position() const { return position_; }
+    // Before / After: left half without the clip effects.
+    void set_compare(bool on);
+    // Monitor volume (0..1), not saved in the project.
+    void set_monitor_volume(double v) { monitor_volume_ = float(v); }
+    float meter(int channel) const { return meters_[channel & 1]; }
+    bool sound_ok() const { return sound_ok_; }
+    std::string sound_error();
+    // The playhead reached the end and playback stopped.
+    bool take_ended() { return ended_.exchange(false); }
 
-    // Called on the worker thread when a frame is ready (use a Dispatcher).
+    // Called on the worker threads when a frame is ready (use a Dispatcher).
     void set_notify(std::function<void()> fn) { notify_ = std::move(fn); }
     // GUI thread: the newest frame, or empty.
     PreviewFrame take();
@@ -64,6 +81,8 @@ public:
 
 private:
     void run();
+    void audio_run(Micros start);
+    void stop_audio();
     void publish(PreviewFrame f);
 
     Project &project_;
@@ -72,21 +91,45 @@ private:
     // changes, so the GUI never waits for a frame to finish.
     Project snapshot_;
     std::unique_ptr<Compositor> comp_;
+    std::unique_ptr<Compositor> before_;
 
     std::mutex mutex_;
     std::condition_variable cv_;
     bool quit_ = false;
     bool dirty_ = true;
-    bool quality_changed_ = true;
+    bool rebuild_ = true;
     double scale_ = 0.5;
-    bool proxies_ = false;
+    bool compare_ = false;
+    std::function<std::string(const std::string &)> proxy_for_;
     std::atomic<bool> playing_{false};
+    std::atomic<double> speed_{1.0};
     std::atomic<bool> uncapped_{false};
+    std::atomic<bool> ended_{false};
     bool seek_pending_ = false;
     Micros seek_target_ = 0;
     std::uint64_t seek_id_ = 0;
     std::chrono::steady_clock::time_point seek_time_{};
     std::atomic<Micros> position_{0};
+    std::uint64_t play_session_ = 0;
+
+    // Audio. One sound stream for the whole session: a new PulseAudio
+    // stream can take a second or two to start, a running one resumes at
+    // once. It is opened (and warmed up with a moment of silence) in the
+    // background when the engine starts; only one audio thread uses it at
+    // a time.
+    AudioOutput out_;
+    bool out_failed_ = false;
+    std::thread warm_thread_;
+    std::thread audio_thread_;
+    std::atomic<bool> audio_stop_{false};
+    std::atomic<bool> audio_running_{false};
+    std::atomic<Micros> audio_clock_{0};
+    std::atomic<std::int64_t> audio_clock_wall_{0};  // steady_clock us when audio_clock_ was set
+    std::atomic<float> monitor_volume_{1.0f};
+    std::atomic<float> meters_[2] = {{0.f}, {0.f}};
+    std::atomic<bool> sound_ok_{true};
+    std::mutex error_mutex_;
+    std::string sound_error_;
 
     std::mutex frame_mutex_;
     PreviewFrame latest_;

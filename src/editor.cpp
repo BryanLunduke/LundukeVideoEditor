@@ -1,0 +1,460 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "editor.hpp"
+
+#include "engine/media.hpp"
+#include "engine/project_io.hpp"
+
+#include <glib/gstdio.h>
+#include <signal.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <ctime>
+#include <fstream>
+
+using namespace lve;
+
+namespace {
+
+std::string config_dir() {
+    const std::string d = std::string(g_get_user_config_dir()) + "/lunduke-video-editor";
+    g_mkdir_with_parents(d.c_str(), 0700);
+    return d;
+}
+
+std::string now_label() {
+    char buf[64];
+    std::time_t t = std::time(nullptr);
+    std::strftime(buf, sizeof buf, "%-I:%M %p", std::localtime(&t));
+    return buf;
+}
+
+}  // namespace
+
+Editor::Editor() {
+    char id[64];
+    std::snprintf(id, sizeof id, "%d-%ld", int(getpid()), long(std::time(nullptr)));
+    session_id_ = id;
+    analyzer.set_notify([this](const std::string &) { analyzed_.emit(); });
+    analyzed_.connect(sigc::mem_fun(*this, &Editor::on_analyzed));
+    reset();
+}
+
+Editor::~Editor() { analyzer.set_notify(nullptr); }
+
+void Editor::on_analyzed() { signal_media.emit(); }
+
+void Editor::notify_changed() {
+    signal_changed.emit();
+    signal_file.emit();
+}
+
+bool Editor::edit(const std::string &label, const std::function<bool(Project &)> &fn, const std::string &merge) {
+    if (dragging_)
+        return drag(fn);
+    Project before = project;
+    bool ok;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        ok = fn(project);
+        if (ok)
+            project.touch();
+    }
+    if (!ok) {
+        // Make sure a failed edit left nothing half done.
+        std::lock_guard<std::mutex> lock(mutex);
+        project = before;
+        return false;
+    }
+    const gint64 now = g_get_monotonic_time();
+    const bool merged = !merge.empty() && merge == merge_key_ && history.undo_size() == merge_size_ &&
+                        !history.can_redo() && now - merge_time_ < 2 * G_USEC_PER_SEC;
+    if (!merged)
+        history.checkpoint(before, label);
+    merge_key_ = merge;
+    merge_size_ = history.undo_size();
+    merge_time_ = now;
+    if (selected_ && !project.clip(selected_)) {
+        selected_ = 0;
+        signal_selection.emit();
+    }
+    notify_changed();
+    return true;
+}
+
+void Editor::begin_drag(const std::string &label) {
+    if (dragging_)
+        end_drag();
+    dragging_ = true;
+    drag_before_ = project;
+    drag_label_ = label;
+    drag_changed_ = false;
+}
+
+bool Editor::drag(const std::function<bool(Project &)> &fn) {
+    bool ok;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        ok = fn(project);
+        if (ok)
+            project.touch();
+    }
+    if (ok) {
+        drag_changed_ = true;
+        notify_changed();
+    }
+    return ok;
+}
+
+void Editor::end_drag() {
+    if (!dragging_)
+        return;
+    dragging_ = false;
+    if (drag_changed_)
+        history.checkpoint(drag_before_, drag_label_);
+    drag_changed_ = false;
+}
+
+void Editor::undo() {
+    if (dragging_)
+        end_drag();
+    bool ok;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        ok = history.undo(project);
+    }
+    if (!ok)
+        return;
+    if (selected_ && !project.clip(selected_))
+        selected_ = 0;
+    signal_selection.emit();
+    notify_changed();
+}
+
+void Editor::redo() {
+    if (dragging_)
+        end_drag();
+    bool ok;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        ok = history.redo(project);
+    }
+    if (!ok)
+        return;
+    if (selected_ && !project.clip(selected_))
+        selected_ = 0;
+    signal_selection.emit();
+    notify_changed();
+}
+
+void Editor::select(int clip_id) {
+    if (clip_id == selected_)
+        return;
+    selected_ = project.clip(clip_id) ? clip_id : 0;
+    signal_selection.emit();
+}
+
+void Editor::set_playhead(Micros t, bool from_preview) {
+    t = std::max<Micros>(0, t);
+    if (t == playhead_)
+        return;
+    playhead_ = t;
+    signal_playhead.emit(from_preview);
+}
+
+std::string Editor::display_name() const {
+    if (path_.empty())
+        return "Untitled";
+    gchar *b = g_path_get_basename(path_.c_str());
+    std::string s = b;
+    g_free(b);
+    return s;
+}
+
+void Editor::reset() {
+    remove_autosave();
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        project = Project();
+        project.add_track(TrackKind::Video, "Video 1");
+        project.add_track(TrackKind::Video, "Video 2");
+        project.add_track(TrackKind::Overlay, "Titles");
+        project.add_track(TrackKind::Audio, "Audio 1");
+        project.add_track(TrackKind::Audio, "Audio 2");
+        project.touch();
+    }
+    history.clear();
+    path_.clear();
+    selected_ = 0;
+    playhead_ = 0;
+    saved_revision_ = project.revision();
+    autosaved_revision_ = saved_revision_;
+    autosave_time_.clear();
+    signal_selection.emit();
+    signal_playhead.emit(false);
+    notify_changed();
+}
+
+bool Editor::load(const std::string &path, std::string *error, std::vector<std::string> *missing, bool remember) {
+    Project p;
+    if (!load_project(path, p, error, missing))
+        return false;
+    remove_autosave();
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        project = std::move(p);
+    }
+    history.clear();
+    path_ = path;
+    selected_ = 0;
+    playhead_ = 0;
+    saved_revision_ = project.revision();
+    autosaved_revision_ = saved_revision_;
+    autosave_time_.clear();
+    for (const auto &m : project.media)
+        if (g_file_test(m.path.c_str(), G_FILE_TEST_EXISTS))
+            analyzer.add(m);
+    if (remember)
+        add_recent(path);
+    signal_selection.emit();
+    signal_playhead.emit(false);
+    notify_changed();
+    return true;
+}
+
+void Editor::adopt_recovery(const std::string &original) {
+    path_ = original;
+    saved_revision_ = 0;  // dirty
+    autosaved_revision_ = 0;
+    signal_file.emit();
+}
+
+bool Editor::save(const std::string &path, std::string *error) {
+    Project copy;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        copy = project;
+    }
+    if (!save_project(copy, path, error))
+        return false;
+    // The old autosave belonged to the old name.
+    remove_autosave();
+    path_ = path;
+    saved_revision_ = copy.revision();
+    add_recent(path);
+    signal_file.emit();
+    return true;
+}
+
+bool Editor::import(const std::string &path, std::string *error) {
+    if (project.media_item(path)) {
+        return true;  // already in the bin
+    }
+    MediaItem m;
+    if (!probe_media(path, m, error))
+        return false;
+    edit("Import " + m.name, [&](Project &p) {
+        // The first video sets the project's size and rate, while the
+        // timeline is empty. Part of the same undo step.
+        bool first = m.type == MediaType::Video && m.width > 0 && p.duration() == 0;
+        for (const auto &x : p.media)
+            first &= x.type != MediaType::Video;
+        p.add_media(m);
+        if (first) {
+            p.width = std::clamp(m.width & ~1, 16, 8192);
+            p.height = std::clamp(m.height & ~1, 16, 8192);
+            if (m.fps > 1 && m.fps <= 120) {
+                AVRational r = av_d2q(m.fps, 1001000);
+                p.fps_num = r.num;
+                p.fps_den = r.den;
+            }
+        }
+        return true;
+    });
+    analyzer.add(m);
+    return true;
+}
+
+int Editor::place(const std::string &path, Micros t, int track_hint) {
+    const MediaItem *mi = project.media_item(path);
+    if (!mi)
+        return 0;
+    const MediaItem m = *mi;
+    int result = 0;
+    edit("Add " + m.name, [&](Project &p) {
+        const Micros len = m.type == MediaType::Image ? 5 * kSecond : m.duration;
+        if (len <= 0)
+            return false;
+        // Picture tracks to try: the hint first, then V1.., then a new one.
+        auto pick = [&](bool audio, Micros start, Micros dur, int hint) -> int {
+            if (hint) {
+                const Track *h = p.track(hint);
+                if (h && (h->kind == TrackKind::Audio) == audio && !h->locked && p.is_free(hint, start, dur))
+                    return hint;
+            }
+            for (const auto &tr : p.tracks)
+                if ((tr.kind == TrackKind::Audio) == audio && !tr.locked && p.is_free(tr.id, start, dur) &&
+                    (audio || tr.kind == TrackKind::Video || m.type == MediaType::Image))
+                    return tr.id;
+            const TrackKind kind = audio ? TrackKind::Audio : TrackKind::Video;
+            const int max = audio ? Project::kMaxAudioTracks : Project::kMaxVideoTracks;
+            if (p.count_tracks(kind) >= max)
+                return 0;
+            const int n = p.count_tracks(kind) + 1;
+            const int id = p.add_track(kind, std::string(audio ? "Audio " : "Video ") + std::to_string(n));
+            if (!audio) {
+                // New picture tracks go above the other video tracks, under titles.
+                Track tr = *p.track(id);
+                p.tracks.pop_back();
+                std::size_t pos = 0;
+                for (std::size_t i = 0; i < p.tracks.size(); ++i)
+                    if (p.tracks[i].kind == TrackKind::Video)
+                        pos = i + 1;
+                p.tracks.insert(p.tracks.begin() + std::ptrdiff_t(pos), tr);
+            }
+            return id;
+        };
+        Clip c;
+        c.kind = m.type == MediaType::Image ? ClipKind::Image : ClipKind::Media;
+        c.path = m.path;
+        c.name = m.name;
+        c.in = 0;
+        c.out = len;
+        c.start = t;
+        c.source_length = m.type == MediaType::Image ? 0 : m.duration;
+        if (m.type == MediaType::Image) {
+            // Big pictures fill the frame; small ones (logos) sit on top.
+            c.fit = m.width >= p.width / 2 || m.height >= p.height / 2;
+            if (!c.fit) {
+                c.xf.x = (p.width - m.width) / 2.0;
+                c.xf.y = (p.height - m.height) / 2.0;
+            }
+        }
+        int vid = 0, aid = 0;
+        if (m.has_video || m.type == MediaType::Image) {
+            const int tr = pick(false, t, len, track_hint);
+            if (!tr)
+                return false;
+            vid = p.add_clip(tr, c);
+            if (!vid)
+                return false;
+        }
+        if (m.has_audio && m.type != MediaType::Image) {
+            const Track *hint = p.track(track_hint);
+            const int tr = pick(true, t, len, hint && hint->kind == TrackKind::Audio && !vid ? track_hint : 0);
+            if (tr)
+                aid = p.add_clip(tr, c);
+        }
+        if (vid && aid)
+            p.link(vid, aid);
+        result = vid ? vid : aid;
+        return result != 0;
+    });
+    if (result)
+        select(result);
+    return result;
+}
+
+// ---------------------------------------------------------------- autosave
+
+std::string Editor::autosave_file() const { return cache_dir("autosave") + "/" + session_id_ + ".lve"; }
+
+bool Editor::autosave() {
+    if (!dirty() || project.revision() == autosaved_revision_)
+        return false;
+    Project copy;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        copy = project;
+    }
+    std::string err;
+    const std::string file = autosave_file();
+    if (!save_project(copy, file, &err)) {
+        std::fprintf(stderr, "lunduke-video-editor: autosave: %s\n", err.c_str());
+        return false;
+    }
+    std::ofstream info(file + ".info");
+    info << "pid " << getpid() << "\n" << "project " << path_ << "\n";
+    autosaved_revision_ = copy.revision();
+    autosave_time_ = now_label();
+    signal_file.emit();
+    return true;
+}
+
+void Editor::remove_autosave() {
+    const std::string file = autosave_file();
+    g_unlink(file.c_str());
+    g_unlink((file + ".info").c_str());
+    autosave_time_.clear();
+}
+
+std::vector<Editor::Recovery> Editor::find_recoveries() {
+    std::vector<Recovery> out;
+    const std::string dir = cache_dir("autosave");
+    GDir *d = g_dir_open(dir.c_str(), 0, nullptr);
+    if (!d)
+        return out;
+    while (const char *name = g_dir_read_name(d)) {
+        const std::string n = name;
+        if (n.size() < 5 || n.compare(n.size() - 5, 5, ".info") != 0)
+            continue;
+        const std::string info = dir + "/" + n;
+        std::ifstream in(info);
+        std::string key, line, project;
+        long pid = 0;
+        while (std::getline(in, line)) {
+            if (line.rfind("pid ", 0) == 0)
+                pid = std::atol(line.c_str() + 4);
+            else if (line.rfind("project ", 0) == 0)
+                project = line.substr(8);
+        }
+        // Still open in another window: not ours to recover.
+        if (pid > 0 && pid != getpid() && kill(pid_t(pid), 0) == 0)
+            continue;
+        Recovery r;
+        r.autosave = info.substr(0, info.size() - 5);
+        r.original = project;
+        if (!g_file_test(r.autosave.c_str(), G_FILE_TEST_EXISTS))
+            continue;
+        GStatBuf st;
+        if (g_stat(r.autosave.c_str(), &st) == 0) {
+            char buf[64];
+            std::strftime(buf, sizeof buf, "%b %-d, %-I:%M %p", std::localtime(&st.st_mtime));
+            r.when = buf;
+        }
+        out.push_back(r);
+    }
+    g_dir_close(d);
+    return out;
+}
+
+void Editor::discard_recovery(const Recovery &r) {
+    g_unlink(r.autosave.c_str());
+    g_unlink((r.autosave + ".info").c_str());
+}
+
+// ---------------------------------------------------------------- recent
+
+std::vector<std::string> Editor::recent() const {
+    std::vector<std::string> out;
+    std::ifstream in(config_dir() + "/recent");
+    std::string line;
+    while (std::getline(in, line))
+        if (!line.empty() && g_file_test(line.c_str(), G_FILE_TEST_EXISTS))
+            out.push_back(line);
+    return out;
+}
+
+void Editor::add_recent(const std::string &path) {
+    std::vector<std::string> list = recent();
+    list.erase(std::remove(list.begin(), list.end(), path), list.end());
+    list.insert(list.begin(), path);
+    if (list.size() > 10)
+        list.resize(10);
+    std::string text;
+    for (const auto &p : list)
+        text += p + "\n";
+    g_file_set_contents((config_dir() + "/recent").c_str(), text.c_str(), gssize(text.size()), nullptr);
+}

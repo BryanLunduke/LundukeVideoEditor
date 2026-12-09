@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+// The open project and everything around it that is not a widget: undo,
+// the selection, the playhead, the file name, autosave, recent files and
+// the background media analyzer. Widgets read it and change the project
+// only through edit(), so every change is undoable and announced once.
+
+#include "engine/analyzer.hpp"
+#include "engine/history.hpp"
+#include "engine/timeline.hpp"
+
+#include <glibmm.h>
+#include <sigc++/sigc++.h>
+
+#include <functional>
+#include <mutex>
+#include <string>
+#include <vector>
+
+class Editor {
+public:
+    Editor();
+    ~Editor();
+
+    lve::Project project;
+    // Held while the project changes; the preview threads copy under it.
+    std::mutex mutex;
+    lve::History history;
+    lve::Analyzer analyzer;
+
+    // Change the project. `fn` returns false if it did nothing; the undo
+    // step is then dropped. Returns what fn returned.
+    // With a merge key, quick repeats of the same edit (typing, spin buttons)
+    // share one undo step.
+    bool edit(const std::string &label, const std::function<bool(lve::Project &)> &fn,
+              const std::string &merge = "");
+    // A drag is one undo step: begin, many updates, end.
+    void begin_drag(const std::string &label);
+    bool drag(const std::function<bool(lve::Project &)> &fn);
+    void end_drag();
+    bool dragging() const { return dragging_; }
+    // A live change while a slider moves (one undo step per gesture is made
+    // by begin_drag/end_drag around it).
+    void undo();
+    void redo();
+
+    // Selection: one clip (its linked partner follows it).
+    int selected() const { return selected_; }
+    void select(int clip_id);
+    lve::Micros playhead() const { return playhead_; }
+    void set_playhead(lve::Micros t, bool from_preview = false);
+
+    // Files.
+    const std::string &path() const { return path_; }
+    std::string display_name() const;
+    bool dirty() const { return project.revision() != saved_revision_; }
+    bool load(const std::string &path, std::string *error, std::vector<std::string> *missing,
+              bool remember = true);
+    // After loading an autosave: the work belongs to `original` ("" =
+    // untitled) and is unsaved.
+    void adopt_recovery(const std::string &original);
+    bool save(const std::string &path, std::string *error);
+    void reset();  // a new, empty project
+    // Import a media file into the bin (and the analyzer). False with a reason.
+    bool import(const std::string &path, std::string *error);
+    // Put a bin item on the timeline at t. Returns the new (video) clip id.
+    int place(const std::string &path, lve::Micros t, int track_hint = 0);
+
+    // Autosave: a copy every minute while there are unsaved changes, so a
+    // crash loses at most a minute. Removed on a clean close.
+    bool autosave();
+    void remove_autosave();
+    std::string autosave_time() const { return autosave_time_; }
+    struct Recovery {
+        std::string autosave;  // the file to load
+        std::string original;  // the project it belonged to ("" = untitled)
+        std::string when;
+    };
+    static std::vector<Recovery> find_recoveries();
+    static void discard_recovery(const Recovery &r);
+
+    std::vector<std::string> recent() const;
+    void add_recent(const std::string &path);
+
+    // Signals (GUI thread).
+    sigc::signal<void()> signal_changed;    // project contents
+    sigc::signal<void()> signal_selection;  // selected clip
+    sigc::signal<void(bool)> signal_playhead;  // bool: set by the preview while playing
+    sigc::signal<void()> signal_file;       // path or dirty state
+    sigc::signal<void()> signal_media;      // analyzer results (thumbnails, proxies)
+
+    void notify_changed();
+
+private:
+    void on_analyzed();
+    std::string autosave_file() const;
+
+    int selected_ = 0;
+    lve::Micros playhead_ = 0;
+    std::string path_;
+    std::uint64_t saved_revision_ = 0;
+    std::uint64_t autosaved_revision_ = 0;
+    std::string autosave_time_;
+    std::string session_id_;
+    bool dragging_ = false;
+    std::string merge_key_;
+    std::size_t merge_size_ = 0;
+    gint64 merge_time_ = 0;
+    lve::Project drag_before_;
+    std::string drag_label_;
+    bool drag_changed_ = false;
+    Glib::Dispatcher analyzed_;
+};

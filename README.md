@@ -2,33 +2,29 @@
 
 Lunduke Video Editor is a simple, fast, non-linear video editor for LCOS, the Lunduke Computer Operating System.
 
-It is in the same family as Lunduke Paint and Lunduke Video: C++17, gtkmm-3 (GTK 3, X11 only, on the XLibre X server), Meson, and a Debian package. It does not use Qt. The engine will be FFmpeg's own libraries (libavformat, libavcodec, libavfilter, libswscale, libswresample) with our own timeline, which adds nothing to the LCOS image because those libraries are already on it.
+It is in the same family as Lunduke Paint and Lunduke Video: C++17, gtkmm-3 (GTK 3, X11 only, on the XLibre X server), Meson, and a Debian package. It does not use Qt. The engine is FFmpeg's own libraries (libavformat, libavcodec, libavfilter, libswscale, libswresample, libavdevice) with our own timeline, so it adds nothing to the LCOS image: those libraries are already on it.
 
-**Status: early development.** The window is the empty Layout A (Classic) frame: media on the left, preview in the middle, inspector on the right, timeline across the bottom. Nothing can be edited or saved yet. The plan, the layout choice and the mockups are in [docs/PROPOSAL.md](docs/PROPOSAL.md).
+**Status: v0.1 (in development, not released).** The window is Layout A (Classic): media on the left, preview in the middle, inspector on the right, timeline across the bottom. The plan and the mockups are in [docs/PROPOSAL.md](docs/PROPOSAL.md); the engine spike and its measurements are in [docs/SPIKE.md](docs/SPIKE.md).
 
-The engine spike (FFmpeg decode, one libavfilter graph for preview and export, pango-cairo overlays, live GL preview) and its measurements are in [docs/SPIKE.md](docs/SPIKE.md). To try it:
+## What v0.1 does
 
-```sh
-./build/lve-spike samples /tmp/lve --seconds 20      # generated media, no copyrighted clips
-./build/lunduke-video-editor --spike /tmp/lve --play
-./build/lve-spike export /tmp/lve /tmp/lve/out.mp4   # same graph, H.264 + AAC
-```
-
-Planned for v0.1:
-
-- a non-linear timeline with separate video, overlay and audio tracks; linked audio and video that can be unlinked and trimmed on their own; split, trim, ripple delete and snapping;
-- text and image overlays, edited on the preview;
-- a live preview of every change;
-- video and audio effects;
-- one-dialog export with presets (YouTube 1080p, Small/Web 720p, Open formats, Audio only).
+- **Projects:** `.lve` files (plain XML, media paths stored absolute and relative to the project), save and save as, recent files, autosave every minute, crash recovery at the next start, and undo/redo for every edit (300 steps).
+- **Media:** import from the dialog, by dragging files onto the window or the timeline, or with the `+` button; a media bin with thumbnails and search; Titles and Transitions tabs.
+- **Timeline:** video, overlay and audio tracks; move, trim, split (`S` or the razor tool), delete, ripple delete (`Shift+Delete`), snapping with a guide (`N` toggles, hold `Shift` to skip), zoom (`+`, `-`, `\` to fit), markers (`M`), In/Out points (`I`, `O`).
+- **Linked audio and video:** clips keep their sound linked; unlink, detach audio, or `Alt`-drag to trim one side on its own.
+- **Tracks:** mute, solo, lock, hide and volume per track; add and remove tracks.
+- **Preview:** scrub, frame step (`Left`/`Right`), `Space`, `J`/`K`/`L` shuttle, Full/Half/Quarter quality, level meters, monitor volume, fullscreen (`F11`), and proxies that are made in the background so Half and Quarter stay smooth.
+- **Overlays:** text (title and subtitle, font, size, colours, outline, shadow, box, accent bar, animate in/out, presets such as Lower third) and images, moved and resized right on the preview with snapping to the centre, the edges and the safe area.
+- **Effects:** Brightness/Contrast, Colour, Blur, Sharpen, Vignette, Black & White, Sepia, Crop and Fade in/out for video; Volume, Fade in/out, Equalizer and Noise reduction for audio; plus a crossfade between clips; each with enable, reset and a Before/After split in the preview.
+- **Export:** presets (YouTube 1080p, YouTube 4K, Small/Web 720p, Open formats AV1 + Opus, Archive, Audio only) or custom format, size, frame rate, quality, speed, audio bitrate and loudness normalization (-14 LUFS); whole project or In/Out; progress with time left; Cancel. The output is written to a temporary file and only replaces an existing file when the export finishes.
 
 License: GPL-3.0-or-later. Copyright 2026 Bryan Lunduke.
 
 ## Build
 
 ```sh
-sudo apt install meson ninja-build g++ pkg-config libgtkmm-3.0-dev libepoxy-dev \
-  libavformat-dev libavcodec-dev libavfilter-dev libavutil-dev libswscale-dev libswresample-dev
+sudo apt install meson ninja-build g++ pkg-config libgtkmm-3.0-dev libepoxy-dev libglib2.0-dev \
+  libavformat-dev libavcodec-dev libavfilter-dev libavutil-dev libswscale-dev libswresample-dev libavdevice-dev
 # If `c++` is clang and libstdc++ is not on its link line, use g++.
 CXX=g++ meson setup build --prefix=/usr
 meson compile -C build
@@ -41,7 +37,14 @@ meson test -C build
 ./build/lunduke-video-editor
 ./build/lunduke-video-editor --help
 ./build/lunduke-video-editor --version
+./build/lunduke-video-editor "My Video.lve"
+
+# Export without opening a window
+./build/lunduke-video-editor --list-presets
+./build/lunduke-video-editor --export out.mp4 --preset youtube-1080p "My Video.lve"
 ```
+
+The spike tools are still built for engine work: `build/lve-spike samples DIR` makes royalty-free test media, and `--bench FILE PROJECT.lve` runs the scripted preview benchmark.
 
 ## Debian package
 

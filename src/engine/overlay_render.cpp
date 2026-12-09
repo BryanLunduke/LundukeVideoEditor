@@ -58,59 +58,105 @@ FramePtr surface_to_frame(cairo_surface_t *s) {
     return f;
 }
 
-}  // namespace
-
 std::string text_markup(const TextStyle &style) {
-    gchar *title = g_markup_escape_text(style.text.c_str(), -1);
-    std::string m = std::string("<span weight=\"bold\">") + title + "</span>";
+    std::string first = style.text, rest;
+    const auto nl = style.text.find('\n');
+    if (nl != std::string::npos) {
+        first = style.text.substr(0, nl);
+        rest = style.text.substr(nl + 1);
+    }
+    gchar *title = g_markup_escape_text(first.c_str(), -1);
+    std::string m = std::string("<span weight=\"") + (style.bold ? "bold" : "normal") + "\">" + title + "</span>";
     g_free(title);
-    if (!style.subtitle.empty()) {
-        gchar *sub = g_markup_escape_text(style.subtitle.c_str(), -1);
-        m += std::string("\n<span size=\"68%\" foreground=\"#dfe6ee\">") + sub + "</span>";
+    if (!rest.empty()) {
+        gchar *sub = g_markup_escape_text(rest.c_str(), -1);
+        m += std::string("\n<span size=\"68%\" weight=\"normal\">") + sub + "</span>";
         g_free(sub);
     }
     return m;
 }
 
-FramePtr render_text(const TextStyle &style, double scale) {
-    // Measure first.
+struct Geometry {
+    PangoFontDescription *desc = nullptr;
+    std::string markup;
+    int tw = 0, th = 0;
+    double pad = 0, bar = 0, outline = 0, shadow = 0;
+    int w = 2, h = 2;
+};
+
+void setup_layout(PangoLayout *layout, const TextStyle &style, const Geometry &g) {
+    pango_layout_set_font_description(layout, g.desc);
+    pango_layout_set_markup(layout, g.markup.c_str(), -1);
+    pango_layout_set_alignment(layout, style.align == 1   ? PANGO_ALIGN_CENTER
+                                       : style.align == 2 ? PANGO_ALIGN_RIGHT
+                                                          : PANGO_ALIGN_LEFT);
+}
+
+Geometry measure(const TextStyle &style, double scale) {
+    Geometry g;
+    g.desc = pango_font_description_from_string(style.font.empty() ? "Sans" : style.font.c_str());
+    pango_font_description_set_size(g.desc, std::max(1, int(std::lround(style.size * scale * PANGO_SCALE))));
+    pango_font_description_set_style(g.desc, style.italic ? PANGO_STYLE_ITALIC : PANGO_STYLE_NORMAL);
+    g.markup = style.text.empty() ? std::string(" ") : text_markup(style);
     cairo_surface_t *probe = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
     cairo_t *pcr = cairo_create(probe);
     PangoLayout *layout = pango_cairo_create_layout(pcr);
-    PangoFontDescription *desc = pango_font_description_from_string(style.font.c_str());
-    const int size = pango_font_description_get_size(desc);
-    pango_font_description_set_size(desc, std::max(1, int(std::lround(size * scale))));
-    pango_layout_set_font_description(layout, desc);
-    const std::string markup = text_markup(style);
-    pango_layout_set_markup(layout, markup.c_str(), -1);
-    int tw = 0, th = 0;
-    pango_layout_get_pixel_size(layout, &tw, &th);
+    setup_layout(layout, style, g);
+    pango_layout_get_pixel_size(layout, &g.tw, &g.th);
+    g_object_unref(layout);
+    cairo_destroy(pcr);
+    cairo_surface_destroy(probe);
+    g.pad = style.box ? style.padding * scale : 0;
+    g.bar = style.box && style.accent ? std::max(2.0, 8 * scale) : 0.0;
+    g.outline = style.outline_width * scale;
+    g.shadow = style.shadow ? std::max(1.0, 2 * scale) : 0;
+    const double extra = std::ceil(g.outline + g.shadow) + 2;
+    g.w = std::max(2, int(std::ceil(g.tw + 2 * g.pad + g.bar + 2 * extra)));
+    g.h = std::max(2, int(std::ceil(g.th + 2 * g.pad + 2 * extra)));
+    return g;
+}
 
-    const double pad = style.padding * scale;
-    const double bar = style.accent ? std::max(2.0, 8 * scale) : 0.0;
-    const int w = std::max(2, int(std::ceil(tw + 2 * pad + bar)) + 4);
-    const int h = std::max(2, int(std::ceil(th + 2 * pad)) + 4);
+}  // namespace
 
-    cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+void text_size(const TextStyle &style, double scale, int &w, int &h) {
+    Geometry g = measure(style, scale);
+    w = g.w;
+    h = g.h;
+    pango_font_description_free(g.desc);
+}
+
+FramePtr render_text(const TextStyle &style, double scale) {
+    Geometry g = measure(style, scale);
+    cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, g.w, g.h);
     cairo_t *cr = cairo_create(s);
     if (style.box) {
-        rounded(cr, 0, 0, w, h, std::max(2.0, 6 * scale));
+        rounded(cr, 0, 0, g.w, g.h, std::max(2.0, 6 * scale));
         set_argb(cr, style.box_color);
         cairo_fill(cr);
-    }
-    if (style.accent) {
-        cairo_rectangle(cr, 0, 0, bar, h);
-        set_argb(cr, style.accent);
-        cairo_fill(cr);
+        if (style.accent) {
+            cairo_rectangle(cr, 0, 0, g.bar, g.h);
+            set_argb(cr, style.accent);
+            cairo_fill(cr);
+        }
     }
     PangoLayout *draw = pango_cairo_create_layout(cr);
-    pango_layout_set_font_description(draw, desc);
-    pango_layout_set_markup(draw, markup.c_str(), -1);
-    // Soft shadow, then the text.
-    cairo_move_to(cr, bar + pad + 2 * scale, pad + 2 * scale);
-    cairo_set_source_rgba(cr, 0, 0, 0, 0.6);
-    pango_cairo_show_layout(cr, draw);
-    cairo_move_to(cr, bar + pad, pad);
+    setup_layout(draw, style, g);
+    const double extra = std::ceil(g.outline + g.shadow) + 2;
+    const double x = g.bar + g.pad + extra, y = g.pad + extra;
+    if (style.shadow) {
+        cairo_move_to(cr, x + g.shadow, y + g.shadow);
+        cairo_set_source_rgba(cr, 0, 0, 0, 0.6);
+        pango_cairo_show_layout(cr, draw);
+    }
+    if (g.outline > 0.05) {
+        cairo_move_to(cr, x, y);
+        pango_cairo_layout_path(cr, draw);
+        set_argb(cr, style.outline);
+        cairo_set_line_width(cr, 2 * g.outline);
+        cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+        cairo_stroke(cr);
+    }
+    cairo_move_to(cr, x, y);
     set_argb(cr, style.color);
     pango_cairo_show_layout(cr, draw);
 
@@ -118,33 +164,7 @@ FramePtr render_text(const TextStyle &style, double scale) {
     g_object_unref(draw);
     cairo_destroy(cr);
     cairo_surface_destroy(s);
-    g_object_unref(layout);
-    pango_font_description_free(desc);
-    cairo_destroy(pcr);
-    cairo_surface_destroy(probe);
-    return f;
-}
-
-FramePtr render_image(const std::string &png_path, double scale) {
-    cairo_surface_t *img = cairo_image_surface_create_from_png(png_path.c_str());
-    if (cairo_surface_status(img) != CAIRO_STATUS_SUCCESS) {
-        cairo_surface_destroy(img);
-        throw AvError("cannot read image " + png_path);
-    }
-    const int iw = cairo_image_surface_get_width(img);
-    const int ih = cairo_image_surface_get_height(img);
-    const int w = std::max(1, int(std::lround(iw * scale)));
-    const int h = std::max(1, int(std::lround(ih * scale)));
-    cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
-    cairo_t *cr = cairo_create(s);
-    cairo_scale(cr, double(w) / iw, double(h) / ih);
-    cairo_set_source_surface(cr, img, 0, 0);
-    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_GOOD);
-    cairo_paint(cr);
-    FramePtr f = surface_to_frame(s);
-    cairo_destroy(cr);
-    cairo_surface_destroy(s);
-    cairo_surface_destroy(img);
+    pango_font_description_free(g.desc);
     return f;
 }
 

@@ -4,31 +4,42 @@
 // Turns the picture tracks at a moment in time into one frame.
 //
 // Each segment of the timeline (a stretch where the same clips are visible)
-// is compiled into one libavfilter graph: a buffer source per layer, scale and
-// opacity per layer, an overlay chain bottom to top, and a format filter at the
-// end. The preview and the export build the graph with the same code; only the
-// scale (Full = 1.0, Half = 0.5) and the output pixel format differ.
+// is compiled into one libavfilter graph: a buffer source per layer; crop,
+// scale and the clip's effects per layer; an alpha plane per layer whose
+// opacity changes (fades, crossfades); an overlay chain bottom to top; and a
+// format filter at the end. The preview and the export build the graph with
+// the same code; only the scale (Full 1.0, Half 0.5, Quarter 0.25, or the
+// export size) and the output pixel format differ.
+//
+// Opacity and text animation change every frame without a new graph: the
+// alpha plane is a separate input, and the overlay position is a command.
 
 #include "av.hpp"
+#include "effects.hpp"
 #include "media.hpp"
 #include "timeline.hpp"
 
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
 namespace lve {
 
 struct CompositorOptions {
-    double scale = 1.0;                        // 1.0 Full / export, 0.5 Half
+    double scale = 1.0;                          // output size / project size
     AVPixelFormat out_format = AV_PIX_FMT_RGBA;  // RGBA preview, YUV420P export
-    bool use_proxies = false;                  // read <name>.proxy.mp4 when present
-    int decoder_threads = 0;                   // 0 = FFmpeg picks
+    // Proxy file for a media path, or "" for none. Used when set.
+    std::function<std::string(const std::string &)> proxy_for;
+    int decoder_threads = 0;  // 0 = FFmpeg picks
     // Decoders for clips more than this far from the frame being rendered
     // are closed, and their memory returned. Reopening costs a seek.
     Micros keep_window = 3 * kSecond;
+    bool effects = true;  // false: the "before" side of Before / After
+    bool fast_scaling = false;  // bilinear instead of bicubic (preview)
 };
 
 struct RenderTimes {
@@ -37,6 +48,15 @@ struct RenderTimes {
     double build_ms = 0;  // non-zero when this frame compiled a new graph
 };
 
+// Where a layer lands in the output, before rotation.
+struct Placement {
+    int w = 2, h = 2, x = 0, y = 0;
+};
+
+// Size and position of a media or image layer. sw x sh is the source size
+// (after crop), sar its pixel aspect.
+Placement place_picture(const Project &p, const Clip &c, int sw, int sh, AVRational sar, double scale, bool media);
+
 class Compositor {
 public:
     Compositor(const Project &project, CompositorOptions options);
@@ -44,7 +64,8 @@ public:
     Compositor(const Compositor &) = delete;
     Compositor &operator=(const Compositor &) = delete;
 
-    // The composited picture at timeline time t. Never null.
+    // The composited picture at timeline time t. Never null, never throws
+    // for a missing or broken file (that layer is left out).
     FramePtr render(Micros t);
 
     int width() const { return cw_; }
@@ -52,17 +73,32 @@ public:
     const RenderTimes &last_times() const { return times_; }
     int graphs_built() const { return graphs_built_; }
     std::size_t open_decoders() const { return sources_.size(); }
+    // Paths that could not be read.
+    const std::set<std::string> &offline() const { return offline_paths_; }
     // The filter graph text for the segment at t (for logs and tests).
     std::string describe(Micros t);
 
-    // Proxy file for a media path (sample.mp4 -> sample.proxy.mp4).
-    static std::string proxy_path(const std::string &path);
-
 private:
+    struct LayerInput {
+        int clip = 0;  // 0 = black background
+        bool outgoing = false;
+        bool still = false;
+        AVFilterContext *src = nullptr;
+        AVFilterContext *alpha = nullptr;  // gray plane input, media layers with changing opacity
+        int w = 0, h = 0;                  // declared input size
+        AVPixelFormat fmt = AV_PIX_FMT_NONE;
+        int aw = 0, ah = 0;  // alpha plane size
+        std::string overlay;  // filter instance name, "" for the base
+        int x = 0, y = 0;     // overlay position without animation
+        int sent_x = INT32_MIN, sent_y = INT32_MIN;
+        int alpha_value = -1;
+        FramePtr alpha_frame;
+        int still_alpha = -1;
+        FramePtr still_scaled;
+    };
     struct Graph {
         AVFilterGraph *graph = nullptr;
-        std::vector<AVFilterContext *> inputs;  // one per layer, plus bg if used
-        std::vector<int> input_clip;            // clip id per input; 0 = black bg
+        std::vector<LayerInput> inputs;
         AVFilterContext *sink = nullptr;
         std::int64_t pts = 0;
         std::string key;
@@ -70,26 +106,25 @@ private:
         ~Graph() { avfilter_graph_free(&graph); }
     };
 
-    struct Input {
-        int clip = 0;  // 0 = black background
-        int w = 0, h = 0;
-        AVPixelFormat fmt = AV_PIX_FMT_NONE;
-        AVRational sar{1, 1};
-    };
-
-    Graph *graph_for(Micros t, const std::vector<Layer> &layers);
+    Graph *graph_for(const std::vector<Layer> &layers);
     std::unique_ptr<Graph> build(const std::vector<Layer> &layers, const std::string &key);
     VideoSource &source(const Clip &clip);
     const AVFrame *still(const Clip &clip);
+    std::vector<Layer> usable(const std::vector<Layer> &layers);
     void evict(Micros t);
+    FramePtr conform(const AVFrame *f, int w, int h, AVPixelFormat fmt);
 
     const Project &project_;
     CompositorOptions opt_;
     int cw_ = 0, ch_ = 0;
     std::map<int, std::unique_ptr<VideoSource>> sources_;
-    std::map<int, std::pair<std::uint64_t, FramePtr>> stills_;  // clip -> (revision, frame)
-    std::list<std::unique_ptr<Graph>> graphs_;                   // most recent first
+    std::map<int, std::pair<std::string, FramePtr>> stills_;  // clip -> (content key, frame)
+    std::map<std::string, std::pair<int, int>> image_sizes_;
+    std::set<int> offline_clips_;
+    std::set<std::string> offline_paths_;
+    std::list<std::unique_ptr<Graph>> graphs_;  // most recent first
     FramePtr black_;
+    SwsContext *conform_sws_ = nullptr;
     RenderTimes times_;
     int graphs_built_ = 0;
 };

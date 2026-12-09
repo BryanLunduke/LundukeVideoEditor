@@ -4,13 +4,19 @@ lunduke-video-editor \- edit videos on a timeline
 .SH SYNOPSIS
 .B lunduke-video-editor
 [\fIOPTION\fR]... [\fIPROJECT.lve\fR]
+.br
+.B lunduke-video-editor
+.B \-\-export
+.I OUT
+[\fB\-\-preset\fR \fIID\fR]
+.I PROJECT.lve
 .SH DESCRIPTION
 .B lunduke-video-editor
 is a simple, fast non-linear video editor for the XLibre desktop.
-It uses GTK 3 and FFmpeg's libraries, and it does not use Qt.
-.PP
-This is an early development build. It opens an empty window and does not
-edit or save projects yet.
+Video, overlay and audio tracks are edited on one timeline; linked audio
+and video can be unlinked and trimmed on their own; text and image
+overlays are placed on the preview; effects show up live. It uses GTK 3
+and FFmpeg's libraries, and it does not use Qt.
 .SH OPTIONS
 .TP
 .BR \-h ", " \-\-help
@@ -19,12 +25,54 @@ Show a short help text and exit.
 .B \-\-version
 Print the version and exit.
 .TP
+.BI \-\-export " OUT"
+Export the project to
+.I OUT
+without opening a window, then exit. The file is written under a hidden
+temporary name and renamed when complete.
+.TP
+.BI \-\-preset " ID"
+The export preset:
+.BR youtube-1080p " (default), " youtube-4k ", " small-720p ", " open-av1 ", " archive ", " audio-only .
+.TP
+.B \-\-list-presets
+List the export presets and exit.
+.TP
+.BI \-\-quality " Q"
+Start the preview at
+.BR full ", " half " (default) or " quarter
+quality.
+.TP
+.B \-\-no-recovery
+Do not offer to recover autosaved work at start.
+.TP
+.BI \-\-bench " FILE"
+Run the scripted preview benchmark on the project, write the results to
+.IR FILE ,
+and quit (development).
+.TP
 .B \-\-
 End of options.
+.SH KEYS
+Space play/pause; J, K, L shuttle; Left/Right one frame; S split; Delete
+delete; Shift+Delete ripple delete; I/O in and out; M marker; T add text;
+Ctrl+Z undo; Shift+Ctrl+Z redo; Ctrl+L link or unlink; F11 fullscreen.
+Help \(-> Keyboard Shortcuts lists them all.
 .SH FILES
 .TP
 .I *.lve
-Lunduke Video Editor project files (planned).
+Project files (XML). Media is referenced by absolute and relative path.
+.TP
+.I ~/.cache/lunduke-video-editor/
+Waveform peaks, thumbnails, proxies and autosaves. Safe to delete while the
+editor is closed.
+.TP
+.I ~/.config/lunduke-video-editor/recent
+Recently opened projects.
+.SH ENVIRONMENT
+.TP
+.B LVE_CACHE_DIR
+Use another cache directory.
 .SH AUTHOR
 Bryan Lunduke.
 .SH LICENSE
