@@ -112,9 +112,14 @@ void Editor::end_drag() {
     if (!dragging_)
         return;
     dragging_ = false;
-    if (drag_changed_)
+    const bool changed = drag_changed_;
+    if (changed)
         history.checkpoint(drag_before_, drag_label_);
     drag_changed_ = false;
+    // The undo step only exists now, after the last update of the drag:
+    // tell the window so Undo is enabled right away.
+    if (changed)
+        signal_file.emit();
 }
 
 void Editor::undo() {

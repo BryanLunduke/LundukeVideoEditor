@@ -122,7 +122,10 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     });
 
     // Wiring.
-    editor_.signal_file.connect([this] { update_title(); });
+    editor_.signal_file.connect([this] {
+        update_title();
+        update_actions();  // undo/redo after a drag ends
+    });
     editor_.signal_changed.connect([this] { update_actions(); });
     editor_.signal_selection.connect([this] { update_actions(); });
     editor_.signal_playhead.connect([this](bool) { timeline_->ensure_visible(editor_.playhead()); });
