@@ -169,7 +169,10 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
     back_->signal_clicked().connect([this] { step(-1); });
     fwd_->signal_clicked().connect([this] { step(1); });
     play_->signal_clicked().connect([this] { toggle_play(); });
-    bar_.set_center_widget(*mid);
+    // Centred in the free space, without forcing equal sides (which made
+    // the panel's minimum width much larger than its contents).
+    mid->set_halign(Gtk::ALIGN_CENTER);
+    bar_.pack_start(*mid, Gtk::PACK_EXPAND_WIDGET);
     speed_.get_style_context()->add_class("dim");
     mid->pack_start(speed_, Gtk::PACK_SHRINK);
 
@@ -187,7 +190,7 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
     volume_.set_range(0, 100);
     volume_.set_value(100);
     volume_.set_draw_value(false);
-    volume_.set_size_request(70, -1);
+    volume_.set_size_request(56, -1);
     volume_.get_style_context()->add_class("slim");
     volume_.set_tooltip_text("Monitor volume (not saved, not exported)");
     volume_.signal_value_changed().connect([this] { engine_->set_monitor_volume(volume_.get_value() / 100.0); });

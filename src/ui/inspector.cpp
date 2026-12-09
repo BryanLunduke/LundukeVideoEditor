@@ -38,7 +38,7 @@ Gtk::Label *row_label(const std::string &t) {
 
 Gtk::ScrolledWindow *scroller(Gtk::Widget &child) {
     auto *sc = Gtk::manage(new Gtk::ScrolledWindow());
-    sc->set_policy(Gtk::POLICY_NEVER, Gtk::POLICY_AUTOMATIC);
+    sc->set_policy(Gtk::POLICY_EXTERNAL, Gtk::POLICY_AUTOMATIC);
     sc->add(child);
     return sc;
 }
@@ -100,7 +100,7 @@ Gtk::SpinButton *Inspector::spin(double lo, double hi, double step, int digits) 
     auto adj = Gtk::Adjustment::create(lo, lo, hi, step, step * 10, 0);
     auto *s = Gtk::manage(new Gtk::SpinButton(adj, step, digits));
     s->set_numeric(true);
-    s->set_width_chars(5);
+    s->set_width_chars(4);
     return s;
 }
 
@@ -187,6 +187,7 @@ void Inspector::build_clip_tab() {
     clip_head_.pack_start(name_, Gtk::PACK_SHRINK);
     clip_info_.set_xalign(0);
     clip_info_.set_line_wrap(true);
+    clip_info_.set_max_width_chars(34);
     clip_info_.get_style_context()->add_class("dim-label");
     clip_head_.pack_start(clip_info_, Gtk::PACK_SHRINK);
     clip_times_.set_xalign(0);
@@ -262,6 +263,7 @@ void Inspector::build_clip_tab() {
     link_row_.pack_start(*li, Gtk::PACK_SHRINK);
     link_note_.set_xalign(0);
     link_note_.set_line_wrap(true);
+    link_note_.set_max_width_chars(16);
     link_note_.get_style_context()->add_class("dim-label");
     link_row_.pack_start(link_note_, Gtk::PACK_EXPAND_WIDGET);
     link_btn_ = glyph::button("unlink", "Linked video and audio move and trim together (Ctrl+L)", "Unlink", "ghost");
@@ -322,6 +324,7 @@ void Inspector::build_clip_tab() {
     tb.pack_start(*srow, Gtk::PACK_SHRINK);
     start_note_.set_xalign(0);
     start_note_.set_line_wrap(true);
+    start_note_.set_max_width_chars(30);
     start_note_.get_style_context()->add_class("dim-label");
     tb.pack_start(start_note_, Gtk::PACK_SHRINK);
     clip_box_.pack_start(start_card_, Gtk::PACK_SHRINK);
@@ -333,6 +336,7 @@ void Inspector::build_text_tab() {
     text_box_.set_border_width(10);
     text_empty_.set_text("Select a title on the timeline, or add one from Titles in the media bin.");
     text_empty_.set_line_wrap(true);
+    text_empty_.set_max_width_chars(30);
     text_empty_.get_style_context()->add_class("dim-label");
     text_box_.pack_start(text_empty_, Gtk::PACK_SHRINK);
 
@@ -916,6 +920,7 @@ void Inspector::sync_effects() {
         auto *l = new Gtk::Label("No effects yet. Click one above to add it.");
         l->set_xalign(0);
         l->set_line_wrap(true);
+        l->set_max_width_chars(30);
         l->get_style_context()->add_class("dim-label");
         fx_list_.pack_start(*l, Gtk::PACK_SHRINK);
     }

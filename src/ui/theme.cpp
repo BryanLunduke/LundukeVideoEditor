@@ -55,7 +55,7 @@ spinbutton entry { border: none; background: transparent; }
 entry:focus, spinbutton:focus-within, spinbutton:focus { border-color: @lve_accent; box-shadow: 0 0 0 2px alpha(@lve_accent, 0.25); }
 entry:disabled, spinbutton:disabled { background-color: #20242a; color: alpha(@lve_dim, 0.6); }
 entry placeholder, entry.search placeholder { color: alpha(@lve_dim, 0.8); }
-spinbutton button { border: none; background: transparent; color: @lve_dim; box-shadow: none; }
+spinbutton button { border: none; background: transparent; color: @lve_dim; box-shadow: none; min-width: 14px; padding: 0 3px; }
 spinbutton button:hover { color: @lve_text; background-color: @lve_hover; }
 textview text selection, entry selection { background-color: #2a8a3a; color: #fff; }
 
@@ -170,10 +170,10 @@ button.lve-track-button:checked { background-color: alpha(#39ff14, 0.14); color:
 .transport label { color: #e7ebf0; }
 .transport .tbtn { color: #d8dde3; }
 .transport .seg { background-color: #23282e; border-color: #0b0d10; }
-.transport .seg button { color: #aab3bd; padding: 2px 9px; }
+.transport .seg button { color: #aab3bd; padding: 2px 7px; }
 .transport .seg button:checked { background-color: #3b434c; color: #fff; }
-.tcode { font-family: Monospace; font-size: 15pt; font-weight: bold; color: #f1f4f7; }
-.tcode-dim { font-family: Monospace; font-size: 10pt; color: #7d8894; }
+.tcode { font-family: Monospace; font-size: 14pt; font-weight: bold; color: #f1f4f7; }
+.tcode-dim { font-family: Monospace; font-size: 9pt; color: #7d8894; }
 button.playbtn { background-color: @lve_accent; background-image: none; border: 1px solid #1f8a33; border-radius: 22px; padding: 6px;
   min-width: 30px; min-height: 30px; box-shadow: 0 2px 6px rgba(0,0,0,0.45); color: #ffffff; }
 button.playbtn:hover { background-color: #36c24e; }

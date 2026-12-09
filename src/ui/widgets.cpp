@@ -147,7 +147,7 @@ Gtk::Label *dim_text(const std::string &text, bool wrap) {
     l->get_style_context()->add_class("dim");
     if (wrap) {
         l->set_line_wrap(true);
-        l->set_max_width_chars(40);
+        l->set_max_width_chars(30);
     }
     return l;
 }
