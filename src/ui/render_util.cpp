@@ -95,6 +95,10 @@ Glib::RefPtr<Gdk::Pixbuf> title_preview(const std::string &name, int width) {
     if (it != cache.end())
         return it->second;
     Project p;
+    // A half-size frame, so the text in a small tile is readable (a 36 px
+    // caption in 1080p would be two pixels tall at tile size).
+    p.width = 1280;
+    p.height = 720;
     const int tr = p.add_track(TrackKind::Overlay, "Titles");
     Clip c = title_preset(name, p, 0);
     p.add_clip(tr, c);
