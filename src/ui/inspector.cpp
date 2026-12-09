@@ -3,6 +3,9 @@
 
 #include "../engine/effects.hpp"
 #include "../engine/overlay_render.hpp"
+#include "glyphs.hpp"
+#include "render_util.hpp"
+#include "theme.hpp"
 #include "ui_util.hpp"
 
 #include <algorithm>
@@ -29,22 +32,60 @@ std::uint32_t from_rgba(const Gdk::RGBA &c) {
 Gtk::Label *row_label(const std::string &t) {
     auto *l = Gtk::manage(new Gtk::Label(t));
     l->set_xalign(0);
+    l->get_style_context()->add_class("dim-label");
     return l;
 }
 
+Gtk::ScrolledWindow *scroller(Gtk::Widget &child) {
+    auto *sc = Gtk::manage(new Gtk::ScrolledWindow());
+    sc->set_policy(Gtk::POLICY_NEVER, Gtk::POLICY_AUTOMATIC);
+    sc->add(child);
+    return sc;
+}
+
 const char *kAnimNames[] = {"None", "Fade", "Slide up"};
+constexpr int kThumbW = 84;
+
+// Text colours offered as swatches (ARGB). LCOS green first.
+const std::uint32_t kSwatches[] = {0xff39ff14, 0xff2fb344, 0xffffffff, 0xfff5d76e,
+                                   0xffff5c4f, 0xff5ab0ff, 0xff111418, 0xffb388ff};
 
 }  // namespace
 
-Inspector::Inspector(Editor &editor) : editor_(editor) {
+Inspector::Inspector(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8), editor_(editor) {
     get_style_context()->add_class("lve-inspector");
     set_size_request(300, -1);
+    tabs_.add_item("clip", "Clip", "Size, position, sound and how the clip starts");
+    text_tab_ = tabs_.add_item("text", "Text", "The title's words, look and animation");
+    tabs_.add_item("effects", "Effects", "Colour, blur and sound effects for this clip");
+    tabs_.set_active("clip");
+    tabs_.set_margin_start(10);
+    tabs_.set_margin_end(10);
+    tabs_.set_margin_top(8);
+    tabs_.signal_changed.connect([this](const std::string &id) { stack_.set_visible_child(id); });
+    pack_start(tabs_, Gtk::PACK_SHRINK);
+    stack_.set_transition_type(theme::animations() ? Gtk::STACK_TRANSITION_TYPE_CROSSFADE
+                                                   : Gtk::STACK_TRANSITION_TYPE_NONE);
+    stack_.set_transition_duration(120);
+    pack_start(stack_, Gtk::PACK_EXPAND_WIDGET);
     build_clip_tab();
     build_text_tab();
     build_effects_tab();
     editor_.signal_selection.connect([this] { sync(); });
     editor_.signal_changed.connect([this] { sync(); });
+    editor_.signal_playhead.connect([this](bool) {
+        if (stack_.get_visible_child_name() == "effects")
+            sync_gallery();
+    });
+    stack_.property_visible_child_name().signal_changed().connect([this] { sync_gallery(); });
     sync();
+}
+
+void Inspector::show_page(const std::string &id) {
+    if (id == "text" && text_tab_ && !text_tab_->get_visible())
+        return;
+    tabs_.set_active(id);
+    stack_.set_visible_child(id);
 }
 
 Gtk::SpinButton *Inspector::spin(double lo, double hi, double step, int digits) {
@@ -94,12 +135,35 @@ void Inspector::bind_drag(Gtk::Range &r, const std::string &label) {
 
 void Inspector::build_clip_tab() {
     clip_box_.set_border_width(10);
-    clip_empty_.set_text("Select a clip on the timeline.");
-    clip_empty_.get_style_context()->add_class("dim-label");
+
+    // Empty state.
+    clip_empty_.set_valign(Gtk::ALIGN_CENTER);
+    clip_empty_.set_margin_top(40);
+    clip_empty_.get_style_context()->add_class("empty-state");
+    auto *ei = Gtk::manage(new glyph::Icon("select", 32));
+    ei->set_color(0.6, 0.65, 0.72);
+    clip_empty_.pack_start(*ei, Gtk::PACK_SHRINK);
+    auto *eh = Gtk::manage(new Gtk::Label("Nothing selected"));
+    eh->get_style_context()->add_class("h2");
+    clip_empty_.pack_start(*eh, Gtk::PACK_SHRINK);
+    auto *ed = dim_text("Click a clip on the timeline to change its size, sound and how it starts.", true);
+    ed->set_justify(Gtk::JUSTIFY_CENTER);
+    ed->set_max_width_chars(28);
+    clip_empty_.pack_start(*ed, Gtk::PACK_SHRINK);
     clip_box_.pack_start(clip_empty_, Gtk::PACK_SHRINK);
 
-    clip_title_.set_xalign(0);
-    clip_box_.pack_start(clip_title_, Gtk::PACK_SHRINK);
+    // Header: kind, name, facts.
+    auto *hrow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8));
+    kind_icon_ = Gtk::manage(new glyph::Icon("film", 18));
+    hrow->pack_start(*kind_icon_, Gtk::PACK_SHRINK);
+    clip_kind_.set_xalign(0);
+    clip_kind_.get_style_context()->add_class("cap");
+    hrow->pack_start(clip_kind_, Gtk::PACK_EXPAND_WIDGET);
+    clip_head_.pack_start(*hrow, Gtk::PACK_SHRINK);
+    name_.get_style_context()->add_class("name-entry");
+    name_.set_can_focus(true);
+    name_.property_has_frame() = false;
+    name_.set_tooltip_text("Clip name (shown on the timeline)");
     name_.signal_activate().connect([this] {
         const std::string n = name_.get_text();
         change("Rename clip", [n](Project &, Clip &c) { c.name = n; });
@@ -112,31 +176,34 @@ void Inspector::build_clip_tab() {
         }
         return false;
     });
-    clip_box_.pack_start(name_, Gtk::PACK_SHRINK);
+    clip_head_.pack_start(name_, Gtk::PACK_SHRINK);
     clip_info_.set_xalign(0);
     clip_info_.set_line_wrap(true);
     clip_info_.get_style_context()->add_class("dim-label");
-    clip_box_.pack_start(clip_info_, Gtk::PACK_SHRINK);
+    clip_head_.pack_start(clip_info_, Gtk::PACK_SHRINK);
     clip_times_.set_xalign(0);
-    clip_box_.pack_start(clip_times_, Gtk::PACK_SHRINK);
+    clip_times_.get_style_context()->add_class("num");
+    clip_head_.pack_start(clip_times_, Gtk::PACK_SHRINK);
+    clip_box_.pack_start(clip_head_, Gtk::PACK_SHRINK);
 
-    // Picture.
-    picture_box_.pack_start(*heading("Position"), Gtk::PACK_SHRINK);
-    picture_box_.pack_start(fit_, Gtk::PACK_SHRINK);
-    fit_.signal_toggled().connect([this] {
-        const bool on = fit_.get_active();
-        change(on ? "Fit to frame" : "Free placement", [on](Project &p, Clip &c) {
+    // Size and position.
+    auto &sb = size_card_.body();
+    fit_seg_.add_item("fit", "Fill the frame", "Scale the picture to fill the video frame");
+    fit_seg_.add_item("custom", "Custom", "Place and size it yourself (or drag it on the preview)");
+    fit_seg_.signal_changed.connect([this](const std::string &id) {
+        const bool on = id == "fit";
+        change(on ? "Fit to frame" : "Free placement", [on](Project &, Clip &c) {
             if (c.fit && !on) {
                 c.xf.x = 0;
                 c.xf.y = 0;
                 c.xf.scale = 1;
             }
             c.fit = on;
-            (void)p;
         });
     });
-    xf_grid_.set_row_spacing(4);
-    xf_grid_.set_column_spacing(6);
+    sb.pack_start(fit_seg_, Gtk::PACK_SHRINK);
+    xf_grid_.set_row_spacing(6);
+    xf_grid_.set_column_spacing(8);
     x_ = spin(-8000, 8000, 1, 0);
     y_ = spin(-8000, 8000, 1, 0);
     scale_ = spin(1, 800, 1, 0);
@@ -145,11 +212,11 @@ void Inspector::build_clip_tab() {
     xf_grid_.attach(*x_, 1, 0);
     xf_grid_.attach(*row_label("Y"), 2, 0);
     xf_grid_.attach(*y_, 3, 0);
-    xf_grid_.attach(*row_label("Scale %"), 0, 1);
+    xf_grid_.attach(*row_label("Size %"), 0, 1);
     xf_grid_.attach(*scale_, 1, 1);
-    xf_grid_.attach(*row_label("Rotate \u00b0"), 2, 1);
+    xf_grid_.attach(*row_label("Turn \u00b0"), 2, 1);
     xf_grid_.attach(*rot_, 3, 1);
-    picture_box_.pack_start(xf_grid_, Gtk::PACK_SHRINK);
+    sb.pack_start(xf_grid_, Gtk::PACK_SHRINK);
     x_->signal_value_changed().connect([this] {
         const double v = x_->get_value();
         change("Move", [v](Project &, Clip &c) { c.xf.x = v; });
@@ -166,96 +233,113 @@ void Inspector::build_clip_tab() {
         const double v = rot_->get_value();
         change("Rotate", [v](Project &, Clip &c) { c.xf.rotation = v; });
     });
-    picture_box_.pack_start(*row_label("Opacity"), Gtk::PACK_SHRINK);
-    opacity_.set_range(0, 100);
-    opacity_.set_increments(1, 10);
-    opacity_.set_digits(0);
-    opacity_.set_value_pos(Gtk::POS_RIGHT);
-    bind_drag(opacity_, "Opacity");
-    opacity_.signal_value_changed().connect([this] {
-        const double v = opacity_.get_value() / 100.0;
+    bind_drag(opacity_.scale(), "Opacity");
+    opacity_.adjustment()->signal_value_changed().connect([this] {
+        const double v = opacity_.value() / 100.0;
         change("Opacity", [v](Project &, Clip &c) { c.xf.opacity = v; });
     });
-    picture_box_.pack_start(opacity_, Gtk::PACK_SHRINK);
-    clip_box_.pack_start(picture_box_, Gtk::PACK_SHRINK);
+    sb.pack_start(opacity_, Gtk::PACK_SHRINK);
+    clip_box_.pack_start(size_card_, Gtk::PACK_SHRINK);
 
-    // Audio.
-    audio_box_.pack_start(*heading("Audio"), Gtk::PACK_SHRINK);
-    audio_box_.pack_start(*row_label("Volume %"), Gtk::PACK_SHRINK);
-    volume_.set_range(0, 200);
-    volume_.set_increments(1, 10);
-    volume_.set_digits(0);
-    volume_.set_value_pos(Gtk::POS_RIGHT);
-    volume_.add_mark(100, Gtk::POS_BOTTOM, "");
-    bind_drag(volume_, "Clip volume");
-    volume_.signal_value_changed().connect([this] {
-        const double v = volume_.get_value() / 100.0;
+    // Sound.
+    auto &ab = sound_card_.body();
+    volume_.add_mark(100);
+    bind_drag(volume_.scale(), "Clip volume");
+    volume_.adjustment()->signal_value_changed().connect([this] {
+        const double v = volume_.value() / 100.0;
         change("Clip volume", [v](Project &, Clip &c) { c.volume = v; });
     });
-    audio_box_.pack_start(volume_, Gtk::PACK_SHRINK);
-    clip_box_.pack_start(audio_box_, Gtk::PACK_SHRINK);
-
-    auto *edit_heading = heading("Edit");
-    edit_heading->set_name("edit-heading");
-    clip_box_.pack_start(*edit_heading, Gtk::PACK_SHRINK);
-    linked_.set_data("heading", edit_heading);
-    linked_.set_tooltip_text("Linked video and audio move and trim together (Ctrl+L)");
-    linked_.signal_toggled().connect([this] {
-        if (syncing_)
-            return;
+    ab.pack_start(volume_, Gtk::PACK_SHRINK);
+    auto *li = Gtk::manage(new glyph::Icon("link", 14));
+    link_row_.pack_start(*li, Gtk::PACK_SHRINK);
+    link_note_.set_xalign(0);
+    link_note_.set_line_wrap(true);
+    link_note_.get_style_context()->add_class("dim-label");
+    link_row_.pack_start(link_note_, Gtk::PACK_EXPAND_WIDGET);
+    link_btn_ = glyph::button("unlink", "Linked video and audio move and trim together (Ctrl+L)", "Unlink", "ghost");
+    link_btn_->signal_clicked().connect([this] {
         const int id = editor_.selected();
-        const bool on = linked_.get_active();
+        const Clip *c = editor_.project.clip(id);
+        if (!c)
+            return;
+        const bool on = c->link == 0;
         editor_.edit(on ? "Link" : "Unlink", [id, on](Project &p) {
-            const Clip *c = p.clip(id);
-            if (!c || !p.editable(id))
+            const Clip *cl = p.clip(id);
+            if (!cl || !p.editable(id))
                 return false;
             if (on)
-                return c->pair && p.clip(c->pair) && p.link(id, c->pair);
-            if (!c->link)
+                return cl->pair && p.clip(cl->pair) && p.link(id, cl->pair);
+            if (!cl->link)
                 return false;
             p.unlink(id);
             return true;
         });
     });
-    clip_box_.pack_start(linked_, Gtk::PACK_SHRINK);
-    auto *xrow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
-    xrow->pack_start(*row_label("Crossfade in (s)"), Gtk::PACK_EXPAND_WIDGET);
+    link_row_.pack_start(*link_btn_, Gtk::PACK_SHRINK);
+    ab.pack_start(link_row_, Gtk::PACK_SHRINK);
+    clip_box_.pack_start(sound_card_, Gtk::PACK_SHRINK);
+
+    // How the clip starts.
+    auto &tb = start_card_.body();
+    auto *srow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
+    start_type_.append("cut", "Cut");
+    for (int i = 0; i < kTransitionTypes; ++i)
+        start_type_.append(transition_key(TransitionType(i)), transition_name(TransitionType(i)));
+    start_type_.set_tooltip_text("How this clip takes over from the clip right before it");
+    start_type_.signal_changed().connect([this] {
+        if (syncing_)
+            return;
+        const std::string k = start_type_.get_active_id();
+        const int id = editor_.selected();
+        if (k == "cut") {
+            editor_.edit("Remove transition", [id](Project &p) { return p.editable(id) && p.set_transition(id, 0) >= 0; });
+            return;
+        }
+        TransitionType t;
+        if (transition_from_key(k, t))
+            signal_transition.emit(t);
+    });
+    srow->pack_start(start_type_, Gtk::PACK_EXPAND_WIDGET);
     xfade_ = spin(0, 10, 0.1, 1);
-    xfade_->set_tooltip_text("Dissolve from the clip right before this one");
+    xfade_->set_tooltip_text("Length of the transition in seconds");
     xfade_->signal_value_changed().connect([this] {
         if (syncing_)
             return;
         const int id = editor_.selected();
         const Micros len = Micros(std::lround(xfade_->get_value() * kSecond));
-        editor_.edit("Crossfade", [id, len](Project &p) { return p.editable(id) && p.set_transition(id, len) >= 0; });
+        editor_.edit("Transition length", [id, len](Project &p) { return p.editable(id) && p.set_transition(id, len) >= 0; });
     });
-    xrow->pack_start(*xfade_, Gtk::PACK_SHRINK);
-    clip_box_.pack_start(*xrow, Gtk::PACK_SHRINK);
+    srow->pack_start(*xfade_, Gtk::PACK_SHRINK);
+    srow->pack_start(*row_label("s"), Gtk::PACK_SHRINK);
+    tb.pack_start(*srow, Gtk::PACK_SHRINK);
+    start_note_.set_xalign(0);
+    start_note_.set_line_wrap(true);
+    start_note_.get_style_context()->add_class("dim-label");
+    tb.pack_start(start_note_, Gtk::PACK_SHRINK);
+    clip_box_.pack_start(start_card_, Gtk::PACK_SHRINK);
 
-    auto *sc = Gtk::manage(new Gtk::ScrolledWindow());
-    sc->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
-    sc->add(clip_box_);
-    append_page(*sc, "Clip");
+    stack_.add(*scroller(clip_box_), "clip");
 }
 
 void Inspector::build_text_tab() {
     text_box_.set_border_width(10);
-    text_empty_.set_text("Select a text clip, or add one from Titles.");
+    text_empty_.set_text("Select a title on the timeline, or add one from Titles in the media bin.");
     text_empty_.set_line_wrap(true);
     text_empty_.get_style_context()->add_class("dim-label");
     text_box_.pack_start(text_empty_, Gtk::PACK_SHRINK);
 
     auto &tc = text_controls_;
-    tc.pack_start(*heading("Text"), Gtk::PACK_SHRINK);
+    // Words.
+    auto *words = Gtk::manage(new Card("Words"));
     auto *tf = Gtk::manage(new Gtk::Frame());
+    tf->get_style_context()->add_class("text-frame");
     text_.set_wrap_mode(Gtk::WRAP_WORD_CHAR);
     text_.set_size_request(-1, 64);
-    text_.set_border_width(4);
+    text_.set_border_width(6);
     tf->add(text_);
-    tc.pack_start(*tf, Gtk::PACK_SHRINK);
-    auto *hint = row_label("First line: title. Next lines: subtitle.");
-    hint->get_style_context()->add_class("dim-label");
-    tc.pack_start(*hint, Gtk::PACK_SHRINK);
+    words->body().pack_start(*tf, Gtk::PACK_SHRINK);
+    words->body().pack_start(*dim_text("First line is the title, next lines the subtitle. Tip: double-click the title on the preview to type there.", true),
+                             Gtk::PACK_SHRINK);
     text_.get_buffer()->signal_changed().connect([this] {
         const std::string t = text_.get_buffer()->get_text();
         change("Edit text", [t](Project &, Clip &c) {
@@ -266,10 +350,63 @@ void Inspector::build_text_tab() {
                 c.name = "Text";
         });
     });
+    tc.pack_start(*words, Gtk::PACK_SHRINK);
 
-    tc.pack_start(*heading("Font"), Gtk::PACK_SHRINK);
+    // Look presets and colour swatches.
+    auto *look = Gtk::manage(new Card("Look"));
+    auto *lf = Gtk::manage(new Gtk::FlowBox());
+    lf->set_selection_mode(Gtk::SELECTION_NONE);
+    lf->set_max_children_per_line(3);
+    lf->set_min_children_per_line(3);
+    lf->set_homogeneous(true);
+    lf->set_column_spacing(6);
+    lf->set_row_spacing(6);
+    for (const auto &lk : ui::title_looks()) {
+        auto *b = Gtk::manage(new Gtk::Button(lk.name));
+        b->get_style_context()->add_class("preset-chip");
+        auto apply = lk.apply;
+        const std::string n = lk.name;
+        b->signal_clicked().connect([this, apply, n] { change("Look: " + n, [apply](Project &, Clip &c) { apply(c.text); }, false); });
+        lf->add(*b);
+    }
+    look->body().pack_start(*lf, Gtk::PACK_SHRINK);
+    look->body().pack_start(*cap_label("TEXT COLOUR"), Gtk::PACK_SHRINK);
+    auto *sw = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
+    for (std::uint32_t argb : kSwatches) {
+        auto *b = Gtk::manage(new Gtk::Button());
+        b->get_style_context()->add_class("swatch");
+        b->set_size_request(22, 22);
+        auto *da = Gtk::manage(new Gtk::DrawingArea());
+        da->set_size_request(18, 18);
+        da->signal_draw().connect([argb](const Cairo::RefPtr<Cairo::Context> &cr) {
+            cr->arc(9, 9, 8, 0, 2 * M_PI);
+            cr->set_source_rgb(((argb >> 16) & 255) / 255.0, ((argb >> 8) & 255) / 255.0, (argb & 255) / 255.0);
+            cr->fill_preserve();
+            cr->set_source_rgba(1, 1, 1, 0.3);
+            cr->set_line_width(1);
+            cr->stroke();
+            return true;
+        });
+        b->add(*da);
+        char tip[32];
+        std::snprintf(tip, sizeof tip, "#%06x", unsigned(argb & 0xffffff));
+        b->set_tooltip_text(argb == 0xff39ff14 ? "LCOS green" : argb == 0xff2fb344 ? "LCOS green (soft)" : tip);
+        b->signal_clicked().connect([this, argb] { change("Text colour", [argb](Project &, Clip &c) { c.text.color = argb; }); });
+        sw->pack_start(*b, Gtk::PACK_SHRINK);
+    }
+    color_.set_use_alpha(true);
+    color_.set_tooltip_text("Any colour");
+    sw->pack_end(color_, Gtk::PACK_SHRINK);
+    look->body().pack_start(*sw, Gtk::PACK_SHRINK);
+    color_.signal_color_set().connect([this] {
+        const auto v = from_rgba(color_.get_rgba());
+        change("Text colour", [v](Project &, Clip &c) { c.text.color = v; });
+    });
+    tc.pack_start(*look, Gtk::PACK_SHRINK);
+
+    // Font.
+    auto *fontc = Gtk::manage(new Card("Font"));
     {
-        // Families on this system, the common ones first.
         std::vector<Glib::RefPtr<Pango::FontFamily>> fams = Gtk::Label().get_pango_context()->list_families();
         std::set<std::string> have;
         for (auto &f : fams)
@@ -286,17 +423,20 @@ void Inspector::build_text_tab() {
         if (!f.empty())
             change("Font", [f](Project &, Clip &c) { c.text.font = f; });
     });
-    tc.pack_start(font_, Gtk::PACK_SHRINK);
-    auto *frow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
+    fontc->body().pack_start(font_, Gtk::PACK_SHRINK);
+    auto *frow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
     size_ = spin(8, 400, 1, 0);
+    size_->set_tooltip_text("Text size");
     size_->signal_value_changed().connect([this] {
         const double v = size_->get_value();
         change("Text size", [v](Project &, Clip &c) { c.text.size = v; });
     });
     bold_.set_label("B");
     bold_.set_tooltip_text("Bold");
+    bold_.get_style_context()->add_class("tbtn");
     italic_.set_label("I");
     italic_.set_tooltip_text("Italic");
+    italic_.get_style_context()->add_class("tbtn");
     bold_.signal_toggled().connect([this] {
         const bool v = bold_.get_active();
         change("Bold", [v](Project &, Clip &c) { c.text.bold = v; });
@@ -305,46 +445,42 @@ void Inspector::build_text_tab() {
         const bool v = italic_.get_active();
         change("Italic", [v](Project &, Clip &c) { c.text.italic = v; });
     });
-    align_.append("0", "Left");
-    align_.append("1", "Centre");
-    align_.append("2", "Right");
-    align_.signal_changed().connect([this] {
-        const int v = std::atoi(align_.get_active_id().c_str());
+    align_.add_item("0", "Left", "Align left");
+    align_.add_item("1", "Centre", "Centre");
+    align_.add_item("2", "Right", "Align right");
+    align_.signal_changed.connect([this](const std::string &id) {
+        const int v = std::atoi(id.c_str());
         change("Align text", [v](Project &, Clip &c) { c.text.align = v; });
     });
     frow->pack_start(*size_, Gtk::PACK_SHRINK);
     frow->pack_start(bold_, Gtk::PACK_SHRINK);
     frow->pack_start(italic_, Gtk::PACK_SHRINK);
-    frow->pack_start(align_, Gtk::PACK_EXPAND_WIDGET);
-    tc.pack_start(*frow, Gtk::PACK_SHRINK);
+    frow->pack_end(align_, Gtk::PACK_SHRINK);
+    fontc->body().pack_start(*frow, Gtk::PACK_SHRINK);
+    tc.pack_start(*fontc, Gtk::PACK_SHRINK);
 
-    tc.pack_start(*heading("Style"), Gtk::PACK_SHRINK);
+    // Fine style (collapsed: the looks cover most needs).
+    auto *style = Gtk::manage(new Card("Outline, box and bar", true));
     auto *g = Gtk::manage(new Gtk::Grid());
-    g->set_row_spacing(4);
-    g->set_column_spacing(6);
-    color_.set_use_alpha(true);
+    g->set_row_spacing(6);
+    g->set_column_spacing(8);
     outline_.set_use_alpha(true);
     box_color_.set_use_alpha(true);
     accent_.set_use_alpha(false);
     outline_w_ = spin(0, 40, 0.5, 1);
     pad_ = spin(0, 200, 1, 0);
-    g->attach(*row_label("Colour"), 0, 0);
-    g->attach(color_, 1, 0);
-    g->attach(*row_label("Outline"), 0, 1);
-    g->attach(outline_, 1, 1);
-    g->attach(*outline_w_, 2, 1);
-    g->attach(shadow_, 0, 2, 3, 1);
-    g->attach(box_, 0, 3);
-    g->attach(box_color_, 1, 3);
-    g->attach(accent_on_, 0, 4);
-    g->attach(accent_, 1, 4);
-    g->attach(*row_label("Padding"), 0, 5);
-    g->attach(*pad_, 1, 5);
-    tc.pack_start(*g, Gtk::PACK_SHRINK);
-    color_.signal_color_set().connect([this] {
-        const auto v = from_rgba(color_.get_rgba());
-        change("Text colour", [v](Project &, Clip &c) { c.text.color = v; });
-    });
+    g->attach(*row_label("Outline"), 0, 0);
+    g->attach(outline_, 1, 0);
+    g->attach(*outline_w_, 2, 0);
+    g->attach(shadow_, 0, 1, 3, 1);
+    g->attach(box_, 0, 2);
+    g->attach(box_color_, 1, 2);
+    g->attach(accent_on_, 0, 3);
+    g->attach(accent_, 1, 3);
+    g->attach(*row_label("Padding"), 0, 4);
+    g->attach(*pad_, 1, 4);
+    style->body().pack_start(*g, Gtk::PACK_SHRINK);
+    style->set_expanded(false);
     outline_.signal_color_set().connect([this] {
         const auto v = from_rgba(outline_.get_rgba());
         change("Outline colour", [v](Project &, Clip &c) {
@@ -385,9 +521,11 @@ void Inspector::build_text_tab() {
         const int v = int(pad_->get_value());
         change("Padding", [v](Project &, Clip &c) { c.text.padding = v; });
     });
+    tc.pack_start(*style, Gtk::PACK_SHRINK);
 
-    tc.pack_start(*heading("Position"), Gtk::PACK_SHRINK);
-    position_.append("custom", "Custom (drag on the preview)");
+    // Position.
+    auto *pos = Gtk::manage(new Card("Position"));
+    position_.append("custom", "Where I dragged it");
     position_.append("lower", "Lower third");
     position_.append("centre", "Centre");
     position_.append("top", "Top");
@@ -417,8 +555,8 @@ void Inspector::build_text_tab() {
             c.xf.y = std::round(c.xf.y);
         });
     });
-    tc.pack_start(position_, Gtk::PACK_SHRINK);
-    auto *prow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
+    pos->body().pack_start(position_, Gtk::PACK_SHRINK);
+    auto *prow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
     tx_ = spin(-8000, 8000, 1, 0);
     ty_ = spin(-8000, 8000, 1, 0);
     prow->pack_start(*row_label("X"), Gtk::PACK_SHRINK);
@@ -433,10 +571,12 @@ void Inspector::build_text_tab() {
         const double v = ty_->get_value();
         change("Move text", [v](Project &, Clip &c) { c.xf.y = v; });
     });
-    tc.pack_start(*prow, Gtk::PACK_SHRINK);
+    pos->body().pack_start(*prow, Gtk::PACK_SHRINK);
+    tc.pack_start(*pos, Gtk::PACK_SHRINK);
 
-    tc.pack_start(*heading("Animate"), Gtk::PACK_SHRINK);
-    auto *arow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
+    // Animate.
+    auto *anim = Gtk::manage(new Card("Animate"));
+    auto *arow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
     for (int i = 0; i < 3; ++i) {
         anim_in_.append(std::to_string(i), kAnimNames[i]);
         anim_out_.append(std::to_string(i), kAnimNames[i]);
@@ -453,32 +593,37 @@ void Inspector::build_text_tab() {
     arow->pack_start(anim_in_, Gtk::PACK_EXPAND_WIDGET);
     arow->pack_start(*row_label("Out"), Gtk::PACK_SHRINK);
     arow->pack_start(anim_out_, Gtk::PACK_EXPAND_WIDGET);
-    tc.pack_start(*arow, Gtk::PACK_SHRINK);
+    anim->body().pack_start(*arow, Gtk::PACK_SHRINK);
+    tc.pack_start(*anim, Gtk::PACK_SHRINK);
 
     text_box_.pack_start(text_controls_, Gtk::PACK_SHRINK);
-    auto *sc = Gtk::manage(new Gtk::ScrolledWindow());
-    sc->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
-    sc->add(text_box_);
-    append_page(*sc, "Text");
+    stack_.add(*scroller(text_box_), "text");
 }
 
 void Inspector::build_effects_tab() {
     fx_box_.set_border_width(10);
-    fx_title_.set_xalign(0);
-    fx_title_.set_line_wrap(true);
-    fx_box_.pack_start(fx_title_, Gtk::PACK_SHRINK);
     auto *row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
-    fx_add_.set_label("Add effect \u25be");
-    fx_add_.set_popup(fx_menu_);
-    row->pack_start(fx_add_, Gtk::PACK_SHRINK);
-    compare_.set_tooltip_text("Show the picture without effects on the left half of the preview");
-    compare_.signal_toggled().connect([this] { signal_compare.emit(compare_.get_active()); });
-    row->pack_end(compare_, Gtk::PACK_SHRINK);
+    fx_title_.set_xalign(0);
+    fx_title_.set_ellipsize(Pango::ELLIPSIZE_END);
+    fx_title_.get_style_context()->add_class("h2");
+    row->pack_start(fx_title_, Gtk::PACK_EXPAND_WIDGET);
+    compare_ = glyph::toggle("compare", "Before / After: show the picture without effects on the left of the preview",
+                             "Before / After", "tbtn");
+    compare_->signal_toggled().connect([this] { signal_compare.emit(compare_->get_active()); });
+    row->pack_end(*compare_, Gtk::PACK_SHRINK);
     fx_box_.pack_start(*row, Gtk::PACK_SHRINK);
-    fx_scroll_.set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
-    fx_scroll_.add(fx_list_);
-    fx_box_.pack_start(fx_scroll_, Gtk::PACK_EXPAND_WIDGET);
-    append_page(fx_box_, "Effects");
+    fx_box_.pack_start(*cap_label("ADD AN EFFECT"), Gtk::PACK_SHRINK);
+    gallery_.set_selection_mode(Gtk::SELECTION_NONE);
+    gallery_.set_homogeneous(true);
+    gallery_.set_min_children_per_line(3);
+    gallery_.set_max_children_per_line(3);
+    gallery_.set_row_spacing(8);
+    gallery_.set_column_spacing(6);
+    gallery_.get_style_context()->add_class("fx-gallery");
+    fx_box_.pack_start(gallery_, Gtk::PACK_SHRINK);
+    fx_box_.pack_start(*cap_label("ON THIS CLIP"), Gtk::PACK_SHRINK);
+    fx_box_.pack_start(fx_list_, Gtk::PACK_SHRINK);
+    stack_.add(*scroller(fx_box_), "effects");
 }
 
 void Inspector::add_effect(const std::string &type) {
@@ -511,16 +656,19 @@ void Inspector::sync() {
     const bool any = c != nullptr;
     const bool locked = t && t->locked;
     clip_empty_.set_visible(!any);
-    for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{&clip_title_, &name_, &clip_info_, &clip_times_, &picture_box_,
-                                                               &audio_box_, &linked_})
+    for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{&clip_head_, &size_card_, &sound_card_, &start_card_})
         w->set_visible(any);
-    xfade_->get_parent()->set_visible(any);
-    static_cast<Gtk::Widget *>(linked_.get_data("heading"))->set_visible(any);
     if (any) {
         const bool audio = t->kind == TrackKind::Audio;
-        const char *kind = c->kind == ClipKind::Text ? "Text" : c->kind == ClipKind::Image ? "Image" : audio ? "Audio" : "Video";
-        clip_title_.set_markup(std::string("<b>") + kind + " clip</b>  \u00b7  " + Glib::Markup::escape_text(t->name) +
-                               (locked ? "  (locked)" : ""));
+        const char *kind = c->kind == ClipKind::Text    ? "TITLE"
+                           : c->kind == ClipKind::Image ? "PICTURE"
+                           : audio                      ? "AUDIO"
+                                                        : "VIDEO";
+        kind_icon_->set(c->kind == ClipKind::Text    ? "title"
+                        : c->kind == ClipKind::Image ? "image"
+                        : audio                      ? "music"
+                                                     : "film");
+        clip_kind_.set_text(std::string(kind) + "  \u00b7  " + t->name + (locked ? "  \u00b7  locked" : ""));
         if (name_.get_text() != c->name && !name_.has_focus())
             name_.set_text(c->name);
         std::string info;
@@ -528,42 +676,60 @@ void Inspector::sync() {
             if (m->width)
                 info += std::to_string(m->width) + "\u00d7" + std::to_string(m->height);
             if (m->fps > 0)
-                info += "  \u00b7  " + Glib::ustring::format(std::fixed, std::setprecision(2), m->fps) + " fps";
+                info += (info.empty() ? "" : "  \u00b7  ") + Glib::ustring::format(std::fixed, std::setprecision(2), m->fps) + " fps";
             if (!m->codecs.empty())
-                info += "  \u00b7  " + m->codecs;
+                info += (info.empty() ? "" : "  \u00b7  ") + m->codecs;
             if (!Glib::file_test(c->path, Glib::FILE_TEST_EXISTS))
-                info += "\nOffline: " + c->path;
+                info += "\nMedia offline: " + c->path;
         } else if (!c->path.empty() && !Glib::file_test(c->path, Glib::FILE_TEST_EXISTS)) {
-            info = "Offline: " + c->path;
+            info = "Media offline: " + c->path;
         }
         clip_info_.set_text(info);
         clip_info_.set_visible(!info.empty());
         const double fps = p.fps();
-        clip_times_.set_text("Start " + format_time(c->start, fps) + "   Length " + format_time(c->duration(), fps));
-        picture_box_.set_visible(!audio);
-        audio_box_.set_visible(audio);
-        fit_.set_visible(c->kind != ClipKind::Text);
-        fit_.set_active(c->fit && c->kind != ClipKind::Text);
-        xf_grid_.set_sensitive(!c->fit || c->kind == ClipKind::Text);
+        clip_times_.set_text("Starts " + format_time(c->start, fps) + "   \u00b7   Length " + format_time(c->duration(), fps));
+
+        size_card_.set_visible(!audio);
+        const bool text = c->kind == ClipKind::Text;
+        fit_seg_.set_visible(!text);
+        fit_seg_.set_active(c->fit && !text ? "fit" : "custom");
+        xf_grid_.set_visible(!c->fit || text);
         x_->set_value(c->xf.x);
         y_->set_value(c->xf.y);
         scale_->set_value(c->xf.scale * 100);
         rot_->set_value(c->xf.rotation);
         opacity_.set_value(c->xf.opacity * 100);
+
+        // Sound: audio clips, and video clips' linked audio is its own clip.
+        sound_card_.set_visible(audio);
         volume_.set_value(c->volume * 100);
-        linked_.set_active(c->link != 0);
-        linked_.set_sensitive(c->link != 0 || (c->pair && p.clip(c->pair)));
+        const bool can_link = c->link != 0 || (c->pair && p.clip(c->pair));
+        link_row_.set_visible(c->kind == ClipKind::Media && can_link);
+        link_note_.set_text(c->link ? "Moves and trims with its video" : "Not linked: moves on its own");
+        glyph::set_button_glyph(*link_btn_, c->link ? "unlink" : "link");
+        for (auto *ch : static_cast<Gtk::Box *>(link_btn_->get_child())->get_children())
+            if (auto *l = dynamic_cast<Gtk::Label *>(ch))
+                l->set_text(c->link ? "Unlink" : "Link");
+        if (!audio && c->link) {
+            // A linked video: show its audio's volume here too.
+            sound_card_.set_visible(false);
+        }
+
         const Clip *prev = p.previous_adjacent(id);
-        xfade_->set_sensitive(prev != nullptr && !locked);
+        start_card_.set_sensitive(prev != nullptr && !locked);
+        start_type_.set_active_id(c->transition > 0 && prev ? transition_key(c->transition_type) : "cut");
         xfade_->set_value(double(c->transition) / kSecond);
-        clip_box_.set_sensitive(true);
-        for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{&name_, &picture_box_, &audio_box_, &linked_})
+        xfade_->set_sensitive(c->transition > 0);
+        start_note_.set_text(prev ? "From \u201c" + prev->name + "\u201d"
+                                  : "Put this clip right after another one to use a transition.");
+        for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{&name_, &size_card_, &sound_card_})
             w->set_sensitive(!locked);
-        linked_.set_sensitive(!locked && (c->link != 0 || (c->pair && p.clip(c->pair))));
-        linked_.set_visible(c->kind == ClipKind::Media);
     }
 
     const bool text = c && c->kind == ClipKind::Text;
+    text_tab_->set_visible(text);
+    if (!text && stack_.get_visible_child_name() == "text")
+        show_page("clip");
     text_empty_.set_visible(!text);
     text_controls_.set_visible(text);
     if (text) {
@@ -578,7 +744,7 @@ void Inspector::sync() {
         size_->set_value(s.size);
         bold_.set_active(s.bold);
         italic_.set_active(s.italic);
-        align_.set_active_id(std::to_string(std::clamp(s.align, 0, 2)));
+        align_.set_active(std::to_string(std::clamp(s.align, 0, 2)));
         color_.set_rgba(to_rgba(s.color));
         outline_.set_rgba(to_rgba(s.outline));
         outline_w_->set_value(s.outline_width);
@@ -598,6 +764,110 @@ void Inspector::sync() {
     shown_clip_ = id;
     sync_effects();
     syncing_ = false;
+    sync_gallery();
+}
+
+void Inspector::sync_gallery() {
+    // The gallery: one tile per effect that suits the clip. Picture effects
+    // get a preview of the clip at the playhead, rendered a tile at a time
+    // while idle and only while the Effects tab is showing.
+    const int id = editor_.selected();
+    const Project &p = editor_.project;
+    const Clip *c = p.clip(id);
+    const Track *t = c ? p.track_of(id) : nullptr;
+    const bool audio = t && t->kind == TrackKind::Audio;
+    std::string sig = std::to_string(id) + (audio ? "A" : "V");
+    if (c)
+        for (const auto &e : c->effects)
+            sig += "|" + e.type;
+    if (sig != gallery_sig_) {
+        gallery_sig_ = sig;
+        for (auto *w : gallery_.get_children())
+            gallery_.remove(*w);
+        thumbs_.clear();
+        if (c) {
+            for (const auto &info : effect_catalog()) {
+                if (info.audio != audio)
+                    continue;
+                auto *ev = Gtk::manage(new Gtk::Button());
+                ev->get_style_context()->add_class("fx-tile");
+                ev->set_relief(Gtk::RELIEF_NONE);
+                auto *box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 3));
+                Gtk::Image *img = nullptr;
+                if (!audio) {
+                    img = Gtk::manage(new Gtk::Image());
+                    img->set_size_request(kThumbW, kThumbW * 9 / 16);
+                    box->pack_start(*img, Gtk::PACK_SHRINK);
+                } else {
+                    box->pack_start(*Gtk::manage(new glyph::Icon("speaker", 18)), Gtk::PACK_SHRINK);
+                }
+                auto *l = Gtk::manage(new Gtk::Label(info.name));
+                l->set_ellipsize(Pango::ELLIPSIZE_END);
+                l->set_max_width_chars(10);
+                l->get_style_context()->add_class("tile-name");
+                box->pack_start(*l, Gtk::PACK_SHRINK);
+                ev->add(*box);
+                const bool have = c->effect(info.type) != nullptr;
+                ev->set_sensitive(!have && !(t && t->locked));
+                ev->set_tooltip_text(have ? info.name + " is already on this clip" : "Add " + info.name);
+                const std::string type = info.type;
+                ev->signal_clicked().connect([this, type] {
+                    Glib::signal_idle().connect_once([this, type] { add_effect(type); });
+                });
+                gallery_.add(*ev);
+                if (img)
+                    thumbs_.push_back({info.type, img});
+            }
+        }
+        gallery_.show_all();
+        thumb_next_ = 0;
+    }
+    if (!c || audio || stack_.get_visible_child_name() != "effects")
+        return;
+    thumb_next_ = 0;
+    if (!thumb_idle_.connected())
+        thumb_idle_ = Glib::signal_idle().connect(sigc::mem_fun(*this, &Inspector::render_next_thumb), Glib::PRIORITY_LOW);
+}
+
+bool Inspector::render_next_thumb() {
+    const int id = editor_.selected();
+    const Project &p = editor_.project;
+    const Clip *c = p.clip(id);
+    if (!c || thumb_next_ >= thumbs_.size() || stack_.get_visible_child_name() != "effects")
+        return false;
+    const Thumb &th = thumbs_[thumb_next_++];
+    // A frame of this clip alone, at the playhead if it is over the clip.
+    const Micros t = std::clamp(editor_.playhead(), c->start, std::max(c->start, c->end() - p.frame_time(1)));
+    // Key on what the picture depends on: the clip's own settings and time.
+    char key[160];
+    std::snprintf(key, sizeof key, "%s|%d|%lld|%lld|%lld|%s", c->path.c_str(), id, (long long)t, (long long)c->in,
+                  (long long)c->start, th.type.c_str());
+    auto it = thumb_cache_.find(key);
+    if (it == thumb_cache_.end()) {
+        Project q = p;
+        for (auto &tr : q.tracks)
+            tr.clips.erase(std::remove_if(tr.clips.begin(), tr.clips.end(), [id](const Clip &x) { return x.id != id; }),
+                           tr.clips.end());
+        if (Clip *qc = q.clip(id)) {
+            qc->effects.clear();
+            qc->effects.push_back(make_effect(th.type));
+            if (qc->kind != ClipKind::Text) {
+                qc->fit = true;
+                qc->xf.opacity = 1;
+            }
+            qc->transition = 0;
+        }
+        q.touch();
+        if (thumb_cache_.size() > 200)
+            thumb_cache_.clear();
+        it = thumb_cache_.emplace(key, ui::frame_pixbuf(q, t, kThumbW * 2)).first;
+    }
+    if (it->second) {
+        auto pb = it->second->scale_simple(kThumbW, std::max(1, kThumbW * it->second->get_height() / it->second->get_width()),
+                                           Gdk::INTERP_BILINEAR);
+        th.image->set(pb);
+    }
+    return thumb_next_ < thumbs_.size();
 }
 
 void Inspector::sync_effects() {
@@ -605,7 +875,6 @@ void Inspector::sync_effects() {
     const Project &p = editor_.project;
     const Clip *c = p.clip(id);
     const Track *t = c ? p.track_of(id) : nullptr;
-    const bool audio = t && t->kind == TrackKind::Audio;
 
     // Rebuild the cards only when the list itself changed; slider values
     // update in place, so a drag is not interrupted.
@@ -614,78 +883,55 @@ void Inspector::sync_effects() {
         for (const auto &e : c->effects)
             sig += "|" + e.type;
     if (sig == effects_sig_) {
-        // Update values.
-        auto cards = fx_list_.get_children();
-        for (std::size_t i = 0; c && i < cards.size() && i < c->effects.size(); ++i) {
-            auto *card = static_cast<Gtk::Frame *>(cards[i]);
-            auto *ranges = static_cast<std::vector<std::pair<std::string, Gtk::Range *>> *>(card->get_data("ranges"));
-            auto *chk = static_cast<Gtk::CheckButton *>(card->get_data("enable"));
-            if (chk)
-                chk->set_active(c->effects[i].enabled);
-            if (ranges)
-                for (auto &[key, r] : *ranges)
-                    if (!r->has_grab())
-                        r->set_value(effect_value(c->effects[i], key));
+        for (std::size_t i = 0; c && i < fx_cards_.size() && i < c->effects.size(); ++i) {
+            auto &fc = fx_cards_[i];
+            if (fc.eye)
+                fc.eye->set_active(c->effects[i].enabled);
+            for (auto &[key, s] : fc.sliders)
+                if (!s->scale().has_grab())
+                    s->set_value(effect_value(c->effects[i], key));
         }
         return;
     }
     effects_sig_ = sig;
+    fx_cards_.clear();
     for (auto *w : fx_list_.get_children()) {
         fx_list_.remove(*w);
         delete w;
     }
-    for (auto *w : fx_menu_.get_children())
-        fx_menu_.remove(*w);
-
     if (!c) {
-        fx_title_.set_text("Select a clip to add effects.");
-        fx_add_.set_sensitive(false);
+        fx_title_.set_text("No clip selected");
         return;
     }
-    fx_title_.set_markup("<b>" + Glib::Markup::escape_text(c->name) + "</b>" + (c->effects.empty() ? "\nNo effects yet." : ""));
-    fx_add_.set_sensitive(!t->locked);
-    for (const auto &info : effect_catalog()) {
-        if (info.audio != audio)
-            continue;
-        auto *mi = Gtk::manage(new Gtk::MenuItem(info.name));
-        mi->set_sensitive(!c->effect(info.type));
-        const std::string type = info.type;
-        mi->signal_activate().connect([this, type] { add_effect(type); });
-        fx_menu_.append(*mi);
+    fx_title_.set_text(c->name);
+    if (c->effects.empty()) {
+        auto *l = new Gtk::Label("No effects yet. Click one above to add it.");
+        l->set_xalign(0);
+        l->set_line_wrap(true);
+        l->get_style_context()->add_class("dim-label");
+        fx_list_.pack_start(*l, Gtk::PACK_SHRINK);
     }
-    fx_menu_.show_all();
-
     for (std::size_t i = 0; i < c->effects.size(); ++i) {
         const Effect &e = c->effects[i];
         const EffectInfo *info = effect_info(e.type);
         if (!info)
             continue;
-        auto *card = new Gtk::Frame();
-        card->get_style_context()->add_class("lve-effect-card");
-        auto *box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 2));
-        box->set_border_width(6);
-        auto *head = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
-        auto *en = Gtk::manage(new Gtk::CheckButton());
-        en->set_active(e.enabled);
-        en->set_tooltip_text("On / off");
-        auto *name = Gtk::manage(new Gtk::Label());
-        name->set_markup("<b>" + Glib::Markup::escape_text(info->name) + "</b>");
-        name->set_xalign(0);
-        auto *reset = Gtk::manage(new Gtk::Button("Reset"));
-        reset->set_relief(Gtk::RELIEF_NONE);
-        auto *rm = Gtk::manage(new Gtk::Button("\u2715"));
-        rm->set_relief(Gtk::RELIEF_NONE);
-        rm->set_tooltip_text("Remove effect");
-        head->pack_start(*en, Gtk::PACK_SHRINK);
-        head->pack_start(*name, Gtk::PACK_EXPAND_WIDGET);
-        head->pack_start(*reset, Gtk::PACK_SHRINK);
-        head->pack_start(*rm, Gtk::PACK_SHRINK);
-        box->pack_start(*head, Gtk::PACK_SHRINK);
+        auto *card = new Card(info->name, true);
+        FxCard fc;
+        fc.type = e.type;
+        fc.eye = card->add_eye("Turn this effect on or off");
+        fc.eye->set_active(e.enabled);
+        glyph::set_button_glyph(*fc.eye, e.enabled ? "eye" : "eyeoff");
+        auto *reset = glyph::button("undo", "Reset to the defaults");
+        auto *rm = glyph::button("trash", "Remove effect");
+        card->header_end().pack_start(*reset, Gtk::PACK_SHRINK);
+        card->header_end().pack_start(*rm, Gtk::PACK_SHRINK);
         const std::string type = e.type;
-        en->signal_toggled().connect([this, type, en] {
+        auto *eye = fc.eye;
+        eye->signal_toggled().connect([this, type, eye] {
             if (syncing_)
                 return;
-            const bool on = en->get_active();
+            const bool on = eye->get_active();
             change(on ? "Enable effect" : "Disable effect", [type, on](Project &, Clip &cl) {
                 for (auto &x : cl.effects)
                     if (x.type == type)
@@ -709,38 +955,29 @@ void Inspector::sync_effects() {
                 });
             });
         });
-        auto *ranges = new std::vector<std::pair<std::string, Gtk::Range *>>();
         for (const auto &prm : info->params) {
-            auto *l = row_label(prm.label + (prm.unit.empty() ? "" : " (" + prm.unit + ")"));
-            box->pack_start(*l, Gtk::PACK_SHRINK);
-            auto *s = Gtk::manage(new Gtk::Scale(Gtk::ORIENTATION_HORIZONTAL));
-            s->set_range(prm.min, prm.max);
-            s->set_increments(prm.step, prm.step * 10);
-            s->set_digits(prm.digits);
-            s->set_value_pos(Gtk::POS_RIGHT);
+            auto *s = Gtk::manage(new NumberSlider(prm.label, prm.min, prm.max, prm.step, prm.digits, prm.unit));
             s->set_value(effect_value(e, prm.key));
             if (prm.def > prm.min && prm.def < prm.max)
-                s->add_mark(prm.def, Gtk::POS_BOTTOM, "");
-            bind_drag(*s, info->name);
+                s->add_mark(prm.def);
+            bind_drag(s->scale(), info->name);
             const std::string key = prm.key;
-            s->signal_value_changed().connect([this, type, key, s] {
+            s->adjustment()->signal_value_changed().connect([this, type, key, s] {
                 if (syncing_)
                     return;
-                const double v = s->get_value();
+                const double v = s->value();
                 change("Effect", [type, key, v](Project &, Clip &cl) {
                     for (auto &x : cl.effects)
                         if (x.type == type)
                             x.params[key] = v;
                 });
             });
-            box->pack_start(*s, Gtk::PACK_SHRINK);
-            ranges->push_back({key, s});
+            card->body().pack_start(*s, Gtk::PACK_SHRINK);
+            fc.sliders.push_back({key, s});
         }
-        card->set_data("ranges", ranges, [](void *d) { delete static_cast<std::vector<std::pair<std::string, Gtk::Range *>> *>(d); });
-        card->set_data("enable", en);
         card->set_sensitive(!t->locked);
-        card->add(*box);
         fx_list_.pack_start(*card, Gtk::PACK_SHRINK);
+        fx_cards_.push_back(fc);
     }
     fx_list_.show_all();
 }

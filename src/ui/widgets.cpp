@@ -8,7 +8,7 @@ Segmented::Segmented() : Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 2) {
     set_valign(Gtk::ALIGN_CENTER);
 }
 
-Gtk::ToggleButton *Segmented::add(const std::string &id, const std::string &label, const std::string &tip,
+Gtk::ToggleButton *Segmented::add_item(const std::string &id, const std::string &label, const std::string &tip,
                                   const std::string &g) {
     Gtk::ToggleButton *b = nullptr;
     if (!g.empty()) {

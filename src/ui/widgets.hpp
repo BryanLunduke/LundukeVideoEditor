@@ -17,7 +17,7 @@
 class Segmented : public Gtk::Box {
 public:
     Segmented();
-    Gtk::ToggleButton *add(const std::string &id, const std::string &label, const std::string &tip = "",
+    Gtk::ToggleButton *add_item(const std::string &id, const std::string &label, const std::string &tip = "",
                            const std::string &glyph = "");
     void set_active(const std::string &id);  // no signal
     std::string active() const { return active_; }

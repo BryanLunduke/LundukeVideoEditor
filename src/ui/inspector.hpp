@@ -1,28 +1,36 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// The inspector: Clip (placement, volume, link, crossfade), Text (the text
-// overlay editor) and Effects (the selected clip's effect stack).
+// The inspector: Clip (size and position, sound, how the clip starts),
+// Text (shown for titles: looks, colours, font, position, animation) and
+// Effects (a gallery of previews, then the clip's effects as cards).
 
 #include "../editor.hpp"
+#include "widgets.hpp"
 
 #include <gtkmm.h>
 
 #include <functional>
+#include <map>
+#include <vector>
 
-class Inspector : public Gtk::Notebook {
+class Inspector : public Gtk::Box {
 public:
     explicit Inspector(Editor &editor);
-    void show_text_tab() { set_current_page(1); }
-    void show_effects_tab() { set_current_page(2); }
+    void show_clip_tab() { show_page("clip"); }
+    void show_text_tab() { show_page("text"); }
+    void show_effects_tab() { show_page("effects"); }
     sigc::signal<void(bool)> signal_compare;  // Before / After
     sigc::signal<void(lve::TransitionType)> signal_transition;  // "Starts with" picked
     // Add an effect to the selected clip (menus use it too).
     void add_effect(const std::string &type);
 
 private:
+    void show_page(const std::string &id);
     void sync();
     void sync_effects();
+    void sync_gallery();
+    bool render_next_thumb();
     void build_clip_tab();
     void build_text_tab();
     void build_effects_tab();
@@ -38,36 +46,64 @@ private:
     int shown_clip_ = 0;
     std::string effects_sig_;
 
+    Segmented tabs_;
+    Gtk::ToggleButton *text_tab_ = nullptr;
+    Gtk::Stack stack_;
+
     // Clip tab.
-    Gtk::Box clip_box_{Gtk::ORIENTATION_VERTICAL, 4};
-    Gtk::Label clip_title_, clip_info_, clip_times_, clip_empty_;
+    Gtk::Box clip_box_{Gtk::ORIENTATION_VERTICAL, 10};
+    Gtk::Box clip_empty_{Gtk::ORIENTATION_VERTICAL, 8};
+    Gtk::Box clip_head_{Gtk::ORIENTATION_VERTICAL, 2};
+    glyph::Icon *kind_icon_ = nullptr;
+    Gtk::Label clip_kind_, clip_info_, clip_times_;
     Gtk::Entry name_;
+    Card size_card_{"Size and position"};
+    Segmented fit_seg_;
     Gtk::Grid xf_grid_;
-    Gtk::SpinButton *x_ = nullptr, *y_ = nullptr, *scale_ = nullptr, *rot_ = nullptr, *xfade_ = nullptr;
-    Gtk::Scale opacity_{Gtk::ORIENTATION_HORIZONTAL};
-    Gtk::CheckButton fit_{"Fit to frame"};
-    Gtk::Scale volume_{Gtk::ORIENTATION_HORIZONTAL};
-    Gtk::CheckButton linked_{"Linked"};
-    Gtk::Box picture_box_{Gtk::ORIENTATION_VERTICAL, 4}, audio_box_{Gtk::ORIENTATION_VERTICAL, 4};
+    Gtk::SpinButton *x_ = nullptr, *y_ = nullptr, *scale_ = nullptr, *rot_ = nullptr;
+    NumberSlider opacity_{"Opacity", 0, 100, 1, 0, "%"};
+    Card sound_card_{"Sound"};
+    NumberSlider volume_{"Volume", 0, 200, 1, 0, "%"};
+    Gtk::Box link_row_{Gtk::ORIENTATION_HORIZONTAL, 6};
+    Gtk::Label link_note_;
+    Gtk::Button *link_btn_ = nullptr;
+    Card start_card_{"Starts with"};
+    Gtk::ComboBoxText start_type_;
+    Gtk::SpinButton *xfade_ = nullptr;
+    Gtk::Label start_note_;
 
     // Text tab.
-    Gtk::Box text_box_{Gtk::ORIENTATION_VERTICAL, 4};
+    Gtk::Box text_box_{Gtk::ORIENTATION_VERTICAL, 10};
     Gtk::Label text_empty_;
-    Gtk::Box text_controls_{Gtk::ORIENTATION_VERTICAL, 4};
+    Gtk::Box text_controls_{Gtk::ORIENTATION_VERTICAL, 10};
     Gtk::TextView text_;
     Gtk::ComboBoxText font_;
     Gtk::SpinButton *size_ = nullptr, *outline_w_ = nullptr, *pad_ = nullptr, *tx_ = nullptr, *ty_ = nullptr;
     Gtk::ToggleButton bold_, italic_;
-    Gtk::ComboBoxText align_, position_, anim_in_, anim_out_;
+    Segmented align_;
+    Gtk::ComboBoxText position_, anim_in_, anim_out_;
     Gtk::ColorButton color_, outline_, box_color_, accent_;
     Gtk::CheckButton shadow_{"Drop shadow"}, box_{"Box behind text"}, accent_on_{"Accent bar"};
 
     // Effects tab.
-    Gtk::Box fx_box_{Gtk::ORIENTATION_VERTICAL, 4};
+    Gtk::Box fx_box_{Gtk::ORIENTATION_VERTICAL, 8};
     Gtk::Label fx_title_;
-    Gtk::MenuButton fx_add_;
-    Gtk::Menu fx_menu_;
-    Gtk::ToggleButton compare_{"Before / After"};
-    Gtk::Box fx_list_{Gtk::ORIENTATION_VERTICAL, 6};
-    Gtk::ScrolledWindow fx_scroll_;
+    Gtk::ToggleButton *compare_ = nullptr;
+    Gtk::FlowBox gallery_;
+    Gtk::Box fx_list_{Gtk::ORIENTATION_VERTICAL, 8};
+    struct FxCard {
+        std::string type;
+        Gtk::ToggleButton *eye = nullptr;
+        std::vector<std::pair<std::string, NumberSlider *>> sliders;
+    };
+    std::vector<FxCard> fx_cards_;
+    struct Thumb {
+        std::string type;
+        Gtk::Image *image = nullptr;
+    };
+    std::vector<Thumb> thumbs_;
+    std::map<std::string, Glib::RefPtr<Gdk::Pixbuf>> thumb_cache_;  // key: clip|type|time
+    std::string gallery_sig_;
+    std::size_t thumb_next_ = 0;
+    sigc::connection thumb_idle_;
 };

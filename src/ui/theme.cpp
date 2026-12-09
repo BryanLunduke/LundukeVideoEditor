@@ -179,6 +179,10 @@ button.playbtn { background-color: @lve_accent; background-image: none; border: 
 button.playbtn:hover { background-color: #36c24e; }
 .lve-inspector { background-color: @lve_panel; }
 .lve-media-bin { background-color: @lve_panel; }
+.lve-media-bin flowboxchild { padding: 0; background: transparent; }
+.lve-media-bin .tile-name { font-size: 8.5pt; font-weight: 600; color: @lve_text; }
+.lve-media-bin .tile-meta { font-size: 7.5pt; }
+.empty-state .h2 { margin-top: 4px; }
 .side-pad { padding: 8px; }
 .tile { border-radius: 8px; padding: 2px; }
 .tile label { color: @lve_text; }

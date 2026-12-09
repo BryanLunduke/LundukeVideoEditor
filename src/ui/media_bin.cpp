@@ -1,136 +1,470 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "media_bin.hpp"
-#include "../engine/effects.hpp"
+
+#include "glyphs.hpp"
+#include "render_util.hpp"
+#include "theme.hpp"
 #include "timeline_view.hpp"
 #include "ui_util.hpp"
+
 #include <algorithm>
 #include <cmath>
+#include <memory>
+
 using namespace lve;
-MediaBin::MediaBin(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 4), editor_(editor) {
+
+namespace {
+
+constexpr int kTileW = 108, kTileH = 61;
+
+std::string short_time(Micros d) {
+    const long s = long(std::lround(double(d) / kSecond));
+    char buf[32];
+    if (s >= 3600)
+        std::snprintf(buf, sizeof buf, "%ld:%02ld:%02ld", s / 3600, s / 60 % 60, s % 60);
+    else
+        std::snprintf(buf, sizeof buf, "%ld:%02ld", s / 60, s % 60);
+    return buf;
+}
+
+// Draw a small A to B picture of a transition at progress t.
+void draw_transition(const Cairo::RefPtr<Cairo::Context> &cr, TransitionType type, double w, double h, double t) {
+    const theme::Rgb a{0.25, 0.42, 0.68}, b{0.85, 0.55, 0.20};
+    auto fill = [&](theme::Rgb c, double x, double y, double ww, double hh, double alpha = 1) {
+        cr->set_source_rgba(c.r, c.g, c.b, alpha);
+        cr->rectangle(x, y, ww, hh);
+        cr->fill();
+    };
+    auto label = [&](const char *s, double x, double y) {
+        cr->set_source_rgba(1, 1, 1, 0.9);
+        cr->select_font_face("Sans", Cairo::FONT_SLANT_NORMAL, Cairo::FONT_WEIGHT_BOLD);
+        cr->set_font_size(12);
+        cr->move_to(x, y);
+        cr->show_text(s);
+    };
+    switch (type) {
+    case TransitionType::Crossfade:
+        fill(a, 0, 0, w, h);
+        fill(b, 0, 0, w, h, t);
+        break;
+    case TransitionType::DipBlack:
+    case TransitionType::DipWhite: {
+        const theme::Rgb mid = type == TransitionType::DipBlack ? theme::Rgb{0, 0, 0} : theme::Rgb{1, 1, 1};
+        fill(t < 0.5 ? a : b, 0, 0, w, h);
+        fill(mid, 0, 0, w, h, 1 - std::fabs(t - 0.5) * 2);
+        break;
+    }
+    case TransitionType::Wipe: {
+        fill(a, 0, 0, w, h);
+        const double x = w * t;
+        fill(b, 0, 0, x, h);
+        auto g = Cairo::LinearGradient::create(x, 0, x + 10, 0);
+        g->add_color_stop_rgba(0, b.r, b.g, b.b, 1);
+        g->add_color_stop_rgba(1, b.r, b.g, b.b, 0);
+        cr->set_source(g);
+        cr->rectangle(x, 0, 10, h);
+        cr->fill();
+        break;
+    }
+    case TransitionType::Slide:
+        fill(a, 0, 0, w, h);
+        fill(b, w * (1 - t), 0, w, h);
+        break;
+    }
+    if (t < 0.5)
+        label("A", 8, h - 8);
+    else
+        label("B", w - 16, h - 8);
+}
+
+}  // namespace
+
+MediaBin::MediaBin(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 6), editor_(editor) {
     get_style_context()->add_class("lve-media-bin");
+    set_margin_start(8);
+    set_margin_end(8);
+    set_margin_top(8);
+
+    tabs_.add_item("media", "Media", "Your imported clips, music and pictures");
+    tabs_.add_item("titles", "Titles", "Ready-made titles: drag one onto the timeline");
+    tabs_.add_item("transitions", "Transitions", "Drag onto a cut between two clips");
+    tabs_.set_active("media");
+    tabs_.set_hexpand(true);
+    pack_start(tabs_, Gtk::PACK_SHRINK);
+
+    // Media page.
     auto *top = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
     search_.set_placeholder_text("Search media");
-    search_.signal_search_changed().connect([this] { rebuild(); });
-    add_.set_label("+");
-    add_.set_tooltip_text("Import media");
-    add_.signal_clicked().connect([this] { signal_import.emit(); });
+    search_.signal_search_changed().connect([this] {
+        signature_.clear();
+        rebuild();
+    });
+    auto *add = glyph::button("plus", "Import media (Ctrl+I)");
+    add->signal_clicked().connect([this] { signal_import.emit(); });
     top->pack_start(search_, Gtk::PACK_EXPAND_WIDGET);
-    top->pack_start(add_, Gtk::PACK_SHRINK);
-    pack_start(*top, Gtk::PACK_SHRINK);
-    media_box_.set_selection_mode(Gtk::SELECTION_SINGLE);
-    media_box_.set_homogeneous(false);
-    media_box_.set_max_children_per_line(2);
-    media_box_.set_row_spacing(6);
-    media_box_.set_column_spacing(6);
+    top->pack_start(*add, Gtk::PACK_SHRINK);
+    media_page_.pack_start(*top, Gtk::PACK_SHRINK);
+
+    for (auto *fb : {&media_box_, &titles_box_, &transitions_box_}) {
+        fb->set_selection_mode(Gtk::SELECTION_NONE);
+        fb->set_homogeneous(true);
+        fb->set_min_children_per_line(2);
+        fb->set_max_children_per_line(2);
+        fb->set_row_spacing(10);
+        fb->set_column_spacing(8);
+        fb->set_valign(Gtk::ALIGN_START);
+    }
     media_scroll_.add(media_box_);
-    media_scroll_.set_policy(Gtk::POLICY_NEVER, Gtk::POLICY_AUTOMATIC);
-    titles_box_.set_selection_mode(Gtk::SELECTION_NONE);
-    titles_box_.set_homogeneous(true);
-    titles_box_.set_max_children_per_line(2);
     titles_scroll_.add(titles_box_);
     transitions_scroll_.add(transitions_box_);
-    tabs_.append_page(media_scroll_, "Media");
-    tabs_.append_page(titles_scroll_, "Titles");
-    tabs_.append_page(transitions_scroll_, "Transitions");
-    pack_start(tabs_, Gtk::PACK_EXPAND_WIDGET);
-    // Title presets.
-    for (const char *name : {"Lower third", "Title card", "Caption", "End slate"}) {
-        auto *b = Gtk::manage(new Gtk::Button(name));
-        b->set_size_request(100, 56);
-        const std::string n = name;
-        b->signal_clicked().connect([this, n] { signal_activate.emit("title:" + n); });
-        titles_box_.add(*b);
-    }
-    auto *xf = Gtk::manage(new Gtk::ListBoxRow());
-    auto *xl = Gtk::manage(new Gtk::Label("Crossfade  (1.0 s)"));
-    xl->set_xalign(0);
-    xl->set_margin_start(8);
-    xl->set_margin_end(8);
-    xl->set_margin_top(6);
-    xl->set_margin_bottom(6);
-    xf->add(*xl);
-    transitions_box_.add(*xf);
-    transitions_box_.signal_row_activated().connect([this](Gtk::ListBoxRow *) {
-        signal_activate.emit("transition:crossfade");
-    });
+    for (auto *sc : {&media_scroll_, &titles_scroll_, &transitions_scroll_})
+        sc->set_policy(Gtk::POLICY_NEVER, Gtk::POLICY_AUTOMATIC);
+    media_page_.pack_start(media_scroll_, Gtk::PACK_EXPAND_WIDGET);
+
+    // Empty state.
+    empty_.set_valign(Gtk::ALIGN_CENTER);
+    empty_.set_vexpand(true);
+    empty_.get_style_context()->add_class("empty-state");
+    auto *icon = Gtk::manage(new glyph::Icon("import", 36));
+    icon->set_color(theme::kAccentHi.r, theme::kAccentHi.g, theme::kAccentHi.b);
+    empty_.pack_start(*icon, Gtk::PACK_SHRINK);
+    auto *h = Gtk::manage(new Gtk::Label("No media yet"));
+    h->get_style_context()->add_class("h2");
+    empty_.pack_start(*h, Gtk::PACK_SHRINK);
+    auto *d = dim_text("Import clips, music and pictures, or drop files here from the file manager.", true);
+    d->set_justify(Gtk::JUSTIFY_CENTER);
+    d->set_max_width_chars(24);
+    empty_.pack_start(*d, Gtk::PACK_SHRINK);
+    auto *ib = glyph::button("import", "Import media (Ctrl+I)", "Import media\u2026", "accent");
+    ib->set_halign(Gtk::ALIGN_CENTER);
+    ib->signal_clicked().connect([this] { signal_import.emit(); });
+    empty_.pack_start(*ib, Gtk::PACK_SHRINK);
+    empty_.set_no_show_all(true);
+    media_page_.pack_start(empty_, Gtk::PACK_EXPAND_WIDGET);
+
+    stack_.add(media_page_, "media");
+    stack_.add(titles_scroll_, "titles");
+    stack_.add(transitions_scroll_, "transitions");
+    stack_.set_transition_type(theme::animations() ? Gtk::STACK_TRANSITION_TYPE_CROSSFADE
+                                                   : Gtk::STACK_TRANSITION_TYPE_NONE);
+    stack_.set_transition_duration(120);
+    tabs_.signal_changed.connect([this](const std::string &id) { stack_.set_visible_child(id); });
+    pack_start(stack_, Gtk::PACK_EXPAND_WIDGET);
+
+    build_titles();
+    build_transitions();
     changed_ = editor_.signal_changed.connect([this] { rebuild(); });
-    media_ = editor_.signal_media.connect([this] { rebuild(); });
+    media_ = editor_.signal_media.connect([this] {
+        strips_.clear();
+        signature_.clear();
+        rebuild();
+    });
     rebuild();
 }
-void MediaBin::refresh() { rebuild(); }
+
+void MediaBin::refresh() {
+    signature_.clear();
+    rebuild();
+}
+
+void MediaBin::make_draggable(Gtk::Widget &w, const std::string &payload) {
+    std::vector<Gtk::TargetEntry> targets = {Gtk::TargetEntry(TimelineView::kMediaTarget, Gtk::TARGET_SAME_APP, 1)};
+    w.drag_source_set(targets, Gdk::BUTTON1_MASK, Gdk::ACTION_COPY);
+    w.signal_drag_data_get().connect(
+        [payload](const Glib::RefPtr<Gdk::DragContext> &, Gtk::SelectionData &d, guint, guint) {
+            d.set(d.get_target(), 8, reinterpret_cast<const guchar *>(payload.data()), int(payload.size()));
+        });
+}
+
+Glib::RefPtr<Gdk::Pixbuf> MediaBin::strip_for(const std::string &path, ThumbStrip &info) {
+    auto it = strips_.find(path);
+    if (it != strips_.end() && it->second.first) {
+        info = it->second.second;
+        return it->second.first;
+    }
+    ThumbStrip ts;
+    if (!editor_.analyzer.thumbs(path, ts) || ts.png.empty() || ts.count < 1)
+        return {};
+    try {
+        auto pb = Gdk::Pixbuf::create_from_file(ts.png);
+        strips_[path] = {pb, ts};
+        info = ts;
+        return pb;
+    } catch (...) {
+        return {};
+    }
+}
+
+Gtk::Widget *MediaBin::make_tile(const MediaItem &m) {
+    auto *ev = Gtk::manage(new Gtk::EventBox());
+    ev->set_tooltip_text(m.name + (m.codecs.empty() ? "" : "\n" + m.codecs) + "\nDouble-click to add at the playhead");
+    auto *box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 3));
+    auto *img = Gtk::manage(new Gtk::DrawingArea());
+    img->set_size_request(kTileW, kTileH);
+    img->add_events(Gdk::POINTER_MOTION_MASK | Gdk::LEAVE_NOTIFY_MASK);
+    auto hover = std::make_shared<double>(-1);
+    const std::string path = m.path;
+    const MediaType type = m.type;
+    const Micros dur = m.duration;
+    img->signal_draw().connect([this, img, hover, path, type, dur](const Cairo::RefPtr<Cairo::Context> &cr) {
+        const double w = img->get_allocated_width(), h = img->get_allocated_height();
+        theme::rounded_rect(cr, 0.5, 0.5, w - 1, h - 1, 7);
+        cr->save();
+        cr->clip_preserve();
+        cr->set_source_rgb(0.12, 0.135, 0.155);
+        cr->fill();
+        ThumbStrip info;
+        auto pb = type == MediaType::Audio ? Glib::RefPtr<Gdk::Pixbuf>() : strip_for(path, info);
+        if (pb && info.w > 0 && info.h > 0) {
+            int idx = 0;
+            if (*hover >= 0 && info.count > 1)
+                idx = std::clamp(int(*hover * info.count), 0, info.count - 1);
+            else if (info.count > 2)
+                idx = info.count / 3;
+            const double s = std::max(w / info.w, h / info.h);
+            cr->translate((w - info.w * s) / 2, (h - info.h * s) / 2);
+            cr->scale(s, s);
+            Gdk::Cairo::set_source_pixbuf(cr, pb, -idx * info.w, 0);
+            cr->rectangle(0, 0, info.w, info.h);
+            cr->fill();
+            cr->restore();
+            cr->save();
+        } else if (type == MediaType::Audio) {
+            const auto c = theme::kMusic;
+            const theme::Rgb tint = theme::mix(c, {1, 1, 1}, 0.4);
+            cr->set_source_rgba(c.r, c.g, c.b, 0.35);
+            cr->paint();
+            cr->set_source_rgb(tint.r, tint.g, tint.b);
+            for (double x = 10; x < w - 10; x += 3) {
+                const double a = 5 + (h / 2 - 12) * std::fabs(std::sin(x * 0.21) * std::cos(x * 0.053));
+                theme::rounded_rect(cr, x, h / 2 - a, 2, a * 2, 1);
+                cr->fill();
+            }
+        }
+        cr->restore();
+        // Scrub position.
+        if (*hover >= 0 && type == MediaType::Video) {
+            cr->set_source_rgb(theme::kPlayhead.r, theme::kPlayhead.g, theme::kPlayhead.b);
+            cr->rectangle(std::floor(*hover * w), 0, 1.5, h);
+            cr->fill();
+        }
+        // Type badge and length.
+        const char *g = type == MediaType::Audio ? "music" : type == MediaType::Image ? "image" : "film";
+        theme::rounded_rect(cr, 5, 5, 18, 16, 4);
+        cr->set_source_rgba(0, 0, 0, 0.6);
+        cr->fill();
+        cr->save();
+        cr->translate(7, 6);
+        cr->set_source_rgb(1, 1, 1);
+        glyph::draw(cr, g, 14);
+        cr->restore();
+        if (type != MediaType::Image) {
+            const std::string d = short_time(dur);
+            cr->select_font_face("Monospace", Cairo::FONT_SLANT_NORMAL, Cairo::FONT_WEIGHT_BOLD);
+            cr->set_font_size(9);
+            Cairo::TextExtents te;
+            cr->get_text_extents(d, te);
+            const double bw = te.x_advance + 10;
+            theme::rounded_rect(cr, w - bw - 5, h - 20, bw, 15, 4);
+            cr->set_source_rgba(0, 0, 0, 0.65);
+            cr->fill();
+            cr->set_source_rgb(1, 1, 1);
+            cr->move_to(w - bw, h - 9);
+            cr->show_text(d);
+        }
+        // Used on the timeline: a small neon dot.
+        bool used = false;
+        for (const auto &t : editor_.project.tracks)
+            for (const auto &c : t.clips)
+                if (c.path == path)
+                    used = true;
+        if (used) {
+            cr->arc(w - 10, 11, 3.5, 0, 2 * M_PI);
+            cr->set_source_rgb(theme::kAccentHi.r, theme::kAccentHi.g, theme::kAccentHi.b);
+            cr->fill();
+        }
+        // Selection ring.
+        if (selected_ == path) {
+            theme::rounded_rect(cr, 1, 1, w - 2, h - 2, 7);
+            cr->set_source_rgb(theme::kAccentHi.r, theme::kAccentHi.g, theme::kAccentHi.b);
+            cr->set_line_width(2);
+            cr->stroke();
+        } else {
+            theme::rounded_rect(cr, 0.5, 0.5, w - 1, h - 1, 7);
+            cr->set_source_rgba(1, 1, 1, *hover >= 0 ? 0.35 : 0.08);
+            cr->set_line_width(1);
+            cr->stroke();
+        }
+        return true;
+    });
+    img->signal_motion_notify_event().connect([img, hover](GdkEventMotion *e) {
+        *hover = std::clamp(e->x / std::max(1, img->get_allocated_width()), 0.0, 0.999);
+        img->queue_draw();
+        return false;
+    });
+    img->signal_leave_notify_event().connect([img, hover](GdkEventCrossing *) {
+        *hover = -1;
+        img->queue_draw();
+        return false;
+    });
+    box->pack_start(*img, Gtk::PACK_SHRINK);
+    auto *name = Gtk::manage(new Gtk::Label(m.name));
+    name->set_ellipsize(Pango::ELLIPSIZE_MIDDLE);
+    name->set_max_width_chars(14);
+    name->set_xalign(0);
+    name->get_style_context()->add_class("tile-name");
+    box->pack_start(*name, Gtk::PACK_SHRINK);
+    std::string meta = m.type == MediaType::Image ? "Picture" : m.type == MediaType::Audio ? "Audio" : "Video";
+    if (m.type != MediaType::Audio && m.width)
+        meta += "  \u00b7  " + std::to_string(m.width) + "\u00d7" + std::to_string(m.height);
+    auto *sub = Gtk::manage(new Gtk::Label(meta));
+    sub->set_xalign(0);
+    sub->get_style_context()->add_class("dim-label");
+    sub->get_style_context()->add_class("tile-meta");
+    box->pack_start(*sub, Gtk::PACK_SHRINK);
+    ev->add(*box);
+    make_draggable(*ev, path);
+    ev->signal_button_press_event().connect([this, path](GdkEventButton *e) {
+        if (e->button != 1)
+            return false;
+        if (e->type == GDK_2BUTTON_PRESS) {
+            signal_activate.emit(path);
+            return true;
+        }
+        selected_ = path;
+        media_box_.queue_draw();
+        return false;
+    });
+    return ev;
+}
+
 void MediaBin::rebuild() {
+    // Rebuild the tiles only when the media list changes; otherwise just
+    // redraw (the "used" dots follow timeline edits).
+    const std::string q = search_.get_text().lowercase();
+    std::string sig = q + "\n";
+    for (const auto &m : editor_.project.media)
+        sig += m.path + "|" + std::to_string(m.duration) + "\n";
+    if (sig == signature_) {
+        media_box_.queue_draw();
+        return;
+    }
+    signature_ = sig;
     for (auto *c : media_box_.get_children())
         media_box_.remove(*c);
-    const std::string q = search_.get_text().lowercase();
-    std::vector<Gtk::TargetEntry> targets = {Gtk::TargetEntry(TimelineView::kMediaTarget, Gtk::TARGET_SAME_APP, 1)};
+    int shown = 0;
     for (const auto &m : editor_.project.media) {
         if (!q.empty() && Glib::ustring(m.name).lowercase().find(q) == Glib::ustring::npos)
             continue;
+        media_box_.add(*make_tile(m));
+        ++shown;
+    }
+    const bool empty = editor_.project.media.empty();
+    empty_.set_visible(empty);
+    if (empty)
+        empty_.show_all();
+    media_scroll_.set_visible(!empty);
+    media_box_.show_all();
+    (void)shown;
+}
+
+void MediaBin::build_titles() {
+    for (const auto &name : ui::title_presets()) {
         auto *ev = Gtk::manage(new Gtk::EventBox());
-        auto *box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 2));
-        box->get_style_context()->add_class("lve-media-tile");
+        ev->set_tooltip_text("Drag onto the timeline, or double-click to add at the playhead");
+        auto *box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 3));
         auto *img = Gtk::manage(new Gtk::DrawingArea());
-        img->set_size_request(140, 80);
-        const std::string path = m.path;
-        const MediaType type = m.type;
-        img->signal_draw().connect([this, path, type](const Cairo::RefPtr<Cairo::Context> &cr) {
-            const int w = 140, h = 80;
-            cr->set_source_rgb(0.18, 0.20, 0.23);
-            cr->paint();
-            ThumbStrip info;
-            if (editor_.analyzer.thumbs(path, info) && !info.png.empty()) {
-                try {
-                    auto pb = Gdk::Pixbuf::create_from_file(info.png);
-                    if (info.count > 1)
-                        pb = Gdk::Pixbuf::create_subpixbuf(pb, 0, 0, info.w, info.h);
-                    const double s = std::min(double(w) / pb->get_width(), double(h) / pb->get_height());
-                    auto scaled = pb->scale_simple(std::max(1, int(pb->get_width() * s)),
-                                                   std::max(1, int(pb->get_height() * s)), Gdk::INTERP_BILINEAR);
-                    Gdk::Cairo::set_source_pixbuf(cr, scaled, (w - scaled->get_width()) / 2,
-                                                  (h - scaled->get_height()) / 2);
-                    cr->paint();
-                } catch (...) {
-                }
-            } else if (type == MediaType::Audio) {
-                cr->set_source_rgb(0.30, 0.55, 0.35);
-                cr->set_line_width(2);
-                for (int x = 8; x < w - 8; x += 4) {
-                    const double a = 8 + 20 * std::sin(x * 0.18);
-                    cr->move_to(x, h / 2 - a / 2);
-                    cr->line_to(x, h / 2 + a / 2);
-                }
-                cr->stroke();
+        img->set_size_request(kTileW, kTileH);
+        img->signal_draw().connect([img, name](const Cairo::RefPtr<Cairo::Context> &cr) {
+            const double w = img->get_allocated_width(), h = img->get_allocated_height();
+            theme::rounded_rect(cr, 0.5, 0.5, w - 1, h - 1, 7);
+            cr->save();
+            cr->clip();
+            if (auto pb = ui::title_preview(name, int(w))) {
+                const double s = std::max(w / pb->get_width(), h / pb->get_height());
+                cr->scale(s, s);
+                Gdk::Cairo::set_source_pixbuf(cr, pb, 0, 0);
+                cr->paint();
+            } else {
+                cr->set_source_rgb(0.12, 0.135, 0.155);
+                cr->paint();
             }
+            cr->restore();
+            theme::rounded_rect(cr, 0.5, 0.5, w - 1, h - 1, 7);
+            cr->set_source_rgba(1, 1, 1, 0.1);
+            cr->set_line_width(1);
+            cr->stroke();
             return true;
         });
         box->pack_start(*img, Gtk::PACK_SHRINK);
-        auto *name = Gtk::manage(new Gtk::Label(m.name));
-        name->set_ellipsize(Pango::ELLIPSIZE_END);
-        name->set_max_width_chars(18);
-        name->set_xalign(0);
-        box->pack_start(*name, Gtk::PACK_SHRINK);
-        std::string meta = m.type == MediaType::Image ? "still" : format_time(m.duration, m.fps > 0 ? m.fps : 30);
-        if (m.type == MediaType::Video && m.width)
-            meta = std::to_string(m.width) + "\u00d7" + std::to_string(m.height) + "  \u00b7  " + meta;
-        auto *sub = Gtk::manage(new Gtk::Label(meta));
-        sub->set_xalign(0);
-        sub->get_style_context()->add_class("dim-label");
-        box->pack_start(*sub, Gtk::PACK_SHRINK);
+        auto *l = Gtk::manage(new Gtk::Label(name));
+        l->set_xalign(0);
+        l->get_style_context()->add_class("tile-name");
+        box->pack_start(*l, Gtk::PACK_SHRINK);
         ev->add(*box);
-        ev->drag_source_set(targets, Gdk::BUTTON1_MASK, Gdk::ACTION_COPY);
-        ev->signal_drag_data_get().connect([path](const Glib::RefPtr<Gdk::DragContext> &, Gtk::SelectionData &d, guint, guint) {
-            d.set(d.get_target(), 8, reinterpret_cast<const guchar *>(path.data()), int(path.size()));
-        });
-        ev->signal_button_press_event().connect([this, path](GdkEventButton *e) {
-            if (e->type == GDK_2BUTTON_PRESS) {
-                signal_activate.emit(path);
+        make_draggable(*ev, "title:" + name);
+        ev->signal_button_press_event().connect([this, name](GdkEventButton *e) {
+            if (e->button == 1 && e->type == GDK_2BUTTON_PRESS) {
+                signal_activate.emit("title:" + name);
                 return true;
             }
             return false;
         });
-        media_box_.add(*ev);
+        titles_box_.add(*ev);
     }
-    media_box_.show_all();
     titles_box_.show_all();
+}
+
+void MediaBin::build_transitions() {
+    for (int i = 0; i < kTransitionTypes; ++i) {
+        const auto type = TransitionType(i);
+        auto *ev = Gtk::manage(new Gtk::EventBox());
+        ev->set_tooltip_text("Drag onto a cut between two clips, or double-click to use it on the selected clip");
+        auto *box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 3));
+        auto *img = Gtk::manage(new Gtk::DrawingArea());
+        img->set_size_request(kTileW, kTileH);
+        img->add_events(Gdk::POINTER_MOTION_MASK | Gdk::LEAVE_NOTIFY_MASK);
+        auto hover = std::make_shared<double>(-1);
+        img->signal_draw().connect([img, type, hover](const Cairo::RefPtr<Cairo::Context> &cr) {
+            const double w = img->get_allocated_width(), h = img->get_allocated_height();
+            theme::rounded_rect(cr, 0.5, 0.5, w - 1, h - 1, 7);
+            cr->save();
+            cr->clip();
+            draw_transition(cr, type, w, h, *hover >= 0 ? *hover : 0.45);
+            cr->restore();
+            theme::rounded_rect(cr, 0.5, 0.5, w - 1, h - 1, 7);
+            cr->set_source_rgba(1, 1, 1, *hover >= 0 ? 0.35 : 0.1);
+            cr->set_line_width(1);
+            cr->stroke();
+            return true;
+        });
+        // Hover plays the transition by pointer position.
+        img->signal_motion_notify_event().connect([img, hover](GdkEventMotion *e) {
+            *hover = std::clamp(e->x / std::max(1, img->get_allocated_width()), 0.0, 1.0);
+            img->queue_draw();
+            return false;
+        });
+        img->signal_leave_notify_event().connect([img, hover](GdkEventCrossing *) {
+            *hover = -1;
+            img->queue_draw();
+            return false;
+        });
+        box->pack_start(*img, Gtk::PACK_SHRINK);
+        auto *l = Gtk::manage(new Gtk::Label(transition_name(type)));
+        l->set_xalign(0);
+        l->get_style_context()->add_class("tile-name");
+        box->pack_start(*l, Gtk::PACK_SHRINK);
+        ev->add(*box);
+        const std::string key = std::string("transition:") + transition_key(type);
+        make_draggable(*ev, key);
+        ev->signal_button_press_event().connect([this, key](GdkEventButton *e) {
+            if (e->button == 1 && e->type == GDK_2BUTTON_PRESS) {
+                signal_activate.emit(key);
+                return true;
+            }
+            return false;
+        });
+        transitions_box_.add(*ev);
+    }
     transitions_box_.show_all();
 }

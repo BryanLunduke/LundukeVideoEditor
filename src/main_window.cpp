@@ -135,7 +135,7 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
         if (c && c->kind == ClipKind::Text)
             inspector_->show_text_tab();
         else
-            inspector_->set_current_page(0);
+            inspector_->show_clip_tab();
     });
     timeline_->signal_drop.connect([this](std::vector<std::string> files, Micros t, int track) {
         import_files(files, t, track, true);
@@ -1354,7 +1354,7 @@ void MainWindow::clip_menu(int clip, GdkEventButton *e) {
         if (c && c->kind == ClipKind::Text)
             inspector_->show_text_tab();
         else
-            inspector_->set_current_page(0);
+            inspector_->show_clip_tab();
     });
     context_menu_.append(*props);
     context_menu_.show_all();

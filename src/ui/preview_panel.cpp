@@ -176,9 +176,9 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
     full_ = glyph::button("fullscreen", "Fullscreen preview (F11)");
     full_->signal_clicked().connect([this] { signal_fullscreen.emit(); });
     bar_.pack_end(*full_, Gtk::PACK_SHRINK);
-    quality_.add("full", "Full", "Full quality preview");
-    quality_.add("half", "Half", "Half size: smooth on most machines. Uses the smooth-preview files when ready.");
-    quality_.add("quarter", "Quarter", "Quarter size: smoothest. Export is always full quality.");
+    quality_.add_item("full", "Full", "Full quality preview");
+    quality_.add_item("half", "Half", "Half size: smooth on most machines. Uses the smooth-preview files when ready.");
+    quality_.add_item("quarter", "Quarter", "Quarter size: smoothest. Export is always full quality.");
     quality_.set_active("half");
     quality_.signal_changed.connect([this](const std::string &q) {
         engine_->set_quality(q == "full" ? 1.0 : q == "quarter" ? 0.25 : 0.5);
