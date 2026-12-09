@@ -56,8 +56,7 @@ private:
     Gtk::FileChooserButton folder_{"Export folder", Gtk::FILE_CHOOSER_ACTION_SELECT_FOLDER};
     Gtk::Expander advanced_{"Advanced settings"};
     Gtk::Grid grid_;
-    Gtk::ComboBoxText format_, size_, fps_, quality_, speed_, audio_, range_;
-    Gtk::CheckButton loudnorm_{"Even out loudness for YouTube (-14 LUFS)"};
+    Gtk::ComboBoxText format_, size_, fps_, quality_, speed_, audio_, range_, loudness_, look_;
     Gtk::Label estimate_, status_;
     Gtk::Button *export_ = nullptr;
     // Progress.

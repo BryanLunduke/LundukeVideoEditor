@@ -6,6 +6,7 @@
 // next to the target and renames it at the end, so a cancelled or failed
 // export never leaves half a file or damages an older one.
 
+#include "loudness.hpp"
 #include "timeline.hpp"
 #include "writer.hpp"
 
@@ -33,7 +34,11 @@ struct ExportSettings {
     bool lut_from_project = true;  // use Project::output_lut when lut is empty
     int crf = 20;
     int audio_bitrate = 192000;
-    bool loudnorm = false;  // to -14 LUFS (YouTube)
+    bool loudnorm = false;  // to -14 LUFS (YouTube); same as loudness_target = -14
+    // PW4: two-pass loudness normalisation to this integrated level (LUFS),
+    // 0 = off, with peaks kept under true_peak dBTP. The result is measured.
+    double loudness_target = 0;
+    double true_peak = -1.0;
     Micros start = 0;
     Micros end = -1;  // -1 = project end
     // Called after each frame (or audio block) with 0..1; return false to cancel.
@@ -74,6 +79,8 @@ struct ExportResult {
     double realtime_factor = 0;  // seconds_of_video / wall_seconds
     int graphs_built = 0;
     int width = 0, height = 0;
+    // PW4: the mix as measured before (when normalising) and as written.
+    Loudness loudness_before, loudness_after;
 };
 
 // Never throws; failures are in the result.

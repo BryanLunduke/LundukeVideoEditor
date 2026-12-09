@@ -298,10 +298,41 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
         }
         Writer *audio_out = wav ? wav.get() : writer.get();
 
+        // Loudness (PW4): measure the mix first, then a fixed gain (and a
+        // limiter if the peaks need it). The written sound is measured too.
+        const double target = s.loudness_target != 0 ? s.loudness_target : s.loudnorm ? -14.0 : 0.0;
+        const double share = s.audio && target != 0 ? 0.15 : 0.0;  // of the progress bar
+        std::string post;
+        if (share > 0) {
+            r.loudness_before = measure_project(project, start, end, [&](double f) {
+                return !s.progress || s.progress(f * share);
+            });
+            if (!r.loudness_before.valid) {
+                if (s.progress && !s.progress(0)) {
+                    r.cancelled = true;
+                    throw AvError("cancelled");
+                }
+            } else {
+                post = loudness_filter(r.loudness_before, target, s.true_peak);
+                // A limiter takes some loudness with it; measure the result
+                // and make up the difference (twice at most, audio only).
+                double extra = 0;
+                for (int pass = 0; pass < 2 && post.find("alimiter") != std::string::npos; ++pass) {
+                    const Loudness got = measure_project(
+                        project, start, end, [&](double) { return !s.progress || s.progress(share); }, post);
+                    if (!got.valid || std::fabs(got.integrated - target) < 0.3)
+                        break;
+                    extra += target - got.integrated;
+                    post = loudness_filter(r.loudness_before, target, s.true_peak, extra);
+                }
+            }
+        }
+        auto progress = [&](double f) { return !s.progress || s.progress(share + f * (1.0 - share)); };
+        LoudnessMeter out_meter(AudioMixer::kRate);
+
         std::unique_ptr<AudioMixer> mixer;
         if (s.audio) {
-            mixer = std::make_unique<AudioMixer>(project, audio_out->audio_format(), audio_out->audio_frame_size(),
-                                                 s.loudnorm ? AudioMixer::kLoudnorm : "");
+            mixer = std::make_unique<AudioMixer>(project, audio_out->audio_format(), audio_out->audio_frame_size(), post);
             mixer->seek(start);
         }
 
@@ -312,6 +343,7 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
                 FramePtr a = mixer->next();
                 a->pts = audio_samples;
                 audio_samples += a->nb_samples;
+                out_meter.feed(a.get());
                 audio_out->audio(a.get());
             }
         };
@@ -327,7 +359,7 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
                 writer->video(f.get());
                 ++r.frames;
                 feed_audio(av_rescale(k + 1, std::int64_t(AudioMixer::kRate) * fps_den, fps_num));
-                if (s.progress && !s.progress(double(k + 1) / count)) {
+                if (!progress(double(k + 1) / count)) {
                     r.cancelled = true;
                     break;
                 }
@@ -337,7 +369,7 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
         } else {
             while (audio_samples < total_samples) {
                 feed_audio(audio_samples + AudioMixer::kRate / 10);
-                if (s.progress && !s.progress(double(audio_samples) / total_samples)) {
+                if (!progress(double(audio_samples) / total_samples)) {
                     r.cancelled = true;
                     break;
                 }
@@ -355,6 +387,8 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
                 wav->finish();
                 wav.reset();
             }
+            if (s.audio)
+                r.loudness_after = out_meter.result();
             if (seq) {
                 GDir *dd = g_dir_open(seq_dir.c_str(), 0, nullptr);
                 if (!dd)
@@ -374,7 +408,8 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
             r.ok = true;
         }
     } catch (const std::exception &e) {
-        r.error = e.what();
+        if (!r.cancelled)
+            r.error = e.what();
         discard();
     }
     r.wall_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

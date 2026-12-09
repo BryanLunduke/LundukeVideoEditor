@@ -234,7 +234,28 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
         audio_.append(std::to_string(k * 1000), std::to_string(k) + " kbit/s");
     grid_.attach(*label("Audio"), 0, r);
     grid_.attach(audio_, 1, r++);
-    grid_.attach(loudnorm_, 1, r++);
+    // PW4: two-pass loudness normalisation to a delivery target.
+    loudness_.append("0", "As mixed (no change)");
+    {
+        int nt = 0;
+        const LoudnessTarget *t = loudness_targets(nt);
+        for (int i = 0; i < nt; ++i)
+            loudness_.append(std::to_string(int(t[i].lufs)), t[i].label);
+    }
+    loudness_.set_tooltip_text("Measures the whole mix first, then sets one gain (and a limiter only if the peaks need "
+                               "it). The finished file is measured again.");
+    grid_.attach(*label("Loudness"), 0, r);
+    grid_.attach(loudness_, 1, r++);
+    // PW1: a LUT on the whole picture.
+    look_.append("project", snapshot_.output_lut.empty()
+                                ? std::string("None")
+                                : "Project LUT (" + Glib::path_get_basename(snapshot_.output_lut) + ")");
+    if (!snapshot_.output_lut.empty())
+        look_.append("none", "None");
+    look_.set_active_id("project");
+    look_.set_tooltip_text("The output LUT is set in Project Settings; it is used by the preview too.");
+    grid_.attach(*label("Output LUT"), 0, r);
+    grid_.attach(look_, 1, r++);
     range_.append("all", "Whole project (" + format_time(snapshot_.duration(), snapshot_.fps()) + ")");
     if (snapshot_.in_point >= 0 || snapshot_.out_point >= 0) {
         const Micros a = std::max<Micros>(0, snapshot_.in_point);
@@ -379,7 +400,7 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
 
     for (auto *w : std::initializer_list<Gtk::ComboBoxText *>{&format_, &size_, &fps_, &quality_, &speed_, &audio_, &range_})
         w->signal_changed().connect([this] { update_estimate(); });
-    loudnorm_.signal_toggled().connect([this] { update_estimate(); });
+    loudness_.signal_changed().connect([this] { update_estimate(); });
     format_.signal_changed().connect([this] { on_format(); });
     name_.signal_changed().connect([this] { update_estimate(); });
     name_.signal_activate().connect([this] { start(); });
@@ -481,7 +502,7 @@ void ExportDialog::apply_preset(const std::string &id) {
     audio_.set_active_id(std::to_string(s.audio_bitrate));
     if (audio_.get_active_row_number() < 0)
         audio_.set_active_id("192000");
-    loudnorm_.set_active(s.loudnorm);
+    loudness_.set_active_id(s.loudnorm ? "-14" : "0");
     update_estimate();
 }
 
@@ -515,7 +536,11 @@ ExportSettings ExportDialog::settings() const {
     }
     s.audio_codec = f->acodec;
     s.audio_bitrate = std::atoi(audio_.get_active_id().c_str());
-    s.loudnorm = loudnorm_.get_active();
+    s.loudnorm = false;
+    s.loudness_target = std::atof(loudness_.get_active_id().c_str());
+    if (const LoudnessTarget *t = loudness_target_for(s.loudness_target))
+        s.true_peak = t->true_peak;
+    s.lut_from_project = look_.get_active_id() != "none";
     if (range_.get_active_id() == "inout") {
         s.start = std::max<Micros>(0, snapshot_.in_point);
         s.end = snapshot_.out_point >= 0 ? snapshot_.out_point : -1;
@@ -651,7 +676,14 @@ void ExportDialog::finish() {
                       Glib::path_get_basename(target_).c_str(), human_size(bytes).c_str(), result_.wall_seconds,
                       result_.realtime_factor);
         done_title_.set_text("Your video is ready");
-        done_detail_.set_text(std::string(buf) + "\n" + Glib::path_get_dirname(target_));
+        std::string sound;
+        if (result_.loudness_after.valid) {
+            // PW4: the output measurement report.
+            sound = "\nSound: " + loudness_summary(result_.loudness_after);
+            if (result_.loudness_before.valid)
+                sound += "  (mix was " + loudness_summary(result_.loudness_before) + ")";
+        }
+        done_detail_.set_text(std::string(buf) + sound + "\n" + Glib::path_get_dirname(target_));
         stack_.set_visible_child("done");
     } else if (result_.cancelled) {
         stack_.set_visible_child("setup");

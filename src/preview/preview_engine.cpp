@@ -202,6 +202,7 @@ void PreviewEngine::publish(PreviewFrame f) {
 }
 
 void PreviewEngine::audio_run(Micros start) {
+    loudness_.reset();  // each play is measured from its start
     Project snap;
     {
         std::lock_guard<std::mutex> lock(project_mutex_);
@@ -260,6 +261,7 @@ void PreviewEngine::audio_run(Micros start) {
                 s *= vol;
         meters_[0] = mixer->peak(0) * vol;
         meters_[1] = mixer->peak(1) * vol;
+        loudness_.feed(f.get());  // the mix, before the monitor volume
         if (device && !out.write(buf.data(), n)) {
             device = false;
             sound_ok_ = false;

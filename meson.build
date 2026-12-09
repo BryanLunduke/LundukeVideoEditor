@@ -51,6 +51,7 @@ engine_lib = static_library(
     'src/engine/samples.cpp',
     'src/engine/colour.cpp',
     'src/engine/grade.cpp',
+    'src/engine/loudness.cpp',
   ),
   dependencies: [av_deps, pangocairo_dep, glib_dep, thread_dep],
 )
@@ -294,6 +295,15 @@ test_formats = executable(
   install: false,
 )
 test('formats', test_formats, timeout: 300)
+
+# PW4: loudness measurement and normalisation.
+test_loudness = executable(
+  'test_loudness',
+  files('tests/test_loudness.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('loudness', test_loudness, timeout: 300)
 
 test_export = executable(
   'test_export',

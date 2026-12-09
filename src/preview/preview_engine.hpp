@@ -10,6 +10,7 @@
 // always wins over playback.
 
 #include "../engine/compositor.hpp"
+#include "../engine/loudness.hpp"
 #include "audio_output.hpp"
 #include "../engine/timeline.hpp"
 
@@ -70,6 +71,9 @@ public:
     // Monitor volume (0..1), not saved in the project.
     void set_monitor_volume(double v) { monitor_volume_ = float(v); }
     float meter(int channel) const { return meters_[channel & 1]; }
+    // EBU R128 loudness of what has played since play started (PW4).
+    Loudness loudness() const { return loudness_.result(); }
+    void reset_loudness() { loudness_.reset(); }
     bool sound_ok() const { return sound_ok_; }
     std::string sound_error();
     // The playhead reached the end and playback stopped.
@@ -132,6 +136,7 @@ private:
     std::atomic<std::int64_t> audio_clock_wall_{0};  // steady_clock us when audio_clock_ was set
     std::atomic<float> monitor_volume_{1.0f};
     std::atomic<float> meters_[2] = {{0.f}, {0.f}};
+    LoudnessMeter loudness_;
     std::atomic<bool> sound_ok_{true};
     std::mutex error_mutex_;
     std::string sound_error_;
