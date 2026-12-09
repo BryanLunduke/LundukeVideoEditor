@@ -1,3 +1,30 @@
+lunduke-video-editor (0.5.0~fix-1) UNRELEASED; urgency=medium
+
+  * Review round 1 fixes (dev/test build, not for release).
+  * Quitting during an export asks first (finish then quit, cancel and
+    quit, or keep exporting); closing a fullscreen window leaves fullscreen.
+  * Preview: frame clock fixed for long timelines, probe cache and no
+    original opened when a proxy is used, next clip opened ahead while
+    playing, live zoom keyframes without graph rebuilds, seeks while
+    playing keep the audio thread, cheaper per-frame source eviction.
+  * Idle CPU: no 30 Hz repaint while paused; cached timeline filmstrips.
+  * Timeline: offline clips marked, one timecode format, short overlay
+    rows tidy, even track-header buttons, V1 and A1 shown by default.
+  * Focus Mode moves to Ctrl+Shift+F (Tab moves focus again) and focused
+    controls show a ring.
+  * Export dialog and shortcuts overlay fit and scroll on 1366x768.
+  * Hardening: export writer cleans up on errors, text and time values
+    clamped on load, colour panel job timer can't outlive the panel.
+  * Messages: proper plurals, plain-language import and damaged-project
+    errors; Clip menu follows the selection; undo back to the saved state
+    is clean.
+  * Memory and disk: 128 MB undo budget, LUT cache of 8, cached proxies,
+    thumbnails and peaks unused for 30 days are pruned at startup.
+  * Brighter secondary text and ruler ticks; offline bin tiles say
+    "Offline" with the how-to in a tooltip.
+
+ -- Bryan Lunduke <bryanlunduke@gmail.com>  Wed, 09 Dec 2026 16:15:47 -0600
+
 lunduke-video-editor (0.4.0~film-1) UNRELEASED; urgency=medium
 
   * Film round 1 (dev/test build, not for release).
