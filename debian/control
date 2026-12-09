@@ -33,7 +33,8 @@ Description: Lunduke Video Editor, a simple GTK 3 video editor for LCOS
  unlinked and trimmed on their own; split, trim, ripple delete, snapping
  and markers; text and image overlays edited on the preview; live video
  and audio effects with a crossfade; background proxies; and one-dialog
- export with presets. Projects are saved as .lve files with autosave and
+ export with presets. Clip speed, freeze frames, keyframes, captions and
+ voice-over recording. Projects are saved as .lve files with autosave and
  crash recovery.
  .
  This is an early development build.
