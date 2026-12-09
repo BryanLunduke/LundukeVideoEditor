@@ -129,6 +129,14 @@ test_drag_cancel = executable(
 )
 test('drag_cancel', test_drag_cancel)
 
+# Playhead timecode bubble vs marker flags.
+test_bubble_place = executable(
+  'test_bubble_place',
+  files('tests/test_bubble_place.cpp'),
+  install: false,
+)
+test('bubble_place', test_bubble_place)
+
 
 test_project_io = executable(
   'test_project_io',

@@ -5,6 +5,7 @@
 #include "../engine/effects.hpp"
 #include "glyphs.hpp"
 #include "theme.hpp"
+#include "bubble_place.hpp"
 #include "ui_util.hpp"
 
 #include <algorithm>
@@ -791,16 +792,44 @@ bool TimelineView::on_draw_canvas(const Cairo::RefPtr<Cairo::Context> &cr) {
         int tw, th;
         layout->get_pixel_size(tw, th);
         const double bw = tw + 12;
-        rounded_rect(cr, px - bw / 2, 2, bw, 17, 4);
+        // Never cover a marker flag: sit beside the line, or under the ruler.
+        std::vector<ui::Span> flags;
+        for (const auto &f : marker_flags_)
+            flags.push_back({f.first, f.first + f.second});
+        const ui::BubblePlace bp = ui::place_playhead_bubble(px, bw, flags, canvas_.get_allocated_width());
+        const double bl = std::round(bp.left);
+        double top = 2;
+        if (bp.side == ui::BubbleSide::Below)
+            top = kRuler + 3;
+        rounded_rect(cr, bl, top, bw, 17, 4);
         cr->set_source_rgb(ph.r, ph.g, ph.b);
         cr->fill();
-        cr->move_to(px - 5, 18);
-        cr->line_to(px + 5, 18);
-        cr->line_to(px, 24);
+        switch (bp.side) {
+        case ui::BubbleSide::Centre:
+            cr->move_to(px - 5, 18);
+            cr->line_to(px + 5, 18);
+            cr->line_to(px, 24);
+            break;
+        case ui::BubbleSide::Right:  // pointer on the left edge, toward the line
+            cr->move_to(bl + 1, top + 4);
+            cr->line_to(bl + 1, top + 13);
+            cr->line_to(bl - 5, top + 8.5);
+            break;
+        case ui::BubbleSide::Left:  // pointer on the right edge
+            cr->move_to(bl + bw - 1, top + 4);
+            cr->line_to(bl + bw - 1, top + 13);
+            cr->line_to(bl + bw + 5, top + 8.5);
+            break;
+        case ui::BubbleSide::Below:  // pointer on top, up to the ruler
+            cr->move_to(px - 5, top + 1);
+            cr->line_to(px + 5, top + 1);
+            cr->line_to(px, top - 5);
+            break;
+        }
         cr->close_path();
         cr->fill();
         cr->set_source_rgb(1, 1, 1);
-        cr->move_to(std::round(px - tw / 2.0), 2 + (17 - th) / 2.0);
+        cr->move_to(std::round(bl + (bw - tw) / 2.0), top + (17 - th) / 2.0);
         layout->show_in_cairo_context(cr);
     }
 
