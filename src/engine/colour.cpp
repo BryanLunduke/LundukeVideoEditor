@@ -80,6 +80,43 @@ ColourTags resolve_colour(ColourTags t, int w, int h, AVPixelFormat fmt) {
     return t;
 }
 
+ColourTags interpret_colour(ColourTags t, int space, int range) {
+    switch (space) {
+    case 1:
+        t.matrix = AVCOL_SPC_BT709;
+        t.primaries = AVCOL_PRI_BT709;
+        t.trc = AVCOL_TRC_BT709;
+        break;
+    case 2:
+        t.matrix = AVCOL_SPC_SMPTE170M;
+        t.primaries = AVCOL_PRI_SMPTE170M;
+        t.trc = AVCOL_TRC_SMPTE170M;
+        break;
+    case 3:
+        t.matrix = AVCOL_SPC_BT2020_NCL;
+        t.primaries = AVCOL_PRI_BT2020;
+        t.trc = AVCOL_TRC_BT2020_10;
+        break;
+    case 4:
+        t.matrix = AVCOL_SPC_BT2020_NCL;
+        t.primaries = AVCOL_PRI_BT2020;
+        t.trc = AVCOL_TRC_SMPTE2084;
+        break;
+    case 5:
+        t.matrix = AVCOL_SPC_BT2020_NCL;
+        t.primaries = AVCOL_PRI_BT2020;
+        t.trc = AVCOL_TRC_ARIB_STD_B67;
+        break;
+    default:
+        break;
+    }
+    if (range == 1)
+        t.range = AVCOL_RANGE_MPEG;
+    else if (range == 2)
+        t.range = AVCOL_RANGE_JPEG;
+    return t;
+}
+
 Gamut gamut_of(const ColourTags &t) {
     if (t.primaries == AVCOL_PRI_BT2020)
         return Gamut::Rec2020;

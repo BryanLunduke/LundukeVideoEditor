@@ -267,6 +267,15 @@ test_10bit = executable(
 )
 test('10bit', test_10bit, timeout: 300)
 
+# FW2: interpret footage overrides.
+test_interpret = executable(
+  'test_interpret',
+  files('tests/test_interpret.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('interpret', test_interpret, timeout: 120)
+
 test_export = executable(
   'test_export',
   files('tests/test_export.cpp'),

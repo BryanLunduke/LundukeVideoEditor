@@ -619,6 +619,25 @@ bool Project::remove(int clip_id, bool with_link, bool ripple, bool *rippled) {
     return true;
 }
 
+bool Project::interpret_rate(int clip_id, double fps, double file_fps) {
+    Clip *c = clip(clip_id);
+    if (!c || !editable(clip_id) || c->kind != ClipKind::Media || file_fps <= 0 || fps < 0)
+        return false;
+    const double speed = fps > 0 ? fps / file_fps : 1.0;
+    if (speed < kMinSpeed - 1e-9 || speed > kMaxSpeed + 1e-9)
+        return false;
+    Project tmp = *this;
+    if (std::fabs(tmp.clip(clip_id)->speed - speed) > 1e-9 && !tmp.set_speed(clip_id, speed))
+        return false;
+    tmp.clip(clip_id)->interp.fps = fps;
+    if (const int l = tmp.clip(clip_id)->link)
+        if (Clip *p = tmp.clip(l))
+            p->interp.fps = fps;
+    *this = std::move(tmp);
+    touch();
+    return true;
+}
+
 bool Project::set_speed(int clip_id, double speed, bool with_link) {
     const Clip *c0 = clip(clip_id);
     if (!c0 || !editable(clip_id) || c0->kind != ClipKind::Media || c0->hold > 0)

@@ -149,8 +149,9 @@ std::string Compositor::alpha_join(const std::string &pic, const std::string &al
            av_get_pix_fmt_name(work_alpha_) + out + ";";
 }
 
-ColourTags Compositor::layer_colour(const Clip &, FrameSource &src) const {
-    return resolve_colour(src.colour(), src.width(), src.height(), src.pix_fmt());
+ColourTags Compositor::layer_colour(const Clip &c, FrameSource &src) const {
+    return interpret_colour(resolve_colour(src.colour(), src.width(), src.height(), src.pix_fmt()), c.interp.space,
+                            c.interp.range);
 }
 
 FrameSource &Compositor::source(const Clip &clip) {

@@ -154,6 +154,10 @@ int project_format_needed(const Project &p) {
     if (p.precision != 8)
         return 3;
     for (const auto &t : p.tracks)
+        for (const auto &c : t.clips)
+            if (c.interp.any())
+                return 3;
+    for (const auto &t : p.tracks)
         if (t.captions)
             return 2;
     for (const auto &t : p.tracks)
@@ -214,6 +218,9 @@ std::string project_to_xml(const Project &p, const std::string &base) {
                      attr_i("anim-in", int(s.anim_in)) + attr_i("anim-out", int(s.anim_out)) + ">" + esc(s.text) +
                      "</text>\n";
             }
+            if (c.interp.any())
+                x += "      <interpret" + attr_i("space", c.interp.space) + attr_i("range", c.interp.range) +
+                     attr("fps", c.interp.fps) + attr_i("field", c.interp.field) + "/>\n";
             for (const auto &kv : c.keys)
                 for (const Key &k : kv.second)
                     x += "      <key" + attr("p", kv.first) + attr_i("t", k.t) + attr("v", k.v) + "/>\n";
@@ -451,6 +458,13 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
             return;
         k.push_back({get_i(n, v, "t", 0), val});
         std::stable_sort(k.begin(), k.end(), [](const Key &a, const Key &b) { return a.t < b.t; });
+    } else if (std::strcmp(el, "interpret") == 0 && st.clip) {
+        Interpret &in = st.clip->interp;
+        in.space = int(std::clamp<long long>(get_i(n, v, "space", 0), 0, 5));
+        in.range = int(std::clamp<long long>(get_i(n, v, "range", 0), 0, 2));
+        const double f = get_d(n, v, "fps", 0);
+        in.fps = std::isfinite(f) && f > 0 && f <= 1000 ? f : 0;
+        in.field = int(std::clamp<long long>(get_i(n, v, "field", 0), 0, 3));
     } else if (std::strcmp(el, "param") == 0 && st.effect) {
         st.effect->params[get_s(n, v, "name")] = get_d(n, v, "value", 0);
     }

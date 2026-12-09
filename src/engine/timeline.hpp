@@ -102,6 +102,20 @@ struct Key {
 // linear; before the first and after the last they hold.
 const std::vector<std::string> &key_properties();
 
+// "Interpret footage as..." (FW2): per-clip overrides for files whose tags
+// are wrong or missing. 0 everywhere = believe the file.
+struct Interpret {
+    // 0 auto, 1 BT.709, 2 BT.601, 3 BT.2020, 4 BT.2020 PQ (HDR), 5 BT.2020 HLG (HDR)
+    int space = 0;
+    int range = 0;    // 0 auto, 1 limited, 2 full
+    double fps = 0;   // 0 = the file's rate; else play the frames at this rate
+    int field = 0;    // 0 auto, 1 progressive, 2 top field first, 3 bottom field first
+    bool any() const { return space || range || fps > 0 || field; }
+    bool operator==(const Interpret &o) const {
+        return space == o.space && range == o.range && fps == o.fps && field == o.field;
+    }
+};
+
 struct Clip {
     int id = 0;
     ClipKind kind = ClipKind::Media;
@@ -132,6 +146,7 @@ struct Clip {
     Micros hold = 0;
     // Keyframes per property, sorted by time.
     std::map<std::string, std::vector<Key>> keys;
+    Interpret interp;  // FW2
 
     Micros duration() const {
         if (hold > 0)
@@ -324,6 +339,12 @@ public:
     // partners) move to make room or close up. False, changing nothing, if
     // that would make anything overlap.
     bool set_speed(int clip_id, double speed, bool with_link = true);
+    // Interpret a clip's frames as running at `fps` (FW2): a 60 fps file
+    // read as 24 fps plays in slow motion, frame for frame. `file_fps` is
+    // the file's own rate; fps 0 goes back to the file's rate. Linked
+    // partners follow (through set_speed). False if the result is outside
+    // the speed limits or would overlap.
+    bool interpret_rate(int clip_id, double fps, double file_fps);
     static constexpr double kMaxClipVolume = 4.0;  // +12 dB
     static constexpr double kMinSpeed = 0.25, kMaxSpeed = 4.0;
     // Freeze frame: split the clip under t (and its linked partner) and put a

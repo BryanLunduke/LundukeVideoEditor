@@ -31,6 +31,10 @@ struct ColourTags {
 // Fill in what the file left unspecified, the way players do.
 ColourTags resolve_colour(ColourTags tags, int width, int height, AVPixelFormat fmt);
 
+// Apply an "Interpret footage" override (Interpret::space / range codes,
+// 0 = keep) to resolved tags.
+ColourTags interpret_colour(ColourTags resolved, int space, int range);
+
 // Families the conversion cares about.
 enum class Gamut { Rec709, Rec2020, P3 };
 enum class Transfer { SDR, PQ, HLG };
