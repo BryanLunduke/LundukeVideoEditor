@@ -36,6 +36,24 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 
+// "1 file", "3 files" (U3: no more "file(s)").
+std::string count_of(std::size_t n, const std::string &one, const std::string &many) {
+    return std::to_string(n) + " " + (n == 1 ? one : many);
+}
+
+// A friendlier line for import and open failures; the library's own words
+// stay as the details.
+std::string import_problem(const std::string &name, const std::string &error) {
+    if (error.find("Invalid data") != std::string::npos || error.find("no video stream") != std::string::npos ||
+        error.find("no audio") != std::string::npos)
+        return name + ": not a video, sound or picture file this editor can read (" + error + ")";
+    if (error.find("No such file") != std::string::npos)
+        return name + ": the file is not there any more";
+    if (error.find("Permission denied") != std::string::npos)
+        return name + ": you don't have permission to read it";
+    return name + ": " + error;
+}
+
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
 long rss_kb(const char *key) {
@@ -1104,7 +1122,26 @@ bool MainWindow::open_project(const std::string &path) {
     std::vector<std::string> missing;
     preview_->pause();
     if (!editor_.load(path, &error, &missing)) {
-        message(*this, "Could not open \u201c" + Glib::path_get_basename(path) + "\u201d", error);
+        const std::string title = "Could not open \u201c" + Glib::path_get_basename(path) + "\u201d";
+        // XML parser errors ("Error on line 13 char 70: ...") mean a damaged
+        // or cut-off file: say that, with the parser's words as details (U3).
+        std::string body = error;
+        if (error.rfind("Error on line", 0) == 0 || error.find("Document ended unexpectedly") != std::string::npos ||
+            error.find("damaged") != std::string::npos)
+            body = "This project file is damaged or incomplete, so it can't be opened. An autosave or a backup copy "
+                   "may still have your work.\n\nDetails: " +
+                   error;
+        if (get_mapped()) {
+            message(*this, title, body);
+        } else {
+            // Opened from the command line: show the window first, so the
+            // message has something behind it.
+            auto conn = std::make_shared<sigc::connection>();
+            *conn = signal_map().connect([this, conn, title, body] {
+                conn->disconnect();
+                Glib::signal_timeout().connect_once([this, title, body] { message(*this, title, body); }, 300);
+            });
+        }
         return false;
     }
     if (!missing.empty()) {
@@ -1243,7 +1280,7 @@ void MainWindow::import_files(const std::vector<std::string> &files, Micros at, 
     for (const auto &f : files) {
         std::string error;
         if (!editor_.import(f, &error)) {
-            failed.push_back(Glib::path_get_basename(f) + ": " + error);
+            failed.push_back(import_problem(Glib::path_get_basename(f), error));
             continue;
         }
         ++n;
@@ -1256,12 +1293,13 @@ void MainWindow::import_files(const std::vector<std::string> &files, Micros at, 
         }
     }
     if (n)
-        hint("Imported " + std::to_string(n) + " file(s)" + (place ? " onto the timeline" : ""));
+        hint("Imported " + count_of(std::size_t(n), "file", "files") + (place ? " onto the timeline" : ""));
     if (!failed.empty()) {
         std::string list;
         for (const auto &x : failed)
             list += x + "\n";
-        message(*this, "Some files could not be imported", list, Gtk::MESSAGE_WARNING);
+        message(*this, failed.size() == 1 ? "A file could not be imported" : "Some files could not be imported", list,
+                Gtk::MESSAGE_WARNING);
     }
 }
 
@@ -1576,7 +1614,7 @@ void MainWindow::cmd_split() {
         n = p.split_all(t);
         return n > 0;
     });
-    hint(n ? "Split " + std::to_string(n) + " clip(s) at " + format_time(t, editor_.project.fps())
+    hint(n ? "Split " + count_of(std::size_t(n), "clip", "clips") + " at " + format_time(t, editor_.project.fps())
            : "No clip under the playhead to split");
 }
 
@@ -1675,7 +1713,7 @@ void MainWindow::cmd_captions_import() {
         message(*this, "No room for a captions track", "Remove a title track (there can be 4) and try again.");
         return;
     }
-    std::string h = "Imported " + std::to_string(added) + " caption(s) from " + Glib::path_get_basename(path);
+    std::string h = "Imported " + count_of(std::size_t(added), "caption", "captions") + " from " + Glib::path_get_basename(path);
     if (skipped || added < int(cues.size()))
         h += " (" + std::to_string(int(cues.size()) - added + skipped) + " skipped: unreadable or no room)";
     hint(h);
@@ -1711,7 +1749,7 @@ void MainWindow::cmd_captions_export() {
         message(*this, "Couldn't save the captions", e.what());
         return;
     }
-    hint("Saved " + std::to_string(cues.size()) + " caption(s) to " + Glib::path_get_basename(path));
+    hint("Saved " + count_of(cues.size(), "caption", "captions") + " to " + Glib::path_get_basename(path));
 }
 
 // FW8: sequences.
@@ -2080,11 +2118,12 @@ void MainWindow::cmd_import_edl() {
     for (const auto &m : editor_.project.media)
         if (!before.count(m.path))
             editor_.analyzer.add(m);
-    std::string msg = "Imported " + std::to_string(r.clips) + " clip(s) onto " + std::to_string(r.tracks.size()) + " new track(s)";
+    std::string msg = "Imported " + count_of(std::size_t(r.clips), "clip", "clips") + " onto " +
+                      count_of(r.tracks.size(), "new track", "new tracks");
     if (r.missing)
         msg += "; " + std::to_string(r.missing) + " offline (File \u203a Relink Missing Media)";
     if (r.skipped)
-        msg += "; " + std::to_string(r.skipped) + " event(s) skipped";
+        msg += "; " + count_of(std::size_t(r.skipped), "event", "events") + " skipped";
     hint(msg);
 }
 
@@ -2353,7 +2392,7 @@ void MainWindow::cmd_copy(bool cut) {
     editor_.clipboard = editor_.project.copy_clips(ids, timeline_->linked);
     const std::size_t n = editor_.clipboard.items.size();
     if (!cut) {
-        hint("Copied " + std::to_string(n) + " clip(s). Ctrl+V pastes them at the playhead.");
+        hint("Copied " + count_of(std::size_t(n), "clip", "clips") + ". Ctrl+V pastes them at the playhead.");
         update_actions();
         return;
     }
@@ -2363,7 +2402,7 @@ void MainWindow::cmd_copy(bool cut) {
         removed = p.remove_many(ids, linked, false);
         return removed > 0;
     });
-    hint("Cut " + std::to_string(n) + " clip(s). Ctrl+V pastes them at the playhead.");
+    hint("Cut " + count_of(std::size_t(n), "clip", "clips") + ". Ctrl+V pastes them at the playhead.");
     update_actions();
 }
 
@@ -2384,7 +2423,7 @@ void MainWindow::cmd_paste() {
         return;
     }
     editor_.select_set(made);
-    hint("Pasted " + std::to_string(made.size()) + " clip(s) at " + format_time(at, editor_.project.fps()));
+    hint("Pasted " + count_of(made.size(), "clip", "clips") + " at " + format_time(at, editor_.project.fps()));
 }
 
 void MainWindow::cmd_duplicate() {
@@ -2404,7 +2443,7 @@ void MainWindow::cmd_duplicate() {
         return;
     }
     editor_.select_set(made);
-    hint("Duplicated " + std::to_string(made.size()) + " clip(s)");
+    hint("Duplicated " + count_of(made.size(), "clip", "clips"));
 }
 
 void MainWindow::offer_relink(const std::vector<std::string> &first) {
@@ -2415,7 +2454,10 @@ void MainWindow::offer_relink(const std::vector<std::string> &first) {
             list += Glib::path_get_basename(missing[i]) + "   (" + Glib::path_get_dirname(missing[i]) + ")\n";
         if (missing.size() > 8)
             list += "\u2026and " + std::to_string(missing.size() - 8) + " more\n";
-        Gtk::MessageDialog d(*this, std::to_string(missing.size()) + " media file(s) are missing", false,
+        Gtk::MessageDialog d(*this,
+                             missing.size() == 1 ? std::string("1 media file is missing")
+                                                 : std::to_string(missing.size()) + " media files are missing",
+                             false,
                              Gtk::MESSAGE_WARNING, Gtk::BUTTONS_NONE, true);
         d.set_secondary_text(list + "\nLocate the first one and the others in the same folder are found too. "
                              "Until then the clips stay on the timeline and show as offline.");
@@ -2501,7 +2543,7 @@ void MainWindow::cmd_select_all() {
         for (const auto &c : t.clips)
             ids.push_back(c.id);
     editor_.select_set(ids);
-    hint(std::to_string(ids.size()) + " clip(s) selected");
+    hint(count_of(ids.size(), "clip", "clips") + " selected");
 }
 
 void MainWindow::cmd_delete(bool ripple) {
@@ -2514,7 +2556,7 @@ void MainWindow::cmd_delete(bool ripple) {
             n = p.remove_many(ids, linked, rip);
             return n > 0;
         });
-        hint("Deleted " + std::to_string(n) + " clip(s)");
+        hint("Deleted " + count_of(std::size_t(n), "clip", "clips"));
         return;
     }
     const int id = editor_.selected();
@@ -2877,7 +2919,7 @@ void MainWindow::cmd_remove_empty_tracks() {
         }
         return removed > 0;
     });
-    hint(removed ? "Removed " + std::to_string(removed) + " empty track(s)" : "No empty tracks to remove");
+    hint(removed ? "Removed " + count_of(std::size_t(removed), "empty track", "empty tracks") : "No empty tracks to remove");
 }
 
 void MainWindow::cmd_marker() {

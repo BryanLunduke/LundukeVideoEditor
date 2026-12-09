@@ -2188,7 +2188,8 @@ void TimelineView::update_box_selection(guint state) {
     }
     editor_.select_set(ids);
     char buf[64];
-    std::snprintf(buf, sizeof buf, "%zu clip(s) selected", editor_.selection().size());
+    std::snprintf(buf, sizeof buf, editor_.selection().size() == 1 ? "%zu clip selected" : "%zu clips selected",
+                  editor_.selection().size());
     signal_hint.emit(buf);
 }
 
