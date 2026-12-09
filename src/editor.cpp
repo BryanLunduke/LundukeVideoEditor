@@ -158,6 +158,19 @@ void Editor::end_drag() {
         signal_file.emit();
 }
 
+// U5: undo or redo back to the state that was saved (or autosaved) is
+// clean again. The snapshot gets a fresh revision when restored, so move the
+// saved revision along with it.
+void Editor::follow_restored() {
+    const std::uint64_t was = history.restored_revision();
+    if (was == 0)
+        return;
+    if (saved_revision_ == was)
+        saved_revision_ = project.revision();
+    if (autosaved_revision_ == was)
+        autosaved_revision_ = project.revision();
+}
+
 void Editor::undo() {
     if (dragging_)
         end_drag();
@@ -166,6 +179,8 @@ void Editor::undo() {
         std::lock_guard<std::mutex> lock(mutex);
         const int view = project.sequence_id;
         ok = history.undo(project);
+        if (ok)
+            follow_restored();
         // Switching sequences isn't an edit: stay on the one showing.
         if (ok && project.sequence_id != view) {
             const auto ids = project.sequence_ids();
@@ -191,6 +206,8 @@ void Editor::redo() {
         std::lock_guard<std::mutex> lock(mutex);
         const int view = project.sequence_id;
         ok = history.redo(project);
+        if (ok)
+            follow_restored();
         // Switching sequences isn't an edit: stay on the one showing.
         if (ok && project.sequence_id != view) {
             const auto ids = project.sequence_ids();
@@ -372,6 +389,7 @@ bool Editor::save(const std::string &path, std::string *error) {
     remove_autosave();
     path_ = path;
     saved_revision_ = copy.revision();
+    merge_key_.clear();  // the next edit is its own undo step back to here
     add_recent(path);
     signal_file.emit();
     return true;

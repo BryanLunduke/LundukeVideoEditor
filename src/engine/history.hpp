@@ -30,6 +30,10 @@ public:
     void clear();
     std::size_t undo_size() const { return undo_.size(); }
     std::size_t redo_size() const { return redo_.size(); }
+    // The revision the last undo/redo snapshot had before it was restored
+    // (and given a fresh one), so the editor can tell when undo walks back to
+    // the saved state (review-1 U5).
+    std::uint64_t restored_revision() const { return restored_; }
 
 private:
     struct Entry {
@@ -38,6 +42,7 @@ private:
     };
     std::deque<Entry> undo_, redo_;
     std::size_t limit_;
+    std::uint64_t restored_ = 0;
 };
 
 }  // namespace lve

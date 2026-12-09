@@ -119,6 +119,7 @@ private:
     std::string autosave_file() const;
 
     void prune_selection();
+    void follow_restored();
     int selected_ = 0;
     std::vector<int> selection_;
     lve::Micros playhead_ = 0;

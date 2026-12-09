@@ -253,6 +253,15 @@ test_drag_cancel = executable(
 )
 test('drag_cancel', test_drag_cancel)
 
+# Undo back to the saved state is clean again (review-1 U5).
+test_saved_state = executable(
+  'test_saved_state',
+  files('tests/test_saved_state.cpp', 'src/editor.cpp'),
+  dependencies: [gtkmm_dep, engine_dep],
+  install: false,
+)
+test('saved_state', test_saved_state)
+
 # Playhead timecode bubble vs marker flags.
 test_bubble_place = executable(
   'test_bubble_place',

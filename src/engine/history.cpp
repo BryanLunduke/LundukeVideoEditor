@@ -22,6 +22,7 @@ bool History::undo(Project &current) {
     Entry e = std::move(undo_.back());
     undo_.pop_back();
     redo_.push_back({current, e.label});
+    restored_ = e.project.revision();
     current = std::move(e.project);
     current.touch();
     return true;
@@ -33,6 +34,7 @@ bool History::redo(Project &current) {
     Entry e = std::move(redo_.back());
     redo_.pop_back();
     undo_.push_back({current, e.label});
+    restored_ = e.project.revision();
     current = std::move(e.project);
     current.touch();
     return true;
