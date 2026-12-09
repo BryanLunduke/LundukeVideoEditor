@@ -139,7 +139,10 @@ MediaBin::MediaBin(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 6), edi
     ib->set_halign(Gtk::ALIGN_CENTER);
     ib->signal_clicked().connect([this] { signal_import.emit(); });
     empty_.pack_start(*ib, Gtk::PACK_SHRINK);
+    empty_.show_all();
     empty_.set_no_show_all(true);
+    media_scroll_.show_all();
+    media_scroll_.set_no_show_all(true);
     media_page_.pack_start(empty_, Gtk::PACK_EXPAND_WIDGET);
 
     stack_.add(media_page_, "media");
@@ -361,8 +364,6 @@ void MediaBin::rebuild() {
     }
     const bool empty = editor_.project.media.empty();
     empty_.set_visible(empty);
-    if (empty)
-        empty_.show_all();
     media_scroll_.set_visible(!empty);
     media_box_.show_all();
     (void)shown;

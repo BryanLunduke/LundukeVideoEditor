@@ -78,6 +78,14 @@ Inspector::Inspector(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8), e
             sync_gallery();
     });
     stack_.property_visible_child_name().signal_changed().connect([this] { sync_gallery(); });
+    // sync() shows and hides these; keep the window's show_all() off them.
+    for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{
+             &clip_empty_, &clip_head_, &clip_info_, &size_card_, &fit_seg_, &xf_grid_, &sound_card_, &link_row_,
+             &start_card_, &text_empty_, &text_controls_}) {
+        w->show_all();
+        w->set_no_show_all(true);
+    }
+    text_tab_->set_no_show_all(true);
     sync();
 }
 
