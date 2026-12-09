@@ -46,6 +46,7 @@ engine_lib = static_library(
     'src/engine/captions.cpp',
     'src/engine/compositor.cpp',
     'src/engine/audio_mixer.cpp',
+    'src/engine/audio_sync.cpp',
     'src/engine/writer.cpp',
     'src/engine/exporter.cpp',
     'src/engine/samples.cpp',
@@ -414,3 +415,12 @@ test_trim_edits = executable(
   install: false,
 )
 test('trim_edits', test_trim_edits)
+
+# FW9: dual-system sound sync.
+test_audio_sync = executable(
+  'test_audio_sync',
+  files('tests/test_audio_sync.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('audio_sync', test_audio_sync, timeout: 120)

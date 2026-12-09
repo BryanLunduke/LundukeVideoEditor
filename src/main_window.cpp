@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "main_window.hpp"
 
+#include "engine/audio_sync.hpp"
 #include "engine/captions.hpp"
 
 #include "engine/effects.hpp"
@@ -20,6 +21,7 @@
 #include <cstring>
 #include <fstream>
 #include <random>
+#include <thread>
 
 #include <glib/gstdio.h>
 
@@ -389,6 +391,7 @@ void MainWindow::build_actions() {
     add_action("duplicate", [this] { cmd_duplicate(); });
     add_action("toggle-link", [this] { cmd_toggle_link(); });
     add_action("detach-audio", [this] { cmd_detach_audio(); });
+    add_action("sync-sound", [this] { cmd_sync_sound(); });
     add_action("crossfade", [this] { cmd_crossfade(true); });
     add_action("dip-black", [this] { cmd_transition(TransitionType::DipBlack); });
     add_action("dip-white", [this] { cmd_transition(TransitionType::DipWhite); });
@@ -584,6 +587,7 @@ void MainWindow::build_menu() {
     sep(*clip);
     item(*clip, "_Link / Unlink Audio", "toggle-link", "<Primary>l");
     item(*clip, "_Detach Audio", "detach-audio");
+    item(*clip, "S_ync Sound from a Recorder\u2026", "sync-sound");
     sep(*clip);
     auto *trans = Gtk::manage(new Gtk::MenuItem("_Transition In", true));
     auto *tm = Gtk::manage(new Gtk::Menu());
@@ -892,6 +896,7 @@ void MainWindow::update_actions() {
         enable("speed-" + std::to_string(pc), timed && c->hold == 0);
     enable("toggle-link", editable && (c->link || (c->pair && p.clip(c->pair))));
     enable("detach-audio", editable && c->link && p.track_of(id)->kind != TrackKind::Audio);
+    enable("sync-sound", editable && c->kind == ClipKind::Media && p.track_of(id)->picture());
     const bool can_trans = editable && p.previous_adjacent(id);
     for (const char *a : {"crossfade", "dip-black", "dip-white", "wipe", "slide"})
         enable(a, can_trans);
@@ -2116,6 +2121,163 @@ void MainWindow::open_trim_entry(const std::string &start) {
     trim_pop_.popup();
     trim_entry_.grab_focus();
     trim_entry_.set_position(-1);
+}
+
+// FW9: line up a separate sound recording with the selected video clip
+// from the waveforms, put it under the clip and link the two. An unlinked
+// sound clip selected with it is used (moved into place); otherwise pick a
+// sound file from the bin or the disk.
+void MainWindow::cmd_sync_sound() {
+    const Project &p0 = editor_.project;
+    const int vid = editor_.selected();
+    const Clip *v = p0.clip(vid);
+    if (!v || v->kind != ClipKind::Media || !p0.track_of(vid)->picture()) {
+        hint("Select a video clip to sync sound to");
+        return;
+    }
+    if (v->speed != 1.0 || v->hold > 0) {
+        hint("Sync works on clips at normal speed");
+        return;
+    }
+    const std::string cam_path = v->path;
+    const Micros cam_in = v->in, cam_out = v->out;
+    int audio_id = 0;
+    std::string rec_path;
+    for (int id : editor_.selection()) {
+        const Clip *a = p0.clip(id);
+        if (a && id != vid && a->link != vid && p0.track_of(id)->kind == TrackKind::Audio && a->kind == ClipKind::Media) {
+            audio_id = id;
+            rec_path = a->path;
+            break;
+        }
+    }
+    if (rec_path.empty()) {
+        Gtk::Dialog d("Sync Sound", *this, true);
+        d.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
+        d.add_button("_Sync", Gtk::RESPONSE_OK);
+        d.set_default_response(Gtk::RESPONSE_OK);
+        auto *box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8));
+        box->set_border_width(14);
+        auto *intro = Gtk::manage(new Gtk::Label(
+            "Pick the sound recorder's file for \u201c" + v->name +
+            "\u201d. It is lined up from the sound both recorded and goes under the clip, linked to it. "
+            "The camera's own sound stays, muted."));
+        intro->set_line_wrap(true);
+        intro->set_max_width_chars(52);
+        intro->set_xalign(0);
+        box->pack_start(*intro, Gtk::PACK_SHRINK);
+        Gtk::ComboBoxText bin;
+        for (const auto &m : p0.media)
+            if (m.has_audio && m.path != cam_path)
+                bin.append(m.path, m.name);
+        Gtk::FileChooserButton file("Choose a sound file", Gtk::FILE_CHOOSER_ACTION_OPEN);
+        auto filt = Gtk::FileFilter::create();
+        filt->set_name("Sound and video");
+        filt->add_mime_type("audio/*");
+        filt->add_mime_type("video/*");
+        file.add_filter(filt);
+        auto *g = Gtk::manage(new Gtk::Grid());
+        g->set_row_spacing(8);
+        g->set_column_spacing(10);
+        auto *l1 = Gtk::manage(new Gtk::Label("From the bin"));
+        auto *l2 = Gtk::manage(new Gtk::Label("Or a file"));
+        l1->set_xalign(0);
+        l2->set_xalign(0);
+        g->attach(*l1, 0, 0);
+        g->attach(bin, 1, 0);
+        g->attach(*l2, 0, 1);
+        g->attach(file, 1, 1);
+        bin.set_hexpand(true);
+        // Prefer a sound-only file (a recorder's) when there is one.
+        for (const auto &m : p0.media)
+            if (m.type == MediaType::Audio && m.path != cam_path) {
+                bin.set_active_id(m.path);
+                break;
+            }
+        file.signal_file_set().connect([&] { bin.unset_active(); });
+        bin.signal_changed().connect([&] {
+            if (bin.get_active_row_number() >= 0)
+                file.unselect_all();
+        });
+        box->pack_start(*g, Gtk::PACK_SHRINK);
+        d.get_content_area()->pack_start(*box, Gtk::PACK_EXPAND_WIDGET);
+        d.show_all();
+        if (d.run() != Gtk::RESPONSE_OK)
+            return;
+        rec_path = !file.get_filename().empty() ? file.get_filename() : std::string(bin.get_active_id());
+        if (rec_path.empty()) {
+            hint("No sound file picked");
+            return;
+        }
+    }
+    MediaItem rm;
+    if (const MediaItem *m = p0.media_item(rec_path)) {
+        rm = *m;
+    } else {
+        std::string err;
+        if (!probe_media(rec_path, rm, &err)) {
+            message(*this, "Can't use that file", err);
+            return;
+        }
+    }
+
+    // Find the offset on a thread, with a progress dialog.
+    Gtk::Dialog d("Syncing sound", *this, true);
+    d.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
+    auto *box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8));
+    box->set_border_width(14);
+    auto *lab = Gtk::manage(new Gtk::Label("Listening to \u201c" + rm.name + "\u201d\u2026"));
+    lab->set_xalign(0);
+    Gtk::ProgressBar bar;
+    bar.set_size_request(360, -1);
+    box->pack_start(*lab, Gtk::PACK_SHRINK);
+    box->pack_start(bar, Gtk::PACK_SHRINK);
+    d.get_content_area()->pack_start(*box, Gtk::PACK_EXPAND_WIDGET);
+    std::atomic<double> prog{0};
+    std::atomic<bool> stop{false}, done{false};
+    SyncResult res;
+    std::thread job([&] {
+        res = find_sync(cam_path, cam_in, cam_out, rec_path, [&](double x) { prog = x; }, &stop);
+        done = true;
+    });
+    auto conn = Glib::signal_timeout().connect(
+        [&] {
+            bar.set_fraction(prog.load());
+            if (done.load())
+                d.response(Gtk::RESPONSE_OK);
+            return true;
+        },
+        100);
+    d.show_all();
+    const int resp = d.run();
+    if (resp != Gtk::RESPONSE_OK)
+        stop = true;
+    job.join();
+    conn.disconnect();
+    d.hide();
+    if (resp != Gtk::RESPONSE_OK || stop.load())
+        return;
+    if (!res.ok) {
+        message(*this, "Couldn't sync the sound", res.error);
+        return;
+    }
+    std::string err;
+    int aid = 0;
+    const bool ok = editor_.edit("Sync sound", [&](Project &p) {
+        aid = apply_sync(p, vid, rm, res.offset, audio_id, &err);
+        return aid != 0;
+    });
+    if (!ok || !aid) {
+        message(*this, "Couldn't place the synced sound", err);
+        return;
+    }
+    if (!p0.media_item(rec_path) && editor_.project.media_item(rec_path))
+        editor_.analyzer.add(rm);
+    char buf[160];
+    std::snprintf(buf, sizeof buf, "Sound synced: the recording is %s%.3f s from the clip (match %.1f\u00d7)",
+                  res.offset >= 0 ? "+" : "\u2212", std::fabs(double(res.offset) / kSecond), res.confidence);
+    hint(buf);
+    editor_.select(vid);
 }
 
 void MainWindow::cmd_add_adjustment() {
