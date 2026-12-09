@@ -16,12 +16,16 @@ namespace lve {
 
 // One track as a CMX 3600 EDL (record timecode from 01:00:00:00). Text and
 // adjustment clips are left out (noted in a comment). With markers, the
-// project's markers are written as locators.
+// project's markers are written as locators. Nested sequences are flattened:
+// each one becomes the clips it shows (top full-frame picture layer, first
+// sound track), with their own files and source timecode.
 std::string export_edl(const Project &p, int track_id, const std::string &title, bool markers);
 
 // The tracks worth an EDL each: picture and sound tracks with media clips.
 std::vector<int> edl_tracks(const Project &p);
 
+// Nested sequences: FCPXML compound clips (a <media> holding the sequence,
+// used through <ref-clip>); OTIO a Stack of the sequence's tracks.
 std::string export_fcpxml(const Project &p, const std::string &name);
 std::string export_otio(const Project &p, const std::string &name);
 

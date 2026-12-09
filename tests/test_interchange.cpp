@@ -214,6 +214,63 @@ int main(int argc, char **argv) {
     CHECK(contains(ot, "\"kind\": \"Audio\""));
     write_file(out + "/edit.otio", ot);
 
+    // ---- Nested sequences (fix 5). "Reel 1": A 0..20 (from 0), B 20..50
+    // (from 10) over A's sound 0..50. The main sequence has it at 5 trimmed
+    // 5 frames in, and again at 100 at 2x.
+    {
+        Project n;
+        n.fps_num = 25;
+        n.width = 1920;
+        n.height = 1080;
+        n.add_media(ma);
+        n.add_media(mb);
+        const int mv = n.add_track(TrackKind::Video, "Video 1");
+        const int ma1 = n.add_track(TrackKind::Audio, "Audio 1");
+        const int reel = n.new_sequence("Reel 1");
+        CHECK(n.open_sequence(reel));
+        const int rv = n.tracks[0].id, ra = n.tracks[1].id;
+        CHECK(n.add_clip(rv, clip(a, "Interview A.mkv", 0, 20 * F, 0)));
+        CHECK(n.add_clip(rv, clip(b, "Cutaway B.mkv", 10 * F, 40 * F, 20 * F)));
+        CHECK(n.add_clip(ra, clip(a, "Interview A.mkv", 0, 50 * F, 0)));
+        CHECK(n.open_sequence(1));
+        const int n1 = n.nest_sequence(reel, mv, ma1, 0);
+        CHECK(n1 > 0 && n.trim_in(n1, 5 * F));
+        const int n2 = n.nest_sequence(reel, mv, ma1, 100 * F);
+        CHECK(n2 > 0 && n.set_speed(n2, 2.0));
+        CHECK(n.validate().empty());
+
+        // EDL: the reel's own cuts, with their source timecode.
+        const std::string ne = export_edl(n, mv, "Nested", false);
+        std::fprintf(stderr, "%s", ne.c_str());
+        CHECK(contains(ne, "001  AX       V     C        00:00:00:05 00:00:00:20 01:00:00:05 01:00:00:20"));
+        CHECK(contains(ne, "002  AX       V     C        00:00:00:10 00:00:01:15 01:00:00:20 01:00:02:00"));
+        CHECK(contains(ne, "003  AX       V     C        00:00:00:00 00:00:00:10 01:00:04:00 01:00:04:10"));
+        CHECK(contains(ne, "M2   AX       050.0                00:00:00:00"));
+        CHECK(contains(ne, "004  AX       V     C        00:00:00:10 00:00:01:00 01:00:04:10 01:00:05:00"));
+        CHECK(contains(ne, "M2   AX       050.0                00:00:00:10"));
+        CHECK(contains(ne, "* FROM SEQUENCE: Reel 1"));
+        CHECK(contains(ne, "* SOURCE FILE: " + b));
+        CHECK(ne.find("sequence:") == std::string::npos);
+        const std::string na = export_edl(n, ma1, "Nested", false);
+        CHECK(contains(na, "001  AX       AA    C        00:00:00:05 00:00:02:00 01:00:00:05 01:00:02:00"));
+        write_file(out + "/nested-v1.edl", ne);
+
+        // FCPXML: the reel is a compound clip (media + sequence), used twice.
+        const std::string nf = export_fcpxml(n, "Nested");
+        CHECK(contains(nf, "<media id=\"r4\" name=\"Reel 1\">"));
+        CHECK(contains(nf, "<ref-clip ref=\"r4\" name=\"Reel 1\" offset=\"1/5s\" start=\"1/5s\" duration=\"9/5s\" srcEnable=\"video\">"));
+        CHECK(contains(nf, "<ref-clip ref=\"r4\" name=\"Reel 1\" offset=\"4s\""));
+        CHECK(nf.find("sequence:") == std::string::npos);
+        CHECK(nf.find("<media id") < nf.find("<library>"));
+        write_file(out + "/nested.fcpxml", nf);
+
+        // OTIO: the reel is a Stack inside the track.
+        const std::string no = export_otio(n, "Nested");
+        CHECK(contains(no, "\"OTIO_SCHEMA\": \"Stack.1\", \"name\": \"Reel 1\""));
+        CHECK(no.find("sequence:") == std::string::npos);
+        write_file(out + "/nested.otio", no);
+    }
+
     if (argc <= 1)
         tu::rm_tree(dir);
     else

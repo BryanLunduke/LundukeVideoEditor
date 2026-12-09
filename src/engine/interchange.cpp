@@ -13,6 +13,7 @@
 #include <regex>
 #include <set>
 #include <sstream>
+#include <tuple>
 
 namespace lve {
 
@@ -122,9 +123,185 @@ std::vector<int> edl_tracks(const Project &p) {
     return r;
 }
 
+// ---------------------------------------------------------------- nested sequences
+
+namespace {
+
+// The sequence a nested clip plays, opened (ids are the project's own).
+const Project *nested_view(const Project &p, int seq, std::map<int, Project> &views) {
+    auto it = views.find(seq);
+    if (it == views.end()) {
+        Project v = p.with_sequence_open(seq);
+        if (v.sequence_id != seq)
+            return nullptr;
+        it = views.emplace(seq, std::move(v)).first;
+    }
+    return &it->second;
+}
+
+struct Flat {
+    Clip clip;
+    std::string from;  // "Reel 1" or "Reel 1 > Inner"
+    std::string not_carried;
+};
+
+// The clips of one kind a nested clip `n` shows, laid on the parent's
+// timeline: for picture the top full-frame layer at each moment (the top
+// layer if none fills the frame), for sound the first sound track with a
+// clip. Nested sequences inside are flattened too. Source in points and
+// speeds are combined, so each piece points at its file directly.
+void flatten_nested(const Project &p, const Clip &n, bool picture, const std::string &from, std::vector<Flat> &out,
+                    int depth) {
+    const int seq = sequence_of(n.path);
+    if (!seq || depth > 16)
+        return;
+    const Project v = p.with_sequence_open(seq);
+    if (v.sequence_id != seq)
+        return;
+    const std::string name = from.empty() ? v.sequence_name : from + " > " + v.sequence_name;
+    const bool frozen = n.hold > 0;
+    const Micros a = n.in;
+    const Micros b = frozen ? n.in + 1 : n.in + n.source_span(n.duration());
+    std::vector<const Track *> order;
+    if (picture) {
+        for (auto it = v.tracks.rbegin(); it != v.tracks.rend(); ++it)
+            if (it->picture() && !it->hidden && !it->captions)
+                order.push_back(&*it);
+    } else {
+        for (const Track &t : v.tracks)
+            if (t.kind == TrackKind::Audio && !t.muted)
+                order.push_back(&t);
+    }
+    int used_tracks = 0;
+    for (const Track *t : order)
+        used_tracks += std::any_of(t->clips.begin(), t->clips.end(),
+                                   [&](const Clip &c) { return media_clip(c) && c.start < b && c.end() > a; });
+    const std::string note =
+        used_tracks > 1 ? (picture ? "lower picture layers of " : "other sound tracks of ") + v.sequence_name : "";
+    auto pick = [&](Micros x) -> const Clip * {
+        const Clip *any = nullptr;
+        for (const Track *t : order)
+            for (const Clip &c : t->clips)
+                if (media_clip(c) && c.covers(x)) {
+                    if (!picture || (c.fit && c.xf.opacity >= 0.999))
+                        return &c;
+                    if (!any)
+                        any = &c;
+                }
+        return any;
+    };
+    std::vector<Micros> cuts{a, b};
+    for (const Track *t : order)
+        for (const Clip &c : t->clips)
+            for (Micros x : {c.start, c.end()})
+                if (x > a && x < b)
+                    cuts.push_back(x);
+    std::sort(cuts.begin(), cuts.end());
+    cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+    // Pieces [x0, x1) of nested time, one clip each (merged while the same).
+    std::vector<std::tuple<Micros, Micros, const Clip *>> pieces;
+    for (std::size_t i = 0; i + 1 < cuts.size(); ++i) {
+        const Clip *c = pick(cuts[i]);
+        if (!c)
+            continue;
+        if (!pieces.empty() && std::get<2>(pieces.back()) == c && std::get<1>(pieces.back()) == cuts[i])
+            std::get<1>(pieces.back()) = cuts[i + 1];
+        else
+            pieces.emplace_back(cuts[i], cuts[i + 1], c);
+    }
+    bool first = true;
+    for (const auto &[x0, x1, c] : pieces) {
+        Clip x = *c;
+        x.id = 0;
+        x.link = x.pair = 0;
+        x.in = c->source_time(x0);
+        if (frozen) {
+            x.start = n.start;
+            x.hold = n.duration();
+            x.speed = 1.0;
+            x.out = x.in + 1;
+        } else {
+            const auto map = [&](Micros t) {
+                return std::min(n.end(), n.start + (n.speed == 1.0 ? t - a : Micros(std::llround(double(t - a) / n.speed))));
+            };
+            const Micros r0 = map(x0), r1 = map(x1);
+            if (r1 <= r0)
+                continue;
+            x.start = r0;
+            if (c->hold > 0) {
+                x.hold = r1 - r0;
+            } else {
+                x.hold = 0;
+                x.speed = c->speed * n.speed;
+                x.out = x.in + (x.speed == 1.0 ? r1 - r0 : Micros(std::llround(double(r1 - r0) * x.speed)));
+            }
+        }
+        // The nested clip's own transition leads into its first piece; a
+        // cut inside the sequence keeps its transition.
+        if (first && x0 == a) {
+            x.transition = n.transition;
+            x.transition_type = n.transition_type;
+        } else if (x0 != c->start) {
+            x.transition = 0;
+        }
+        first = false;
+        if (is_sequence_path(x.path)) {
+            std::vector<Flat> inner;
+            flatten_nested(v, x, picture, name, inner, depth + 1);
+            for (Flat &f : inner) {
+                if (f.not_carried.empty())
+                    f.not_carried = note;
+                out.push_back(std::move(f));
+            }
+        } else {
+            out.push_back({std::move(x), name, note});
+        }
+    }
+}
+
+// p with every nested clip replaced by the clips it shows (EDL).
+Project flatten_project(const Project &p, std::map<int, const Flat *> &info, std::vector<Flat> &store) {
+    Project f = p;
+    store.clear();
+    std::vector<std::pair<int, std::size_t>> placed;  // track index, first piece
+    int next = 1 << 28;
+    for (std::size_t ti = 0; ti < f.tracks.size(); ++ti) {
+        Track &t = f.tracks[ti];
+        if (std::none_of(t.clips.begin(), t.clips.end(), [](const Clip &c) { return is_sequence_path(c.path); }))
+            continue;
+        std::vector<Clip> clips;
+        for (const Clip &c : t.clips) {
+            if (!is_sequence_path(c.path)) {
+                clips.push_back(c);
+                continue;
+            }
+            std::vector<Flat> parts;
+            flatten_nested(p, c, t.picture(), "", parts, 0);
+            for (Flat &x : parts) {
+                x.clip.id = next++;
+                clips.push_back(x.clip);
+                store.push_back(std::move(x));
+            }
+        }
+        t.clips = std::move(clips);
+    }
+    for (const Flat &x : store)
+        info[x.clip.id] = &x;
+    return f;
+}
+
+}  // namespace
+
 // ---------------------------------------------------------------- EDL
 
-std::string export_edl(const Project &p, int track_id, const std::string &title, bool markers) {
+std::string export_edl(const Project &orig, int track_id, const std::string &title, bool markers) {
+    // Nested sequences go in as the clips they show, with their own source
+    // timecode (see flatten_nested).
+    std::vector<Flat> store;
+    std::map<int, const Flat *> nested;
+    store.reserve(4096);
+    const Project flat = flatten_project(orig, nested, store);
+    const Project &p = flat;
     const Track *t = p.track(track_id);
     std::ostringstream o;
     const int rate = nominal_rate(p);
@@ -139,6 +316,7 @@ std::string export_edl(const Project &p, int track_id, const std::string &title,
     auto rec = [&](Micros x) { return frames_to_tc(base + frames_of(p, x), rate); };
     auto src = [&](long long f) { return frames_to_tc(f, rate); };
     char line[256];
+    std::set<std::string> noted;
     for (std::size_t i = 0; i < t->clips.size(); ++i) {
         const Clip &c = t->clips[i];
         if (!media_clip(c)) {
@@ -182,6 +360,11 @@ std::string export_edl(const Project &p, int track_id, const std::string &title,
             o << line;
         }
         o << "* SOURCE FILE: " << one_line(c.path) << "\n";
+        if (auto it = nested.find(c.id); it != nested.end()) {
+            o << "* FROM SEQUENCE: " << one_line(it->second->from) << "\n";
+            if (!it->second->not_carried.empty() && noted.insert(it->second->not_carried).second)
+                o << "* NOT CARRIED: " << one_line(it->second->not_carried) << "\n";
+        }
         if (!c.effects.empty() || !c.grade.identity() || !c.keys.empty())
             o << "* NOT CARRIED: effects, grade and keyframes\n";
         for (auto it = marks.begin(); it != marks.end();) {
@@ -213,40 +396,140 @@ std::string fcp_time(const Project &p, long long frames) {
     return std::to_string(num) + "/" + std::to_string(den) + "s";
 }
 
+struct Fcp {
+    const Project &root;
+    std::map<int, Project> views;
+    std::map<std::string, std::string> asset_id;
+    std::vector<std::string> assets;
+    std::map<int, std::string> media_id;  // nested sequence -> compound clip
+    std::vector<int> media;               // inner ones first
+    int next = 2;
+
+    // Assets and compound clips used by these tracks (and inside them).
+    void collect(const std::vector<Track> &tracks, int depth) {
+        for (const Track &t : tracks)
+            for (const Clip &c : t.clips) {
+                if (!media_clip(c))
+                    continue;
+                if (const int s = sequence_of(c.path)) {
+                    if (media_id.count(s) || depth > 16)
+                        continue;
+                    const Project *v = nested_view(root, s, views);
+                    if (!v)
+                        continue;
+                    collect(v->tracks, depth + 1);
+                    media_id[s] = "r" + std::to_string(next++);
+                    media.push_back(s);
+                } else if (!asset_id.count(c.path)) {
+                    asset_id[c.path] = "r" + std::to_string(next++);
+                    assets.push_back(c.path);
+                }
+            }
+    }
+    Micros asset_length(const std::string &path) {
+        const MediaItem *m = root.media_item(path);
+        Micros len = m ? m->duration : 0;
+        if (len > 0)
+            return len;
+        auto scan = [&](const std::vector<Track> &tracks) {
+            for (const Track &t : tracks)
+                for (const Clip &c : t.clips)
+                    if (c.path == path)
+                        len = std::max(len, std::max(c.source_length, c.out));
+        };
+        scan(root.tracks);
+        for (auto &kv : views)
+            scan(kv.second.tracks);
+        return len;
+    }
+
+    // Each track a connected storyline in a gap: picture on lanes 1, 2, ...
+    // from the bottom, sound on -1, -2, ...
+    void lanes(std::ostream &o, const Project &p, const std::string &ind) {
+        int vlane = 0, alane = 0;
+        for (const Track &t : p.tracks) {
+            if (!std::any_of(t.clips.begin(), t.clips.end(), media_clip))
+                continue;
+            const bool audio = t.kind == TrackKind::Audio;
+            const int lane = audio ? -(++alane) : ++vlane;
+            o << ind << "<spine lane=\"" << lane << "\" offset=\"0s\" name=\"" << xml_escape(t.name) << "\">\n";
+            long long at = 0;  // frames
+            const Clip *last = nullptr;
+            for (const Clip &c : t.clips) {
+                if (!media_clip(c))
+                    continue;
+                const long long s = frames_of(p, c.start), e = std::max(s + 1, frames_of(p, c.end()));
+                if (s > at) {
+                    o << ind << "  <gap name=\"Gap\" offset=\"" << fcp_time(p, at) << "\" start=\"0s\" duration=\""
+                      << fcp_time(p, s - at) << "\"/>\n";
+                } else if (last && c.transition > 0 && p.previous_adjacent(c.id) == last) {
+                    const long long len = std::max(1LL, frames_of(p, c.transition));
+                    o << ind << "  <transition name=\"Cross Dissolve\" offset=\"" << fcp_time(p, s) << "\" duration=\""
+                      << fcp_time(p, len) << "\"><filter-video ref=\"rx\" name=\"Cross Dissolve\"/></transition>\n";
+                }
+                const bool retimed = c.hold > 0 || c.speed != 1.0;
+                const long long in = c.kind == ClipKind::Image ? 0 : frames_of(p, c.in);
+                const int seq = sequence_of(c.path);
+                const char *el = seq ? "ref-clip" : "asset-clip";
+                o << ind << "  <" << el << " ref=\"" << (seq ? media_id[seq] : asset_id[c.path]) << "\" name=\""
+                  << xml_escape(c.name) << "\" offset=\"" << fcp_time(p, s) << "\" start=\""
+                  << (retimed ? "0s" : fcp_time(p, in)) << "\" duration=\"" << fcp_time(p, e - s) << "\" srcEnable=\""
+                  << (audio ? "audio" : "video") << "\">\n";
+                if (audio && c.volume != 1.0)
+                    o << ind << "    <adjust-volume amount=\"" << (c.volume > 0 ? 20 * std::log10(c.volume) : -96.0)
+                      << "dB\"/>\n";
+                if (retimed) {
+                    const long long out = c.hold > 0 ? in : frames_of(p, c.out);
+                    o << ind << "    <timeMap>\n";
+                    o << ind << "      <timept time=\"0s\" value=\"" << fcp_time(p, in) << "\" interp=\"linear\"/>\n";
+                    o << ind << "      <timept time=\"" << fcp_time(p, e - s) << "\" value=\"" << fcp_time(p, out)
+                      << "\" interp=\"linear\"/>\n";
+                    o << ind << "    </timeMap>\n";
+                }
+                o << ind << "  </" << el << ">\n";
+                at = e;
+                last = &c;
+            }
+            o << ind << "</spine>\n";
+        }
+    }
+
+    void sequence(std::ostream &o, const Project &p, const std::string &ind) {
+        const long long total = frames_of(p, p.duration());
+        o << ind << "<sequence format=\"r1\" duration=\"" << fcp_time(p, total)
+          << "\" tcStart=\"0s\" tcFormat=\"NDF\" audioLayout=\"stereo\" audioRate=\""
+          << (p.sample_rate == 44100 ? "44.1k" : "48k") << "\">\n";
+        o << ind << "  <spine>\n";
+        o << ind << "    <gap name=\"Gap\" offset=\"0s\" start=\"0s\" duration=\"" << fcp_time(p, std::max(1LL, total))
+          << "\">\n";
+        lanes(o, p, ind + "      ");
+        for (const Marker &m : p.markers)
+            o << ind << "      <marker start=\"" << fcp_time(p, frames_of(p, m.time)) << "\" duration=\""
+              << fcp_time(p, 1) << "\" value=\"" << xml_escape(m.name.empty() ? "Marker" : m.name) << "\"/>\n";
+        o << ind << "    </gap>\n" << ind << "  </spine>\n" << ind << "</sequence>\n";
+    }
+};
+
 }  // namespace
 
 std::string export_fcpxml(const Project &p, const std::string &name) {
     std::ostringstream o;
-    const auto T = [&](Micros t) { return fcp_time(p, frames_of(p, t)); };
-    const long long total = frames_of(p, p.duration());
-    // Assets: one per file.
-    std::map<std::string, std::string> asset_id;
-    std::vector<std::string> order;
-    for (const Track &t : p.tracks)
-        for (const Clip &c : t.clips)
-            if (media_clip(c) && !asset_id.count(c.path)) {
-                asset_id[c.path] = "r" + std::to_string(asset_id.size() + 2);
-                order.push_back(c.path);
-            }
+    Fcp f{p, {}, {}, {}, {}, {}};
+    f.collect(p.tracks, 0);
     o << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE fcpxml>\n<fcpxml version=\"1.9\">\n  <resources>\n";
     o << "    <format id=\"r1\" frameDuration=\"" << fcp_time(p, 1) << "\" width=\"" << p.width << "\" height=\""
       << p.height << "\"/>\n";
-    for (const std::string &path : order) {
+    for (const std::string &path : f.assets) {
         const MediaItem *m = p.media_item(path);
-        Micros len = m ? m->duration : 0;
+        const Micros len = f.asset_length(path);
         bool v = true, a = true;
         if (m) {
             v = m->type != MediaType::Audio;
             a = m->has_audio;
         }
-        if (len <= 0)
-            for (const Track &t : p.tracks)
-                for (const Clip &c : t.clips)
-                    if (c.path == path)
-                        len = std::max(len, std::max(c.source_length, c.out));
-        o << "    <asset id=\"" << asset_id[path] << "\" name=\"" << xml_escape(m ? m->name : basename_of(path))
-          << "\" start=\"0s\" duration=\"" << T(len) << "\" hasVideo=\"" << (v ? 1 : 0) << "\" hasAudio=\""
-          << (a ? 1 : 0) << "\"";
+        o << "    <asset id=\"" << f.asset_id[path] << "\" name=\"" << xml_escape(m ? m->name : basename_of(path))
+          << "\" start=\"0s\" duration=\"" << fcp_time(p, frames_of(p, len)) << "\" hasVideo=\"" << (v ? 1 : 0)
+          << "\" hasAudio=\"" << (a ? 1 : 0) << "\"";
         if (v)
             o << " format=\"r1\"";
         if (a)
@@ -254,66 +537,18 @@ std::string export_fcpxml(const Project &p, const std::string &name) {
         o << ">\n      <media-rep kind=\"original-media\" src=\"" << xml_escape(file_url(path)) << "\"/>\n    </asset>\n";
     }
     o << "    <effect id=\"rx\" name=\"Cross Dissolve\" uid=\"FxPlug:4731E73A-8DAC-4113-9A30-AE85B1761265\"/>\n";
+    // Nested sequences: compound clips (a media holding the sequence),
+    // the ones inside others first.
+    for (int s : f.media) {
+        const Project &v = f.views.at(s);
+        o << "    <media id=\"" << f.media_id[s] << "\" name=\"" << xml_escape(v.sequence_name) << "\">\n";
+        f.sequence(o, v, "      ");
+        o << "    </media>\n";
+    }
     o << "  </resources>\n  <library>\n    <event name=\"Lunduke Video Editor\">\n";
     o << "      <project name=\"" << xml_escape(name) << "\">\n";
-    o << "        <sequence format=\"r1\" duration=\"" << fcp_time(p, total) << "\" tcStart=\"0s\" tcFormat=\"NDF\" "
-                                                                              "audioLayout=\"stereo\" audioRate=\""
-      << (p.sample_rate == 44100 ? "44.1k" : "48k") << "\">\n";
-    o << "          <spine>\n";
-    o << "            <gap name=\"Gap\" offset=\"0s\" start=\"0s\" duration=\"" << fcp_time(p, std::max(1LL, total)) << "\">\n";
-    // Each track is a connected storyline: picture tracks on lanes 1, 2, ...
-    // from the bottom, sound tracks on -1, -2, ...
-    int vlane = 0, alane = 0;
-    for (const Track &t : p.tracks) {
-        if (!std::any_of(t.clips.begin(), t.clips.end(), media_clip))
-            continue;
-        const bool audio = t.kind == TrackKind::Audio;
-        const int lane = audio ? -(++alane) : ++vlane;
-        o << "              <spine lane=\"" << lane << "\" offset=\"0s\" name=\"" << xml_escape(t.name) << "\">\n";
-        long long at = 0;  // frames
-        const Clip *last = nullptr;
-        for (const Clip &c : t.clips) {
-            if (!media_clip(c))
-                continue;
-            const long long s = frames_of(p, c.start), e = std::max(s + 1, frames_of(p, c.end()));
-            if (s > at) {
-                o << "                <gap name=\"Gap\" offset=\"" << fcp_time(p, at) << "\" start=\"0s\" duration=\""
-                  << fcp_time(p, s - at) << "\"/>\n";
-            } else if (last && c.transition > 0 && p.previous_adjacent(c.id) == last) {
-                const long long len = std::max(1LL, frames_of(p, c.transition));
-                o << "                <transition name=\"Cross Dissolve\" offset=\"" << fcp_time(p, s) << "\" duration=\""
-                  << fcp_time(p, len) << "\"><filter-video ref=\"rx\" name=\"Cross Dissolve\"/></transition>\n";
-            }
-            const bool retimed = c.hold > 0 || c.speed != 1.0;
-            const long long in = c.kind == ClipKind::Image ? 0 : frames_of(p, c.in);
-            o << "                <asset-clip ref=\"" << asset_id[c.path] << "\" name=\"" << xml_escape(c.name)
-              << "\" offset=\"" << fcp_time(p, s) << "\" start=\"" << (retimed ? "0s" : fcp_time(p, in))
-              << "\" duration=\"" << fcp_time(p, e - s) << "\" srcEnable=\"" << (audio ? "audio" : "video") << "\"";
-            if (audio && c.volume != 1.0) {
-                o << ">\n";
-                o << "                  <adjust-volume amount=\"" << (c.volume > 0 ? 20 * std::log10(c.volume) : -96.0)
-                  << "dB\"/>\n";
-            } else {
-                o << ">\n";
-            }
-            if (retimed) {
-                const long long out = c.hold > 0 ? in : frames_of(p, c.out);
-                o << "                  <timeMap>\n";
-                o << "                    <timept time=\"0s\" value=\"" << fcp_time(p, in) << "\" interp=\"linear\"/>\n";
-                o << "                    <timept time=\"" << fcp_time(p, e - s) << "\" value=\"" << fcp_time(p, out)
-                  << "\" interp=\"linear\"/>\n";
-                o << "                  </timeMap>\n";
-            }
-            o << "                </asset-clip>\n";
-            at = e;
-            last = &c;
-        }
-        o << "              </spine>\n";
-    }
-    for (const Marker &m : p.markers)
-        o << "              <marker start=\"" << T(m.time) << "\" duration=\"" << fcp_time(p, 1) << "\" value=\""
-          << xml_escape(m.name.empty() ? "Marker" : m.name) << "\"/>\n";
-    o << "            </gap>\n          </spine>\n        </sequence>\n      </project>\n    </event>\n  </library>\n</fcpxml>\n";
+    f.sequence(o, p, "        ");
+    o << "      </project>\n    </event>\n  </library>\n</fcpxml>\n";
     return o.str();
 }
 
@@ -331,90 +566,125 @@ std::string range(double start, double dur, double rate) {
     return "{\"OTIO_SCHEMA\": \"TimeRange.1\", \"duration\": " + rt(dur, rate) + ", \"start_time\": " + rt(start, rate) + "}";
 }
 
+struct Otio {
+    const Project &root;
+    std::map<int, Project> views;
+    double rate;
+
+    double F(const Project &p, Micros t) const { return double(frames_of(p, t)); }
+
+    static std::string speed_effects(const Clip &c) {
+        if (c.hold > 0)
+            return "{\"OTIO_SCHEMA\": \"FreezeFrame.1\", \"name\": \"\", \"effect_name\": \"FreezeFrame\", \"metadata\": {}, "
+                   "\"time_scalar\": 0.0}";
+        if (c.speed != 1.0) {
+            std::ostringstream o;
+            o << "{\"OTIO_SCHEMA\": \"LinearTimeWarp.1\", \"name\": \"\", \"effect_name\": \"LinearTimeWarp\", "
+                 "\"metadata\": {}, \"time_scalar\": "
+              << c.speed << "}";
+            return o.str();
+        }
+        return "";
+    }
+
+    // The tracks of p (picture bottom first, then sound), as a Stack's children.
+    // kind: 0 all, 1 picture only, 2 sound only.
+    void tracks(std::ostream &o, const Project &p, int kind, const std::string &ind, int depth) {
+        std::vector<const Track *> order;
+        for (const Track &t : p.tracks)
+            if (t.picture() && kind != 2)
+                order.push_back(&t);
+        for (const Track &t : p.tracks)
+            if (!t.picture() && kind != 1)
+                order.push_back(&t);
+        bool tfirst = true;
+        for (const Track *t : order) {
+            if (!std::any_of(t->clips.begin(), t->clips.end(), media_clip))
+                continue;
+            o << (tfirst ? "\n" : ",\n") << ind << "{\"OTIO_SCHEMA\": \"Track.1\", \"name\": \"" << json_escape(t->name)
+              << "\", \"kind\": \"" << (t->kind == TrackKind::Audio ? "Audio" : "Video")
+              << "\", \"metadata\": {}, \"source_range\": null, \"effects\": [], \"markers\": [], \"enabled\": "
+              << (t->hidden || t->muted ? "false" : "true") << ",\n" << ind << "  \"children\": [";
+            tfirst = false;
+            double at = 0;
+            bool cfirst = true;
+            const Clip *last = nullptr;
+            auto sep = [&] {
+                o << (cfirst ? "\n" : ",\n");
+                cfirst = false;
+            };
+            for (const Clip &c : t->clips) {
+                if (!media_clip(c))
+                    continue;
+                const double s = F(p, c.start), e = std::max(s + 1, F(p, c.end()));
+                if (s > at) {
+                    sep();
+                    o << ind << "    {\"OTIO_SCHEMA\": \"Gap.1\", \"name\": \"\", \"metadata\": {}, \"effects\": [], "
+                                "\"markers\": [], \"enabled\": true, \"source_range\": "
+                      << range(0, s - at, rate) << "}";
+                } else if (last && c.transition > 0 && p.previous_adjacent(c.id) == last) {
+                    // Into this clip from the cut on: the outgoing clip runs on
+                    // past its out point (out_offset), nothing before the cut.
+                    sep();
+                    const char *type = c.transition_type == TransitionType::Wipe ? "SMPTE_Wipe" : "SMPTE_Dissolve";
+                    o << ind << "    {\"OTIO_SCHEMA\": \"Transition.1\", \"name\": \"" << transition_name(c.transition_type)
+                      << "\", \"metadata\": {}, \"transition_type\": \"" << type << "\", \"in_offset\": " << rt(0, rate)
+                      << ", \"out_offset\": " << rt(std::max(1.0, F(p, c.transition)), rate) << "}";
+                }
+                sep();
+                const double in = c.kind == ClipKind::Image ? 0 : F(p, c.in);
+                const std::string fx = speed_effects(c);
+                const int seq = sequence_of(c.path);
+                const Project *v = seq && depth < 16 ? nested_view(root, seq, views) : nullptr;
+                if (v) {
+                    // A nested sequence: a Stack of its tracks (the picture ones
+                    // on a picture track, the sound ones on a sound track).
+                    o << ind << "    {\"OTIO_SCHEMA\": \"Stack.1\", \"name\": \"" << json_escape(c.name)
+                      << "\", \"metadata\": {\"lunduke-video-editor\": {\"sequence\": " << seq << "}}, \"enabled\": true, "
+                      << "\"markers\": [], \"source_range\": " << range(in, e - s, rate) << ", \"effects\": [" << fx
+                      << "],\n" << ind << "     \"children\": [";
+                    tracks(o, *v, t->kind == TrackKind::Audio ? 2 : 1, ind + "      ", depth + 1);
+                    o << "]}";
+                } else {
+                    const MediaItem *m = root.media_item(c.path);
+                    const double avail =
+                        m && m->duration > 0 ? F(p, m->duration) : (c.source_length > 0 ? F(p, c.source_length) : 0);
+                    o << ind << "    {\"OTIO_SCHEMA\": \"Clip.1\", \"name\": \"" << json_escape(c.name)
+                      << "\", \"metadata\": {}, \"enabled\": true, \"markers\": [], \"source_range\": "
+                      << range(in, e - s, rate) << ",\n"
+                      << ind << "     \"media_reference\": {\"OTIO_SCHEMA\": \"ExternalReference.1\", \"name\": \""
+                      << json_escape(basename_of(c.path)) << "\", \"metadata\": {}, \"available_range\": "
+                      << (avail > 0 ? range(0, avail, rate) : std::string("null")) << ", \"target_url\": \""
+                      << json_escape(file_url(c.path)) << "\"},\n"
+                      << ind << "     \"effects\": [" << fx << "]}";
+                }
+                at = e;
+                last = &c;
+            }
+            o << "\n" << ind << "  ]}";
+        }
+    }
+};
+
 }  // namespace
 
 std::string export_otio(const Project &p, const std::string &name) {
-    const double rate = p.fps();
-    auto F = [&](Micros t) { return double(frames_of(p, t)); };
+    Otio x{p, {}, p.fps()};
     std::ostringstream o;
     o << "{\n  \"OTIO_SCHEMA\": \"Timeline.1\",\n  \"name\": \"" << json_escape(name) << "\",\n";
     o << "  \"metadata\": {\"lunduke-video-editor\": {\"width\": " << p.width << ", \"height\": " << p.height << "}},\n";
-    o << "  \"global_start_time\": " << rt(0, rate) << ",\n";
+    o << "  \"global_start_time\": " << rt(0, x.rate) << ",\n";
     o << "  \"tracks\": {\n    \"OTIO_SCHEMA\": \"Stack.1\", \"name\": \"tracks\", \"metadata\": {}, \"source_range\": null, "
          "\"effects\": [], \"enabled\": true,\n    \"markers\": [";
     bool first = true;
     for (const Marker &m : p.markers) {
         o << (first ? "\n" : ",\n") << "      {\"OTIO_SCHEMA\": \"Marker.2\", \"name\": \""
           << json_escape(m.name.empty() ? "Marker" : m.name) << "\", \"metadata\": {}, \"color\": \"YELLOW\", "
-          << "\"marked_range\": " << range(F(m.time), 0, rate) << "}";
+          << "\"marked_range\": " << range(x.F(p, m.time), 0, x.rate) << "}";
         first = false;
     }
     o << "],\n    \"children\": [";
-    // Picture tracks bottom first, then sound.
-    std::vector<const Track *> order;
-    for (const Track &t : p.tracks)
-        if (t.picture())
-            order.push_back(&t);
-    for (const Track &t : p.tracks)
-        if (!t.picture())
-            order.push_back(&t);
-    bool tfirst = true;
-    for (const Track *t : order) {
-        if (!std::any_of(t->clips.begin(), t->clips.end(), media_clip))
-            continue;
-        o << (tfirst ? "\n" : ",\n") << "      {\"OTIO_SCHEMA\": \"Track.1\", \"name\": \"" << json_escape(t->name)
-          << "\", \"kind\": \"" << (t->kind == TrackKind::Audio ? "Audio" : "Video")
-          << "\", \"metadata\": {}, \"source_range\": null, \"effects\": [], \"markers\": [], \"enabled\": " << (t->hidden || t->muted ? "false" : "true")
-          << ",\n        \"children\": [";
-        tfirst = false;
-        double at = 0;
-        bool cfirst = true;
-        const Clip *last = nullptr;
-        auto sep = [&] {
-            o << (cfirst ? "\n" : ",\n");
-            cfirst = false;
-        };
-        for (const Clip &c : t->clips) {
-            if (!media_clip(c))
-                continue;
-            const double s = F(c.start), e = std::max(s + 1, F(c.end()));
-            if (s > at) {
-                sep();
-                o << "          {\"OTIO_SCHEMA\": \"Gap.1\", \"name\": \"\", \"metadata\": {}, \"effects\": [], \"markers\": [], "
-                     "\"enabled\": true, \"source_range\": "
-                  << range(0, s - at, rate) << "}";
-            } else if (last && c.transition > 0 && p.previous_adjacent(c.id) == last) {
-                // Into this clip from the cut on: the outgoing clip runs on
-                // past its out point (out_offset), nothing before the cut.
-                sep();
-                const char *type = c.transition_type == TransitionType::Wipe ? "SMPTE_Wipe" : "SMPTE_Dissolve";
-                o << "          {\"OTIO_SCHEMA\": \"Transition.1\", \"name\": \"" << transition_name(c.transition_type)
-                  << "\", \"metadata\": {}, \"transition_type\": \"" << type << "\", \"in_offset\": " << rt(0, rate)
-                  << ", \"out_offset\": " << rt(std::max(1.0, F(c.transition)), rate) << "}";
-            }
-            sep();
-            const double in = c.kind == ClipKind::Image ? 0 : F(c.in);
-            const MediaItem *m = p.media_item(c.path);
-            const double avail = m && m->duration > 0 ? F(m->duration) : (c.source_length > 0 ? F(c.source_length) : 0);
-            o << "          {\"OTIO_SCHEMA\": \"Clip.1\", \"name\": \"" << json_escape(c.name)
-              << "\", \"metadata\": {}, \"enabled\": true, \"markers\": [], \"source_range\": " << range(in, e - s, rate)
-              << ",\n           \"media_reference\": {\"OTIO_SCHEMA\": \"ExternalReference.1\", \"name\": \""
-              << json_escape(basename_of(c.path)) << "\", \"metadata\": {}, \"available_range\": "
-              << (avail > 0 ? range(0, avail, rate) : std::string("null")) << ", \"target_url\": \""
-              << json_escape(file_url(c.path)) << "\"},\n           \"effects\": [";
-            if (c.hold > 0)
-                o << "{\"OTIO_SCHEMA\": \"FreezeFrame.1\", \"name\": \"\", \"effect_name\": \"FreezeFrame\", \"metadata\": {}, "
-                     "\"time_scalar\": 0.0}";
-            else if (c.speed != 1.0)
-                o << "{\"OTIO_SCHEMA\": \"LinearTimeWarp.1\", \"name\": \"\", \"effect_name\": \"LinearTimeWarp\", \"metadata\": {}, "
-                     "\"time_scalar\": "
-                  << c.speed << "}";
-            o << "]}";
-            at = e;
-            last = &c;
-        }
-        o << "\n        ]}";
-    }
+    x.tracks(o, p, 0, "      ", 0);
     o << "\n    ]\n  }\n}\n";
     return o.str();
 }

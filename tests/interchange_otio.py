@@ -70,6 +70,37 @@ try:
     a = otio.adapters.read_from_file(out + "/a1.edl", rate=25)
     # AA: the stereo pair, one clip on each of A1 and A2.
     assert [(x.kind, len(x)) for x in a.tracks] == [("Audio", 1), ("Audio", 1)]
+
+    # Nested sequences (fix 5): "Reel 1" at 5 (trimmed 5 in) and at 100 (2x).
+    def stack_tracks(s):
+        return {x.name: [(y.name, y.range_in_parent().start_time.to_frames(), y.source_range.start_time.to_frames(),
+                          y.duration().to_frames()) for y in x] for x in s}
+    reel_v = [("Interview A.mkv", 0, 0, 20), ("Cutaway B.mkv", 20, 10, 30)]
+    reel_a = [("Interview A.mkv", 0, 0, 50)]
+    t = otio.adapters.read_from_file(out + "/nested.otio")
+    v, a = list(t.tracks)
+    assert items(v) == [("Gap", "", 0, 5), ("Stack", "Reel 1", 5, 45), ("Gap", "", 50, 50), ("Stack", "Reel 1", 100, 25)], items(v)
+    s1, s2 = [c for c in v if isinstance(c, otio.schema.Stack)]
+    assert s1.source_range.start_time.to_frames() == 5 and s2.source_range.start_time.to_frames() == 0
+    assert stack_tracks(s1) == {"Video 1": reel_v}, stack_tracks(s1)
+    assert s2.effects and abs(s2.effects[0].time_scalar - 2.0) < 1e-9
+    sa = [c for c in a if isinstance(c, otio.schema.Stack)][0]
+    assert stack_tracks(sa) == {"Audio 1": reel_a}, stack_tracks(sa)
+    assert t.duration().to_frames() == 125
+
+    f = otio.adapters.read_from_file(out + "/nested.fcpxml")
+    tl = f if isinstance(f, otio.schema.Timeline) else next(iter(f.find_children(descended_from_type=otio.schema.Timeline)))
+    lanes = {x.name: x for x in tl.tracks}
+    assert items(lanes["1"]) == items(v), items(lanes["1"])
+    fs = [c for c in lanes["1"] if isinstance(c, otio.schema.Stack)][0]
+    assert fs.source_range.start_time.to_frames() == 5 and fs.source_range.duration.to_frames() == 45
+    assert stack_tracks(fs) == {"1": reel_v, "-1": reel_a}, stack_tracks(fs)
+
+    # EDL: the reel's cuts, from the files themselves.
+    e = otio.adapters.read_from_file(out + "/nested-v1.edl", rate=25)
+    ev = [(c.name, c.source_range.start_time.to_frames(), c.duration().to_frames()) for c in e.tracks[0]]
+    assert ev == [("Interview A.mkv", 5, 15), ("Cutaway B.mkv", 10, 30), ("", 0, 50), ("Interview A.mkv", 0, 10),
+                  ("Cutaway B.mkv", 10, 15)], ev
     print("OTIO, FCPXML and EDL read back OK")
 finally:
     shutil.rmtree(out, ignore_errors=True)
