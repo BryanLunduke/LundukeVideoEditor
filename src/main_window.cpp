@@ -335,6 +335,7 @@ void MainWindow::build_actions() {
     add_action("captions-export", [this] { cmd_captions_export(); });
     add_action("caption-add", [this] { cmd_caption_add(); });
     add_action("caption-style", [this] { cmd_caption_style(); });
+    add_action("voice-over", [this] { cmd_voice_over(); });
     add_action("captions-toggle", [this] {
         const int ct = caption_track(editor_.project);
         if (!ct)
@@ -562,6 +563,8 @@ void MainWindow::build_menu() {
     item(*caps, "_Export Captions (SRT)\u2026", "captions-export");
 
     auto *track = top(menubar_, "_Track");
+    item(*track, "Record _Voice-Over\u2026", "voice-over", "<Primary>r");
+    sep(*track);
     item(*track, "Add _Video Track", "add-video-track");
     item(*track, "Add _Overlay Track", "add-overlay-track");
     item(*track, "Add _Audio Track", "add-audio-track");
@@ -1509,6 +1512,135 @@ void MainWindow::cmd_caption_style() {
     });
 }
 
+void MainWindow::cmd_voice_over() {
+    if (vo_dialog_) {
+        vo_dialog_->present();
+        return;
+    }
+    vo_dialog_ = std::make_unique<Gtk::Dialog>("Record Voice-Over", *this, false);
+    Gtk::Dialog &d = *vo_dialog_;
+    d.set_resizable(false);
+    d.get_style_context()->add_class("lve-voice-over");
+    auto *box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 10));
+    box->set_border_width(16);
+    auto *intro = Gtk::manage(new Gtk::Label(
+        "Records from the default microphone, starting at the playhead. The take goes on a free audio "
+        "track when you stop."));
+    intro->set_line_wrap(true);
+    intro->set_max_width_chars(42);
+    intro->set_xalign(0);
+    box->pack_start(*intro, Gtk::PACK_SHRINK);
+    auto *meter = Gtk::manage(new Gtk::LevelBar());
+    meter->set_min_value(0);
+    meter->set_max_value(1);
+    meter->set_size_request(300, 12);
+    box->pack_start(*meter, Gtk::PACK_SHRINK);
+    auto *time = Gtk::manage(new Gtk::Label("Ready"));
+    time->set_xalign(0);
+    time->get_style_context()->add_class("dim-label");
+    box->pack_start(*time, Gtk::PACK_SHRINK);
+    auto *play = Gtk::manage(new Gtk::CheckButton("Play the video while recording (its sound is muted)"));
+    play->set_active(true);
+    box->pack_start(*play, Gtk::PACK_SHRINK);
+    auto *rec = Gtk::manage(new Gtk::Button("\u25cf  Record"));
+    rec->get_style_context()->add_class("suggested-action");
+    box->pack_start(*rec, Gtk::PACK_SHRINK);
+    d.get_content_area()->pack_start(*box);
+    auto start_time = std::make_shared<Micros>(0);
+    auto path = std::make_shared<std::string>();
+    auto timer = std::make_shared<sigc::connection>();
+
+    auto finish = [this, rec, time, play, start_time, path, timer, meter]() {
+        if (!recorder_ || !recorder_->running())
+            return;
+        timer->disconnect();
+        std::string err;
+        const bool ok = recorder_->stop(&err);
+        if (play->get_active()) {
+            preview_->pause();
+            preview_->mute_monitor(false);
+        }
+        meter->set_value(0);
+        rec->set_label("\u25cf  Record");
+        rec->get_style_context()->remove_class("destructive-action");
+        rec->get_style_context()->add_class("suggested-action");
+        play->set_sensitive(true);
+        if (!ok) {
+            time->set_text(err);
+            return;
+        }
+        std::string ierr;
+        if (!editor_.import(*path, &ierr)) {
+            time->set_text("Recorded, but couldn't add it: " + ierr);
+            return;
+        }
+        const int id = editor_.place(*path, *start_time);
+        if (id) {
+            editor_.select(id);
+            time->set_text("Added \u201c" + Glib::path_get_basename(*path) + "\u201d at " +
+                           format_time(*start_time, editor_.project.fps()));
+            hint("Voice-over added on an audio track");
+        } else {
+            time->set_text("Saved " + Glib::path_get_basename(*path) +
+                           " in the media bin (no free audio track at the playhead)");
+        }
+    };
+    rec->signal_clicked().connect([this, rec, time, play, start_time, path, timer, meter, finish] {
+        if (recorder_ && recorder_->running()) {
+            finish();
+            return;
+        }
+        // Where takes go: a Voice-overs folder by the project (or in Videos).
+        std::string dir;
+        if (!editor_.path().empty())
+            dir = Glib::build_filename(Glib::path_get_dirname(editor_.path()), "Voice-overs");
+        else {
+            const char *videos = g_get_user_special_dir(G_USER_DIRECTORY_VIDEOS);
+            dir = Glib::build_filename(videos ? videos : Glib::get_home_dir(), "Voice-overs");
+        }
+        g_mkdir_with_parents(dir.c_str(), 0755);
+        const std::string stamp = Glib::DateTime::create_now_local().format("%Y-%m-%d %H-%M-%S");
+        *path = Glib::build_filename(dir, "Voice-over " + stamp + ".wav");
+        *start_time = editor_.project.frame_floor(editor_.playhead());
+        if (!recorder_)
+            recorder_ = std::make_unique<lve::Recorder>();
+        lve::Recorder::Options o;
+        o.path = *path;
+        std::string err;
+        if (!recorder_->start(o, &err)) {
+            time->set_text(err);
+            return;
+        }
+        if (play->get_active()) {
+            preview_->mute_monitor(true);
+            preview_->play(1.0);
+        }
+        play->set_sensitive(false);
+        rec->set_label("\u25a0  Stop");
+        rec->get_style_context()->remove_class("suggested-action");
+        rec->get_style_context()->add_class("destructive-action");
+        *timer = Glib::signal_timeout().connect([this, time, meter, finish] {
+            if (!recorder_ || !recorder_->running()) {
+                finish();
+                return false;
+            }
+            const float l = recorder_->take_level();
+            meter->set_value(std::max<double>(l, meter->get_value() * 0.85));
+            char buf[64];
+            const double s = recorder_->seconds();
+            std::snprintf(buf, sizeof buf, "Recording  %d:%04.1f", int(s) / 60, std::fmod(s, 60.0));
+            time->set_text(buf);
+            return true;
+        }, 50);
+    });
+    d.signal_response().connect([this, finish](int) {
+        finish();
+        vo_dialog_->hide();
+    });
+    d.signal_hide().connect([this, finish] { finish(); });
+    d.show_all();
+}
+
 void MainWindow::cmd_copy(bool cut) {
     const auto ids = editor_.selection();
     if (ids.empty()) {
@@ -2166,7 +2298,7 @@ void MainWindow::build_overlays() {
          {"T", "Add a title"}, {"= - \\", "Zoom in / out / fit"}, {"Ctrl L", "Link / unlink audio"}},
         {{"Ctrl C X V", "Copy / cut / paste clips"}, {"Ctrl D", "Duplicate"}, {"Ctrl A", "Select all"},
          {"Ctrl K", "Search commands"}, {"Ctrl Z", "Undo"}, {"Shift Ctrl Z", "Redo"}, {"Ctrl S", "Save"},
-         {"Ctrl I", "Import"}, {"Ctrl E", "Export"}, {"?", "This list"}}};
+         {"Ctrl I", "Import"}, {"Ctrl E", "Export"}, {"Ctrl R", "Record a voice-over"}, {"?", "This list"}}};
     for (const auto &g : groups) {
         auto *c = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 5));
         for (const auto &[k, w] : g)

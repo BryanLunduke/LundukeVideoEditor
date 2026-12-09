@@ -81,6 +81,7 @@ lunduke_video_editor = executable(
     'src/main_window.cpp',
     'src/editor.cpp',
     'src/preview/audio_output.cpp',
+    'src/preview/recorder.cpp',
     'src/preview/preview_engine.cpp',
     'src/preview/preview_area.cpp',
     'src/ui/timeline_view.cpp',
@@ -193,6 +194,15 @@ test_captions = executable(
   install: false,
 )
 test('captions', test_captions, timeout: 120)
+
+# Voice-over recording (from FFmpeg's lavfi test source, not a microphone).
+test_recorder = executable(
+  'test_recorder',
+  files('tests/test_recorder.cpp', 'src/preview/recorder.cpp'),
+  dependencies: [engine_dep, avdevice_dep, thread_dep],
+  install: false,
+)
+test('recorder', test_recorder, timeout: 60)
 
 test_history = executable(
   'test_history',

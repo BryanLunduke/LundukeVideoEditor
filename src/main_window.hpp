@@ -6,6 +6,7 @@
 // below, menus and a toolbar on top, a status bar at the bottom.
 
 #include "editor.hpp"
+#include "preview/recorder.hpp"
 #include "ui/export_dialog.hpp"
 #include "ui/inspector.hpp"
 #include "ui/media_bin.hpp"
@@ -81,6 +82,9 @@ private:
     void cmd_captions_export();
     void cmd_caption_add();
     void cmd_caption_style();
+    void cmd_voice_over();
+    std::unique_ptr<lve::Recorder> recorder_;
+    std::unique_ptr<Gtk::Dialog> vo_dialog_;
     void cmd_freeze();
     void cmd_delete(bool ripple);
     void cmd_toggle_link();

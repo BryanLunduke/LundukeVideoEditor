@@ -270,6 +270,16 @@ void PreviewPanel::update_start() {
     }
 }
 
+void PreviewPanel::mute_monitor(bool on) {
+    if (on && unmuted_volume_ < 0) {
+        unmuted_volume_ = volume_.get_value();
+        volume_.set_value(0);
+    } else if (!on && unmuted_volume_ >= 0) {
+        volume_.set_value(unmuted_volume_);
+        unmuted_volume_ = -1;
+    }
+}
+
 bool PreviewPanel::nudge(int dx, int dy) {
     const int id = editor_.selected();
     const Clip *c = editor_.project.clip(id);

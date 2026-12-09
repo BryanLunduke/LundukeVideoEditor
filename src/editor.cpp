@@ -387,7 +387,7 @@ int Editor::place(const std::string &path, Micros t, int track_hint) {
                     return hint;
             }
             for (const auto &tr : p.tracks)
-                if ((tr.kind == TrackKind::Audio) == audio && !tr.locked && p.is_free(tr.id, start, dur) &&
+                if ((tr.kind == TrackKind::Audio) == audio && !tr.locked && !tr.captions && p.is_free(tr.id, start, dur) &&
                     (audio || tr.kind == TrackKind::Video || m.type == MediaType::Image))
                     return tr.id;
             const TrackKind kind = audio ? TrackKind::Audio : TrackKind::Video;

@@ -29,6 +29,8 @@ public:
     void toggle_play();
     void play(double speed);
     void pause();
+    // Silence the monitor (voice-over recording) and give its level back.
+    void mute_monitor(bool on);
     // J/K/L: L faster forward, J faster backward, K pause.
     void shuttle(int dir);
     void step(int frames);
@@ -104,6 +106,7 @@ private:
     bool split_drag_ = false;
     bool guide_x_ = false, guide_y_ = false;
     Gtk::Scale volume_{Gtk::ORIENTATION_HORIZONTAL};
+    double unmuted_volume_ = -1;
     Gtk::Label speed_;
     sigc::connection tick_;
 
