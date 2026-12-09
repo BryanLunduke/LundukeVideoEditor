@@ -2,6 +2,7 @@
 
 #include "application.hpp"
 
+#include "engine/analyzer.hpp"
 #include "ui/theme.hpp"
 
 #include <gdk/gdkx.h>
@@ -35,6 +36,8 @@ void App::on_startup() {
     }
 
     theme::apply();
+    // Review-1 M3: the disk cache doesn't grow for ever.
+    lve::prune_cache(30);
     install_icon();
     install_accels();
 }

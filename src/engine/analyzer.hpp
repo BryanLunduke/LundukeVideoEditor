@@ -31,6 +31,10 @@ namespace lve {
 // ~/.cache/lunduke-video-editor/<sub> (created). LVE_CACHE_DIR overrides
 // the base, for tests.
 std::string cache_dir(const std::string &sub);
+// Review-1 M3: delete cached proxies, thumbnails, peaks, conform renders and
+// baked grades nobody has used for `days` days (last access or change).
+// They are all made again when needed. Returns how many files went.
+std::size_t prune_cache(int days = 30);
 
 struct ThumbStrip {
     std::string png;      // count frames side by side, each w x h

@@ -3,6 +3,7 @@
 // known pixels through the real compositor, 8- and 10-bit, plus the .lve
 // round trip and backward compatibility.
 
+#include "../src/engine/analyzer.hpp"
 #include "../src/engine/colour.hpp"
 #include "../src/engine/grade.hpp"
 #include "../src/engine/project_io.hpp"
@@ -10,6 +11,8 @@
 #include "film_util.hpp"
 
 #include <cmath>
+#include <ctime>
+#include <utime.h>
 #include <cstdlib>
 #include <set>
 
@@ -321,6 +324,43 @@ int main() {
                 if (x.kind == ClipKind::Adjust && std::fabs(x.grade.saturation - 0.5) < 1e-9)
                     adj = true;
         CHECK(adj);
+    }
+
+    // Review-1 M3: the LUT cache keeps the most recent few, and anything
+    // still held stays valid.
+    {
+        std::shared_ptr<const Lut3D> first;
+        for (int i = 0; i < 12; ++i) {
+            const std::string f = dir + "/lru" + std::to_string(i) + ".cube";
+            CHECK(write_cube(f, 2, [i](double v[3]) { v[0] = v[1] = v[2] = i / 20.0; }));
+            auto l = cached_cube(f);
+            CHECK(l != nullptr);
+            if (i == 0)
+                first = l;
+            CHECK(cube_cache_entries() <= kCubeCacheSize);
+        }
+        CHECK(cube_cache_entries() == kCubeCacheSize);
+        CHECK(first && first->size == 2);  // evicted from the cache, still usable
+        // Recently used ones stay: lru11 again is the same object.
+        auto a1 = cached_cube(dir + "/lru11.cube");
+        auto a2 = cached_cube(dir + "/lru11.cube");
+        CHECK(a1 && a1 == a2);
+    }
+    // ...and the disk cache drops what hasn't been used in 30 days.
+    {
+        const std::string pd = cache_dir("peaks");
+        const std::string old_f = pd + "/old.peaks", new_f = pd + "/new.peaks";
+        for (const auto &f : {old_f, new_f}) {
+            FILE *fp = std::fopen(f.c_str(), "w");
+            std::fputs("x", fp);
+            std::fclose(fp);
+        }
+        struct utimbuf ut;
+        ut.actime = ut.modtime = std::time(nullptr) - 40 * 24 * 3600;
+        CHECK(::utime(old_f.c_str(), &ut) == 0);
+        CHECK(prune_cache(30) == 1);
+        CHECK(!g_file_test(old_f.c_str(), G_FILE_TEST_EXISTS));
+        CHECK(g_file_test(new_f.c_str(), G_FILE_TEST_EXISTS));
     }
 
     tu::rm_tree(dir);
