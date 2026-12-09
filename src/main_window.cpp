@@ -67,12 +67,6 @@ bool is_text_widget(Gtk::Widget *w) {
     return w && (GTK_IS_EDITABLE(w->gobj()) || GTK_IS_TEXT_VIEW(w->gobj()));
 }
 
-std::string basename_no_ext(const std::string &path) {
-    std::string b = Glib::path_get_basename(path);
-    const auto dot = b.rfind('.');
-    return dot == std::string::npos ? b : b.substr(0, dot);
-}
-
 }  // namespace
 
 MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
