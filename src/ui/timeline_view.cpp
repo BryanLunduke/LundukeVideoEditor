@@ -153,7 +153,11 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
     });
 
     changed_conn_ = editor_.signal_changed.connect([this] { refresh(); });
-    selection_conn_ = editor_.signal_selection.connect([this] { canvas_.queue_draw(); });
+    selection_conn_ = editor_.signal_selection.connect([this] {
+        if (editor_.selected() && theme::animations())
+            start_tick(sel_tick_, sel_t0_, 140);
+        canvas_.queue_draw();
+    });
     playhead_conn_ = editor_.signal_playhead.connect([this](bool from_preview) {
         if (from_preview)
             ensure_visible(editor_.playhead());
@@ -173,10 +177,33 @@ TimelineView::~TimelineView() {
         canvas_.remove_tick_callback(zoom_tick_);
     if (settle_tick_)
         canvas_.remove_tick_callback(settle_tick_);
+    if (sel_tick_)
+        canvas_.remove_tick_callback(sel_tick_);
+    if (glide_tick_)
+        canvas_.remove_tick_callback(glide_tick_);
+    if (thumb_tick_)
+        canvas_.remove_tick_callback(thumb_tick_);
     changed_conn_.disconnect();
     selection_conn_.disconnect();
     playhead_conn_.disconnect();
     media_conn_.disconnect();
+}
+
+// Redraw every frame for MS milliseconds after now (one short animation).
+void TimelineView::start_tick(guint &tick, gint64 &t0, int ms) {
+    t0 = g_get_monotonic_time();
+    if (tick)
+        return;
+    guint *tp = &tick;
+    gint64 *tp0 = &t0;
+    tick = canvas_.add_tick_callback([this, tp, tp0, ms](const Glib::RefPtr<Gdk::FrameClock> &) {
+        canvas_.queue_draw();
+        if (g_get_monotonic_time() - *tp0 > gint64(ms) * 1000 + 20000) {
+            *tp = 0;
+            return false;
+        }
+        return true;
+    });
 }
 
 void TimelineView::set_tool(Tool t) {
@@ -576,7 +603,20 @@ Glib::RefPtr<Gdk::Pixbuf> TimelineView::thumbs_for(const std::string &path, Thum
     }
     thumbs_[path] = {pb, strip};
     info = strip;
+    if (pb && !thumb_ready_.count(path)) {
+        thumb_ready_[path] = theme::animations() ? g_get_monotonic_time() : 0;
+        if (theme::animations())
+            start_tick(thumb_tick_, thumb_t0_, 180);
+    }
     return pb;
+}
+
+// Filmstrips fade in over about 180 ms the first time they are ready.
+double TimelineView::thumb_alpha(const std::string &path) const {
+    auto it = thumb_ready_.find(path);
+    if (it == thumb_ready_.end() || it->second == 0)
+        return 1.0;
+    return std::clamp((g_get_monotonic_time() - it->second) / 180000.0, 0.0, 1.0);
 }
 
 // ---------------------------------------------------------------- drawing
@@ -720,7 +760,14 @@ bool TimelineView::on_draw_canvas(const Cairo::RefPtr<Cairo::Context> &cr) {
     }
 
     // Playhead: coral line with a glow, timecode bubble in the ruler.
-    const double px = std::floor(x_of(editor_.playhead())) + 0.5;
+    double ph_x = x_of(editor_.playhead());
+    if (glide_tick_ && glide_from_ >= 0) {
+        // Glide from where the playhead was to the clicked spot.
+        const double t = ease_out((g_get_monotonic_time() - glide_t0_) / 150000.0);
+        const double from = x_of(Micros(glide_from_ * kSecond));
+        ph_x = from + (ph_x - from) * t;
+    }
+    const double px = std::floor(ph_x) + 0.5;
     const Rgb ph = theme::kPlayhead;
     cr->set_source_rgba(ph.r, ph.g, ph.b, 0.22);
     cr->set_line_width(5);
@@ -919,7 +966,7 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
                 cr->translate(x0 + 6, y + hh + 1.5);
                 cr->scale(s, s);
                 Gdk::Cairo::set_source_pixbuf(cr, pb, 0, 0);
-                cr->paint();
+                cr->paint_with_alpha(thumb_alpha(c.path));
                 cr->restore();
                 if (cw > tw + 60) {
                     char note[48];
@@ -945,7 +992,7 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
                     cr->translate(tx - idx * tw, y + hh + 1.5);
                     cr->scale(s, s);
                     Gdk::Cairo::set_source_pixbuf(cr, pb, 0, 0);
-                    cr->paint();
+                    cr->paint_with_alpha(thumb_alpha(c.path));
                     cr->restore();
                 }
                 cr->set_source_rgba(0, 0, 0, 0.10);
@@ -1136,20 +1183,22 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
     // Selection: neon ring with a soft glow and trim handles; the linked
     // partner gets a dashed outline.
     if (sel) {
+        // The ring fades in over about 140 ms after a new selection.
+        const double fa = sel_tick_ ? ease_out((g_get_monotonic_time() - sel_t0_) / 140000.0) : 1.0;
         for (auto [i, a] : {std::pair<double, double>{4, 0.08}, {3, 0.12}, {2, 0.20}}) {
             rounded_rect(cr, x0 - i + 0.5, y - i + 0.5, cw + 2 * i - 1, h + 2 * i - 1, 5 + i);
-            cr->set_source_rgba(acc.r, acc.g, acc.b, a);
+            cr->set_source_rgba(acc.r, acc.g, acc.b, a * fa);
             cr->set_line_width(1.5);
             cr->stroke();
         }
         rounded_rect(cr, x0 + 0.5, y + 0.5, cw - 1, h - 1, 5);
-        cr->set_source_rgb(acc.r, acc.g, acc.b);
+        cr->set_source_rgba(acc.r, acc.g, acc.b, fa);
         cr->set_line_width(2);
         cr->stroke();
         if (cw > 20)
             for (double gx : {x0 + 1, x0 + cw - 6}) {
                 rounded_rect(cr, gx, y + h / 2 - 9, 5, 18, 2.5);
-                cr->set_source_rgb(acc.r, acc.g, acc.b);
+                cr->set_source_rgba(acc.r, acc.g, acc.b, fa);
                 cr->fill();
                 cr->set_source_rgba(0, 0, 0, 0.55);
                 cr->rectangle(gx + 2, y + h / 2 - 4, 1, 8);
@@ -1216,6 +1265,10 @@ bool TimelineView::on_press(GdkEventButton *e) {
                 return true;
             }
             drag_ = Drag::Scrub;
+            if (theme::animations()) {
+                glide_from_ = double(editor_.playhead()) / kSecond;
+                start_tick(glide_tick_, glide_t0_, 150);
+            }
             Micros t = pointer_time_;
             if (snapping && !(e->state & GDK_SHIFT_MASK)) {
                 bool s;

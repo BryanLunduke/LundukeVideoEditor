@@ -140,6 +140,17 @@ private:
     int settle_clip_ = 0;
     gint64 settle_t0_ = 0;
     guint settle_tick_ = 0;
+    // Selection ring fade-in and playhead glide on a ruler click (about 150 ms).
+    gint64 sel_t0_ = 0;
+    guint sel_tick_ = 0;
+    double glide_from_ = -1;  // seconds
+    gint64 glide_t0_ = 0;
+    guint glide_tick_ = 0;
+    void start_tick(guint &tick, gint64 &t0, int ms);
+    std::map<std::string, gint64> thumb_ready_;  // when each filmstrip first appeared (fade-in)
+    gint64 thumb_t0_ = 0;
+    guint thumb_tick_ = 0;
+    double thumb_alpha(const std::string &path) const;
     lve::Micros drag_orig_start_ = -1;
     int drag_orig_track_ = 0;
     std::string drag_bubble_;
