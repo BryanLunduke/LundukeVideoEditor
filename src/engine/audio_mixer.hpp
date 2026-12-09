@@ -44,6 +44,8 @@ public:
     // Peak level of the last frame, per channel, 0..1+ (for meters).
     float peak(int channel) const { return peaks_[std::size_t(channel & 1)]; }
     static constexpr int kRate = AudioSource::kRate;
+    // Output samples by which the speed-change filter runs early (FW10).
+    static std::int64_t tempo_lag(double speed);
     static constexpr const char *kLoudnorm = "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000";
 
 private:

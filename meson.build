@@ -325,6 +325,15 @@ test_proxies = executable(
 )
 test('proxies', test_proxies, timeout: 300)
 
+# FW10: sound stays locked on speed changes.
+test_speed_sync = executable(
+  'test_speed_sync',
+  files('tests/test_speed_sync.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('speed-sync', test_speed_sync, timeout: 300)
+
 test_export = executable(
   'test_export',
   files('tests/test_export.cpp'),

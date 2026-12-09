@@ -7,7 +7,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <map>
+#include <mutex>
+#include <vector>
 
 namespace lve {
 
@@ -167,8 +171,15 @@ AudioSource &AudioMixer::source(const Clip &clip) {
 
 // The atempo chain for a speed (each atempo takes 0.5 to 100).
 static std::string tempo_chain(double speed) {
+    char buf[160];
+    if (std::getenv("LVE_ATEMPO") == nullptr) {
+        // Rubber Band keeps the time map exact (it is on the image as part
+        // of libavfilter's dependencies); atempo's WSOLA wanders by up to
+        // ~15 ms around the true position.
+        std::snprintf(buf, sizeof buf, "rubberband=tempo=%.6f:transients=crisp:detector=compound:window=standard,", speed);
+        return buf;
+    }
     std::string f;
-    char buf[64];
     double rest = speed;
     while (rest < 0.5 - 1e-9) {
         f += "atempo=0.5,";
@@ -177,6 +188,85 @@ static std::string tempo_chain(double speed) {
     std::snprintf(buf, sizeof buf, "atempo=%.6f,", rest);
     f += buf;
     return f;
+}
+
+// atempo (WSOLA) puts sound out a little early: its overlap-add window
+// reaches back before the sample it is centred on, by an amount that
+// depends on the speed (10-30 ms). Measured once per speed by putting a
+// short burst through the same chain and finding where its energy lands
+// (FW10); the mixer then delays the stretched sound by that much.
+std::int64_t AudioMixer::tempo_lag(double speed) {
+    static std::mutex m;
+    static std::map<long long, std::int64_t> cache;
+    const long long key = std::llround(speed * 1e6);
+    {
+        std::lock_guard<std::mutex> lk(m);
+        if (auto it = cache.find(key); it != cache.end())
+            return it->second;
+    }
+    std::int64_t lag = 0;
+    AVFilterGraph *g = avfilter_graph_alloc();
+    char buf[512];
+    std::snprintf(buf, sizeof buf,
+                  "abuffer@in=sample_rate=%d:sample_fmt=flt:channel_layout=stereo:time_base=1/%d,"
+                  "%saformat=sample_fmts=flt,abuffersink@out",
+                  kRate, kRate, tempo_chain(speed).c_str());
+    AVFilterInOut *ins = nullptr, *outs = nullptr;
+    int ret = avfilter_graph_parse_ptr(g, buf, &ins, &outs, nullptr);
+    avfilter_inout_free(&ins);
+    avfilter_inout_free(&outs);
+    if (ret >= 0)
+        ret = avfilter_graph_config(g, nullptr);
+    if (ret >= 0) {
+        AVFilterContext *in = avfilter_graph_get_filter(g, "abuffer@in");
+        AVFilterContext *outc = avfilter_graph_get_filter(g, "abuffersink@out");
+        // 1 s of input with a 1 ms Hann-shaped 1 kHz burst centred at 0.5 s.
+        const int total = kRate, centre = kRate / 2, half = 24;
+        std::vector<float> y;
+        FramePtr got = make_frame();
+        for (int pos = 0; pos < total + 4 * kBlock; pos += kBlock) {
+            FramePtr f = make_frame();
+            f->nb_samples = kBlock;
+            f->format = AV_SAMPLE_FMT_FLT;
+            f->sample_rate = kRate;
+            AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
+            av_channel_layout_copy(&f->ch_layout, &stereo);
+            if (av_frame_get_buffer(f.get(), 0) < 0)
+                break;
+            float *d = reinterpret_cast<float *>(f->data[0]);
+            for (int i = 0; i < kBlock; ++i) {
+                const int n = pos + i;
+                float v = 0;
+                if (std::abs(n - centre) < half) {
+                    const double w = 0.5 + 0.5 * std::cos(M_PI * (n - centre) / half);
+                    v = float(0.5 * w * std::sin(2 * M_PI * 1000.0 * n / kRate));
+                }
+                d[2 * i] = d[2 * i + 1] = v;
+            }
+            f->pts = pos;
+            if (av_buffersrc_add_frame_flags(in, f.get(), 0) < 0)
+                break;
+            while (av_buffersink_get_frame(outc, got.get()) >= 0) {
+                const float *o = reinterpret_cast<const float *>(got->data[0]);
+                for (int i = 0; i < got->nb_samples; ++i)
+                    y.push_back(o[2 * i]);
+                av_frame_unref(got.get());
+            }
+        }
+        double e = 0, w = 0;
+        for (std::size_t i = 0; i < y.size(); ++i) {
+            const double v = double(y[i]) * y[i];
+            e += v * double(i);
+            w += v;
+        }
+        if (w > 1e-9)
+            lag = std::llround(double(centre) / speed - e / w);
+        lag = std::clamp<std::int64_t>(lag, -kRate / 5, kRate / 5);
+    }
+    avfilter_graph_free(&g);
+    std::lock_guard<std::mutex> lk(m);
+    cache[key] = lag;
+    return lag;
 }
 
 void AudioMixer::read_clip(const Clip &c, std::int64_t off, int n, float *out) {
@@ -260,9 +350,15 @@ void AudioMixer::read_clip(const Clip &c, std::int64_t off, int n, float *out) {
             const std::int64_t want = tempo ? std::int64_t(std::llround(4096 * c.speed)) : 0;
             const std::int64_t pre = std::min<std::int64_t>(want, std::max<std::int64_t>(0, src));
             st.dn_fed = src - pre;
-            st.drop = tempo ? std::int64_t(std::llround(double(pre) / c.speed)) : 0;
+            st.drop = tempo ? std::int64_t(std::llround(double(pre) / c.speed)) - tempo_lag(c.speed) : 0;
             st.dn_pts = 0;
             st.dn_fifo.clear();
+            if (st.drop < 0) {
+                // Not enough earlier sound to drop: start with that much
+                // silence instead, so the stretched sound is not early.
+                st.dn_fifo.assign(std::size_t(-st.drop) * 2, 0.f);
+                st.drop = 0;
+            }
         }
     }
     if ((dn || tempo) && st.dn) {
