@@ -162,7 +162,7 @@ infobar { background-color: @lve_card; }
 .lve-track-headers { background-color: #15181c; }
 .lve-track-header { background-color: #1d2227; border-radius: 6px; margin: 1px 4px 1px 4px; padding: 0 4px; }
 .lve-track-header .track-name { font-weight: bold; font-size: 9pt; color: #e6e9ee; }
-button.lve-track-button { background: transparent; border: none; box-shadow: none; padding: 2px; min-width: 20px; min-height: 20px; border-radius: 5px; color: #8c96a3; }
+button.lve-track-button { background: alpha(white, 0.05); border: none; box-shadow: none; padding: 2px; min-width: 20px; min-height: 20px; border-radius: 5px; color: #9aa4ae; }
 button.lve-track-button:hover { background-color: alpha(white, 0.08); color: #e6e9ee; }
 button.lve-track-button:checked { background-color: alpha(#39ff14, 0.14); color: #39ff14; }
 .lve-preview { background-color: #0e1013; }

@@ -18,6 +18,9 @@
 
 class TimelineView : public Gtk::Box {
 public:
+    // Review-1 V3: the height that shows every picture track and the
+    // first audio track in full (ruler and scrollbar included).
+    int height_to_first_audio() const;
     explicit TimelineView(Editor &editor);
     ~TimelineView() override;
 

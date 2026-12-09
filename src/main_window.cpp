@@ -3582,7 +3582,17 @@ void MainWindow::restore_layout() {
     const int w = get_allocated_width(), h = get_allocated_height();
     top_left_.set_position(app_settings::get_int("bin-width", 250));
     top_right_.set_position(std::max(300, app_settings::get_int("preview-width", w - 250 - 380)));
-    vertical_.set_position(std::clamp(app_settings::get_int("top-height", int(h * 0.52)), 200, std::max(200, h - 180)));
+    vertical_.set_position(std::clamp(app_settings::get_int("top-height", default_top_height()), 200, std::max(200, h - 180)));
+}
+
+// Review-1 V3: by default the timeline is tall enough for V1 and A1 in
+// full (the top keeps at least 300 px for the preview).
+int MainWindow::default_top_height() {
+    const int h = get_allocated_height();
+    int bar_min = 0, bar_nat = 0;
+    timeline_bar_.get_preferred_height(bar_min, bar_nat);
+    const int need = bar_nat + timeline_->height_to_first_audio() + 6;
+    return std::max(std::min(int(h * 0.52), h - need), std::min(300, int(h * 0.52)));
 }
 
 void MainWindow::save_layout() {
@@ -3598,8 +3608,9 @@ void MainWindow::reset_divider(Gtk::Paned &p) {
     else if (&p == &top_right_)
         p.set_position(std::max(300, top_right_.get_allocated_width() - 380));
     else
-        p.set_position(int(h * 0.52));
+        p.set_position(default_top_height());
     (void)w;
+    (void)h;
     hint("Divider reset");
 }
 

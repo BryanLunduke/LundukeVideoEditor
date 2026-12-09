@@ -58,6 +58,7 @@ private:
     void toast(const std::string &text, const std::string &path = "");
     void set_focus_mode(bool on);
     void restore_layout();
+    int default_top_height();
     void save_layout();
     void reset_divider(Gtk::Paned &p);
     void cmd_sample();

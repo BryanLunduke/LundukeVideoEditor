@@ -364,6 +364,22 @@ std::string TimelineView::short_name(const Track &t) const {
     return prefix + std::to_string(n);
 }
 
+int TimelineView::height_to_first_audio() const {
+    const Project &p = editor_.project;
+    int y = kRuler;
+    for (const auto &t : p.tracks)
+        if (t.picture())
+            y += row_height(t.kind);
+    for (const auto &t : p.tracks)
+        if (!t.picture()) {
+            y += row_height(t.kind);
+            break;
+        }
+    int mn = 0, nat = 0;
+    hbar_.get_preferred_height(mn, nat);  // the scrollbar row
+    return y + nat + 8;
+}
+
 void TimelineView::layout() {
     rows_.clear();
     const Project &p = editor_.project;
