@@ -333,6 +333,8 @@ void PreviewPanel::toggle_play() {
 void PreviewPanel::play(double speed) {
     if (speed > 0 && editor_.playhead() >= editor_.project.duration() - editor_.project.frame_time(1))
         seek(0);
+    if (on_play)
+        on_play();
     engine_->play(speed);
     update_play_button();
 }

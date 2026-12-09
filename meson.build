@@ -57,6 +57,7 @@ engine_lib = static_library(
     'src/engine/conform.cpp',
     'src/engine/loudness.cpp',
     'src/engine/scopes.cpp',
+    'src/engine/shuttle_audio.cpp',
   ),
   dependencies: [av_deps, pangocairo_dep, glib_dep, thread_dep],
 )
@@ -89,6 +90,7 @@ lunduke_video_editor = executable(
     'src/main_window.cpp',
     'src/editor.cpp',
     'src/preview/audio_output.cpp',
+    'src/preview/source_sound.cpp',
     'src/preview/recorder.cpp',
     'src/preview/preview_engine.cpp',
     'src/preview/preview_area.cpp',
@@ -467,3 +469,12 @@ test_sequence_switch = executable(
   install: false,
 )
 test('sequence_switch', test_sequence_switch)
+
+# Fix 1: source monitor sound (shuttle resampling, the clock the picture follows).
+test_source_sound = executable(
+  'test_source_sound',
+  files('tests/test_source_sound.cpp', 'src/preview/source_sound.cpp', 'src/preview/audio_output.cpp'),
+  dependencies: [engine_dep, avdevice_dep, glib_dep, thread_dep],
+  install: false,
+)
+test('source_sound', test_source_sound, timeout: 60)

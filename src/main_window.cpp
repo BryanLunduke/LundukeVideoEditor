@@ -99,6 +99,16 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     source_->set_no_show_all(true);
     source_->set_size_request(280, -1);
     source_->signal_edit.connect([this](bool overwrite) { cmd_source_edit(overwrite); });
+    // One viewer plays at a time.
+    source_->signal_play.connect([this] {
+        source_->set_volume(preview_->engine().monitor_volume());  // the viewer's monitor level
+        if (preview_->engine().playing())
+            preview_->pause();
+    });
+    preview_->on_play = [this] {
+        if (source_ && source_->playing())
+            source_->pause();
+    };
     source_->signal_closed.connect([this] {
         // Give the bin and the inspector back the room the monitor took.
         if (saved_bin_w_ >= 0) {

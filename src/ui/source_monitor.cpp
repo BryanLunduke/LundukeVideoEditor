@@ -64,7 +64,7 @@ SourceMonitor::SourceMonitor() : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 4) {
     bo->signal_clicked().connect([this] { mark_out(); });
     auto *sb = glyph::button("stepb", "Back one frame (\u2190)");
     sb->signal_clicked().connect([this] { step(-1); });
-    play_btn_ = glyph::button("play", "Play / pause (Space)");
+    play_btn_ = glyph::button("play", "Play / pause (Space); J / K / L shuttle");
     play_btn_->signal_clicked().connect([this] { toggle_play(); });
     auto *sf = glyph::button("stepf", "Forward one frame (\u2192)");
     sf->signal_clicked().connect([this] { step(1); });
@@ -81,6 +81,9 @@ SourceMonitor::SourceMonitor() : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 4) {
     controls_.pack_start(*sb, Gtk::PACK_SHRINK);
     controls_.pack_start(*play_btn_, Gtk::PACK_SHRINK);
     controls_.pack_start(*sf, Gtk::PACK_SHRINK);
+    speed_label_.get_style_context()->add_class("tcode-dim");
+    speed_label_.set_tooltip_text("Shuttle speed (J / K / L)");
+    controls_.pack_start(speed_label_, Gtk::PACK_SHRINK);
     controls_.pack_end(*bo, Gtk::PACK_SHRINK);
     controls_.pack_end(*bi, Gtk::PACK_SHRINK);
     pack_start(controls_, Gtk::PACK_SHRINK);
@@ -107,7 +110,10 @@ SourceMonitor::SourceMonitor() : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 4) {
     show_all_children();
 }
 
-SourceMonitor::~SourceMonitor() { play_.disconnect(); }
+SourceMonitor::~SourceMonitor() {
+    play_.disconnect();
+    sound_.stop();
+}
 
 Micros SourceMonitor::length() const {
     if (media_.type == MediaType::Image)
@@ -118,7 +124,7 @@ Micros SourceMonitor::length() const {
 Micros SourceMonitor::frame_len() const { return Micros(std::llround(kSecond / std::max(1.0, fps_))); }
 
 void SourceMonitor::open(const MediaItem &m, double project_fps, Micros in, Micros out, Micros pos) {
-    play_.disconnect();
+    pause();
     comp_.reset();
     media_ = m;
     fps_ = m.fps > 1 ? m.fps : project_fps;
@@ -156,7 +162,7 @@ void SourceMonitor::open(const MediaItem &m, double project_fps, Micros in, Micr
 }
 
 void SourceMonitor::close() {
-    play_.disconnect();
+    pause();
     comp_.reset();
     frame_.reset();
     media_ = MediaItem{};
@@ -198,7 +204,7 @@ void SourceMonitor::seek(Micros t) {
 
 void SourceMonitor::step(int frames) {
     if (playing())
-        toggle_play();
+        pause();
     seek(pos_ + frames * frame_len());
 }
 
@@ -222,31 +228,82 @@ void SourceMonitor::clear_marks() {
 }
 
 void SourceMonitor::toggle_play() {
-    if (playing()) {
-        play_.disconnect();
+    if (playing())
+        pause();
+    else
+        play(1.0);
+}
+
+void SourceMonitor::pause() {
+    const bool was = playing();
+    play_.disconnect();
+    sound_.stop();
+    if (play_btn_)
         glyph::set_button_glyph(*play_btn_, "play");
+    speed_label_.set_text("");
+    if (was && loaded()) {
+        // Stop on the frame being heard.
+        const Micros f = frame_len();
+        seek(Micros(std::llround(double(pos_) / double(f))) * f);
+    }
+}
+
+void SourceMonitor::shuttle(int dir) {
+    if (dir == 0) {
+        pause();
         return;
     }
-    if (!loaded() || media_.type == MediaType::Audio)
+    double s = playing() ? speed_ : 0;
+    if (dir > 0)
+        s = s <= 0 ? 1 : std::min(4.0, s * 2);
+    else
+        s = s >= 0 ? -1 : std::max(-4.0, s * 2);
+    play(s);
+}
+
+void SourceMonitor::play(double speed) {
+    if (speed == 0) {
+        pause();
         return;
-    if (pos_ >= length() - frame_len())
+    }
+    if (!loaded() || media_.type == MediaType::Image)
+        return;
+    play_.disconnect();
+    const Micros end = std::max<Micros>(0, length() - frame_len());
+    if (speed > 0 && pos_ >= end)
         pos_ = 0;
-    play_from_ = pos_;
-    play_start_us_ = g_get_monotonic_time();
+    if (speed < 0 && pos_ <= 0)
+        pos_ = end;
+    speed_ = speed;
+    // The sound sets the time; the picture follows it.
+    sound_.play(media_.path, pos_, speed, length(), media_.has_audio);
     glyph::set_button_glyph(*play_btn_, "pause");
+    if (speed != 1.0) {
+        char b[32];
+        std::snprintf(b, sizeof b, "%s%gx", speed < 0 ? "\u25c0 " : "\u25b6 ", std::fabs(speed));
+        speed_label_.set_text(b);
+    } else {
+        speed_label_.set_text("");
+    }
+    signal_play.emit();
     play_ = Glib::signal_timeout().connect(
         [this] {
-            const Micros t = play_from_ + (g_get_monotonic_time() - play_start_us_);
-            if (t >= length() - frame_len()) {
-                seek(length());
-                toggle_play();
+            const Micros t = sound_.clock();
+            if (sound_.ended() || !sound_.running()) {
+                play_.disconnect();
+                sound_.stop();
+                glyph::set_button_glyph(*play_btn_, "play");
+                speed_label_.set_text("");
+                seek(speed_ > 0 ? length() : 0);
                 return false;
             }
-            pos_ = t;
-            render();
+            if (t != pos_) {
+                pos_ = std::clamp<Micros>(t, 0, std::max<Micros>(0, length() - 1));
+                render();
+            }
             return true;
         },
-        unsigned(std::max(10.0, 1000.0 / fps_)));
+        unsigned(std::clamp(1000.0 / (fps_ * std::fabs(speed)), 10.0, 40.0)));
 }
 
 void SourceMonitor::set_tracks(const Project &p) {
@@ -304,6 +361,9 @@ bool SourceMonitor::handle_key(GdkEventKey *e) {
     case GDK_KEY_i: case GDK_KEY_I: mark_in(); return true;
     case GDK_KEY_o: case GDK_KEY_O: mark_out(); return true;
     case GDK_KEY_space: toggle_play(); return true;
+    case GDK_KEY_j: case GDK_KEY_J: shuttle(-1); return true;
+    case GDK_KEY_k: case GDK_KEY_K: shuttle(0); return true;
+    case GDK_KEY_l: case GDK_KEY_L: shuttle(1); return true;
     case GDK_KEY_Left: step(shift ? -10 : -1); return true;
     case GDK_KEY_Right: step(shift ? 10 : 1); return true;
     case GDK_KEY_Home: seek(0); return true;
@@ -381,6 +441,6 @@ bool SourceMonitor::on_bar_draw(const Cairo::RefPtr<Cairo::Context> &cr) {
 void SourceMonitor::bar_seek(double x) {
     const int W = std::max(1, bar_.get_allocated_width());
     if (playing())
-        toggle_play();
+        pause();
     seek(Micros(std::clamp(x / W, 0.0, 1.0) * double(length())));
 }

@@ -49,6 +49,8 @@ public:
     void hide_two_up();
     // Each new preview picture, before overlays (the scopes).
     std::function<void(const AVFrame *)> on_picture;
+    // Playback started (the source monitor pauses).
+    std::function<void()> on_play;
 
     // Start screen (empty project): "import", "open", "sample", "recent:<path>".
     sigc::signal<void(std::string)> signal_start;

@@ -73,6 +73,7 @@ public:
     void set_compare_split(double f);
     // Monitor volume (0..1), not saved in the project.
     void set_monitor_volume(double v) { monitor_volume_ = float(v); }
+    float monitor_volume() const { return monitor_volume_; }
     float meter(int channel) const { return meters_[channel & 1]; }
     // EBU R128 loudness of what has played since play started (PW4).
     Loudness loudness() const { return loudness_.result(); }
