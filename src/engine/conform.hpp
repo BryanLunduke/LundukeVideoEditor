@@ -86,9 +86,14 @@ ScanInfo detect_scan(const std::string &path, int frames = 240);
 const char *scan_name(int field);
 
 // Optical-flow cache: render `path` through plan.cache_filters into
-// plan.cache (atomically). progress 0..1; stop cancels. False with a reason.
+// plan.cache (atomically). progress 0..1 (called on this thread); stop
+// cancels. False with a reason. Fix 6: the clip is cut into `threads`
+// stretches (0 = conform_render_threads()) rendered side by side, each fed
+// three source frames early so minterpolate has the same neighbours as in
+// one render (the frames come out identical), then joined.
 bool render_conform_cache(const std::string &path, const ConformPlan &plan,
                           const std::function<void(double)> &progress, const std::atomic<bool> *stop,
-                          std::string *error);
+                          std::string *error, int threads = 0);
+int conform_render_threads();
 
 }  // namespace lve

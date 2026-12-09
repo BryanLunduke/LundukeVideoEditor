@@ -412,6 +412,15 @@ test_conform = executable(
 )
 test('conform', test_conform, timeout: 300)
 
+# Fix 6: the optical-flow render in parallel stretches matches one render.
+test_conform_flow = executable(
+  'test_conform_flow',
+  files('tests/test_conform_flow.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('conform_flow', test_conform_flow, timeout: 300)
+
 # FW7: roll, slip and slide.
 test_trim_edits = executable(
   'test_trim_edits',
@@ -478,3 +487,12 @@ test_source_sound = executable(
   install: false,
 )
 test('source_sound', test_source_sound, timeout: 60)
+
+# Fix 6: optical-flow conform speed (not a test; run by hand).
+bench_conform = executable(
+  'bench_conform',
+  files('tests/bench_conform.cpp'),
+  dependencies: [engine_dep],
+  build_by_default: false,
+  install: false,
+)
