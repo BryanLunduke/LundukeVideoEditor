@@ -45,9 +45,22 @@ int main() {
     CHECK(p.left >= 400);
     CHECK(!overlaps(p, bw, left_flag));
 
-    // Flags on both sides: the bubble drops under the ruler.
+    // A flag to the left that reaches over the playhead, and one further
+    // right: the bubble goes just past the left flag's end, still in the ruler.
+    std::vector<Span> over = {{330, 405}};
+    p = ui::place_playhead_bubble(400, bw, over, w);
+    CHECK(p.side == BubbleSide::Right);
+    CHECK(p.left >= 405);
+    CHECK(!overlaps(p, bw, over));
+
+    // Flags on both sides: the bubble goes just past the nearer one.
     std::vector<Span> both = {{330, 390}, {410, 470}};
     p = ui::place_playhead_bubble(400, bw, both, w);
+    CHECK(p.side != BubbleSide::Below);
+    CHECK(!overlaps(p, bw, both));
+
+    // Canvas too narrow for the bubble on either side: under the ruler.
+    p = ui::place_playhead_bubble(50, bw, {{0, 100}}, 100);
     CHECK(p.side == BubbleSide::Below);
 
     // Near the right edge of the canvas with a flag on the right: no room on
