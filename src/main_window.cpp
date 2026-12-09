@@ -1191,7 +1191,7 @@ void MainWindow::cmd_crossfade(bool on) {
         return;
     }
     const Micros len = on ? kSecond : 0;
-    if (!editor_.edit(on ? "Crossfade" : "Remove crossfade",
+    if (!editor_.edit(on ? "Crossfade" : "Remove transition",
                       [=](Project &p) { return p.editable(id) && p.set_transition(id, len) >= 0; }))
         hint("A crossfade needs a clip right before this one on the same track");
 }
@@ -1349,8 +1349,17 @@ void MainWindow::clip_menu(int clip, GdkEventButton *e) {
     sep(context_menu_);
     item(context_menu_, "_Link / Unlink Audio", "toggle-link", "<Primary>l");
     item(context_menu_, "Detach _Audio", "detach-audio");
-    item(context_menu_, "Add _Crossfade (1 s)", "crossfade");
-    item(context_menu_, "_Remove Crossfade", "no-crossfade");
+    // Same wording as the Clip menu: five transition types, one Remove.
+    auto *trans = Gtk::manage(new Gtk::MenuItem("_Transition In", true));
+    auto *tm = Gtk::manage(new Gtk::Menu());
+    trans->set_submenu(*tm);
+    item(*tm, "_Crossfade", "crossfade");
+    item(*tm, "Dip to _Black", "dip-black");
+    item(*tm, "Dip to _White", "dip-white");
+    item(*tm, "_Wipe", "wipe");
+    item(*tm, "_Slide", "slide");
+    context_menu_.append(*trans);
+    item(context_menu_, "_Remove Transition", "no-crossfade");
     sep(context_menu_);
     auto *fx = Gtk::manage(new Gtk::MenuItem("_Effects", true));
     fx->set_submenu(*effects_menu());
