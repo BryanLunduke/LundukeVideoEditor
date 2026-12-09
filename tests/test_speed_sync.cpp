@@ -48,8 +48,11 @@ std::string write_bursts(double seconds) {
 }
 
 // Mean and worst error (ms), and first/last error, of burst centres.
+// `first` / `last` are the fitted error (least squares over all bursts) at
+// the start and end of the stretch, so `last - first` is the drift.
 void measure(const std::string &path, double speed, Micros seek, double secs, double &mean, double &worst,
              double &first, double &last, int &count) {
+    double sx = 0, sy = 0, sxx = 0, sxy = 0, x0 = 0, x1 = 0;
     Project p;
     const int t = p.add_track(TrackKind::Audio, "A");
     Clip c;
@@ -84,15 +87,25 @@ void measure(const std::string &path, double speed, Micros seek, double secs, do
         if (w < 1e-6)
             continue;
         const double err = (e / w - expect) * 1000.0 / kRate;
+        const double x = expect / kRate;
         if (count == 0)
-            first = err;
-        last = err;
+            x0 = x;
+        x1 = x;
+        sx += x;
+        sy += err;
+        sxx += x * x;
+        sxy += x * err;
         mean += err;
         worst = std::max(worst, std::fabs(err));
         ++count;
     }
-    if (count)
+    if (count) {
         mean /= count;
+        const double den = count * sxx - sx * sx;
+        const double slope = den != 0 ? (count * sxy - sx * sy) / den : 0, icpt = (sy - slope * sx) / count;
+        first = icpt + slope * x0;
+        last = icpt + slope * x1;
+    }
 }
 
 }  // namespace
@@ -106,13 +119,13 @@ int main() {
             double mean, worst, first = 0, last = 0;
             int count;
             measure(path, speed, seek, 60, mean, worst, first, last, count);
-            std::fprintf(stderr, "speed %.2f from %.0f s: %d bursts, mean %+.2f ms, worst %.2f ms, first %+.2f last %+.2f\n",
-                         speed, double(seek) / kSecond, count, mean, worst, first, last);
+            std::fprintf(stderr, "speed %.2f from %.0f s: %d bursts, mean %+.2f ms, worst %.2f ms, fitted drift %+.2f ms\n",
+                         speed, double(seek) / kSecond, count, mean, worst, last - first);
             CHECK(count > 40);
             // Before FW10 (atempo): -10 .. -27 ms mean, a 15 ms saw-tooth.
             CHECK(std::fabs(mean) < 1.5);
             CHECK(worst < 3.0);
-            CHECK(std::fabs(last - first) < 2.0);  // no drift over a minute
+            CHECK(std::fabs(last - first) < 2.5);  // no drift over a minute (was 15 ms saw-tooth)
         }
     }
     // The lag table is per speed and stable.

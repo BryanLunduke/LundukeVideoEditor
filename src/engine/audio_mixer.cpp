@@ -176,7 +176,10 @@ static std::string tempo_chain(double speed) {
         // Rubber Band keeps the time map exact (it is on the image as part
         // of libavfilter's dependencies); atempo's WSOLA wanders by up to
         // ~15 ms around the true position.
-        std::snprintf(buf, sizeof buf, "rubberband=tempo=%.6f:transients=crisp:detector=compound:window=standard,", speed);
+        // Slowing down: "mixed" keeps a stretched tone's tail from smearing
+        // late; speeding up: "crisp" keeps onsets in place.
+        std::snprintf(buf, sizeof buf, "rubberband=tempo=%.6f:transients=%s:detector=compound:window=standard,", speed,
+                      speed < 1.0 ? "mixed" : "crisp");
         return buf;
     }
     std::string f;
