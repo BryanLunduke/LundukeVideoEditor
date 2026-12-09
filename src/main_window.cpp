@@ -60,6 +60,7 @@ const char *kCss = R"CSS(
 .lve-effect-card { border-radius: 4px; }
 .lve-status { padding: 2px 8px; border-top: 1px solid alpha(#000, 0.2); font-size: 90%; }
 button.suggested-action { background-image: none; background-color: #4caf50; color: white; }
+button.suggested-action:disabled { background-color: #a5c9a7; color: alpha(white, 0.7); }
 )CSS";
 
 bool is_text_widget(Gtk::Widget *w) {
@@ -128,6 +129,9 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     editor_.signal_selection.connect([this] { update_actions(); });
     editor_.signal_playhead.connect([this](bool) { timeline_->ensure_visible(editor_.playhead()); });
     editor_.signal_media.connect([this] { update_status(); });
+    timeline_->signal_seek.connect([this](Micros t) {
+        preview_->seek(t);
+    });
     timeline_->signal_hint.connect([this](const std::string &t) { hint(t); });
     timeline_->signal_clip_menu.connect(sigc::mem_fun(*this, &MainWindow::clip_menu));
     timeline_->signal_clip_activate.connect([this](int id) {
@@ -180,7 +184,7 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
             return;
         panes_set_ = true;
         top_left_.set_position(260);
-        top_right_.set_position(std::max(300, a.get_width() - 260 - 330));
+        top_right_.set_position(std::max(300, a.get_width() - 260 - 410));
         vertical_.set_position(int(a.get_height() * 0.50));
     });
 
