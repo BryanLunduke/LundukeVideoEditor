@@ -1287,12 +1287,27 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
     // Transition in: a light wedge with its kind.
     if (c.transition > 0 && p.previous_adjacent(c.id)) {
         const double tw = c.transition / double(kSecond) * pps_;
+        const Micros lead = p.transition_lead(c);
         cr->set_source_rgba(1, 1, 1, 0.20);
-        cr->move_to(x0, y + hh);
-        cr->line_to(x0 + tw, y + hh);
-        cr->line_to(x0, y + h);
-        cr->close_path();
-        cr->fill();
+        if (lead > 0) {
+            // Played before the cut (the clip before has no media to spare):
+            // the wedge sits on the end of the clip before.
+            cr->save();
+            cr->reset_clip();
+            const double lx = x_of(c.start - lead);
+            cr->move_to(lx, y + h);
+            cr->line_to(x0, y + hh);
+            cr->line_to(x0, y + h);
+            cr->close_path();
+            cr->fill();
+            cr->restore();
+        } else {
+            cr->move_to(x0, y + hh);
+            cr->line_to(x0 + tw, y + hh);
+            cr->line_to(x0, y + h);
+            cr->close_path();
+            cr->fill();
+        }
         if (tw > 34 && h > 30) {
             static const char *kShort[] = {"Fade", "Dip", "Dip", "Wipe", "Slide"};
             const int ti = std::clamp(int(c.transition_type), 0, kTransitionTypes - 1);

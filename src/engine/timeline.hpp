@@ -376,6 +376,18 @@ public:
     // Progress 0..1 through the transition into this clip at t, or -1 when t
     // is not inside one (or the clip has no transition or nothing before it).
     double transition_progress(const Clip &clip, Micros t) const;
+    // How far before the cut a transition starts. Normally 0: the outgoing
+    // clip plays on past its out point under the incoming one. When the
+    // outgoing clip has no media left after its out point (trimmed to the
+    // end of its file) but the incoming one has media before its in point,
+    // the transition is played before the cut instead (both clips keep
+    // moving; no frozen picture, no silence). Otherwise 0, and the
+    // outgoing picture holds its last frame while its sound fades out
+    // where its media ends.
+    Micros transition_lead(const Clip &incoming) const;
+    // Media time the outgoing clip still has after its out point (-1 = no
+    // limit: stills, titles, unknown length).
+    static Micros tail_media(const Clip &c);
     // A dip transition draws a solid layer between the outgoing and incoming
     // clips. Its opacity at t (0 outside a dip), and its colour (0xRRGGBB).
     double dip_alpha(const Clip &incoming, Micros t) const;

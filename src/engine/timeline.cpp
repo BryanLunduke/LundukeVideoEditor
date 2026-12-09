@@ -914,12 +914,24 @@ std::vector<Layer> Project::layers_at(Micros t) const {
     for (const auto &tr : tracks) {
         if (!tr.picture() || tr.hidden)
             continue;
-        for (const auto &c : tr.clips) {
+        for (std::size_t j = 0; j < tr.clips.size(); ++j) {
+            const Clip &c = tr.clips[j];
             if (!c.covers(t))
                 continue;
-            if (c.transition > 0 && t < c.start + c.transition) {
+            if (c.transition > 0 && t < c.start + c.transition && transition_lead(c) == 0) {
                 if (const Clip *prev = previous_adjacent(c.id))
                     out.push_back({&tr, prev, true});
+            }
+            // A transition played before the cut (see transition_lead): the
+            // next clip comes in over this one's last moments.
+            if (j + 1 < tr.clips.size()) {
+                const Clip &n = tr.clips[j + 1];
+                const Micros lead = transition_lead(n);
+                if (lead > 0 && t >= n.start - lead && previous_adjacent(n.id) == &c) {
+                    out.push_back({&tr, &c, true});
+                    out.push_back({&tr, &n, false});
+                    break;
+                }
             }
             out.push_back({&tr, &c, false});
             break;
@@ -941,7 +953,7 @@ LayerState Project::layer_state(const Layer &layer, Micros t) const {
     if (const Effect *f = c.effect("fade")) {
         const double fin = effect_param(*f, "in", 1.0);
         const double fout = effect_param(*f, "out", 1.0);
-        if (fin > 0 && since < fin)
+        if (fin > 0 && since < fin && t >= c.start)  // (before the start: a transition's lead)
             s.alpha *= std::clamp(since / fin, 0.0, 1.0);
         if (fout > 0 && until < fout)
             s.alpha *= std::clamp(until / fout, 0.0, 1.0);
@@ -987,10 +999,35 @@ LayerState Project::layer_state(const Layer &layer, Micros t) const {
     return s;
 }
 
-double Project::transition_progress(const Clip &c, Micros t) const {
-    if (c.transition <= 0 || t < c.start || t - c.start >= c.transition || !previous_adjacent(c.id))
+Micros Project::tail_media(const Clip &c) {
+    if (c.kind != ClipKind::Media || c.hold > 0 || c.source_length <= 0)
         return -1;
-    return std::clamp(double(t - c.start) / double(c.transition), 0.0, 1.0);
+    return std::max<Micros>(0, c.source_length - c.out);
+}
+
+Micros Project::transition_lead(const Clip &c) const {
+    if (c.transition <= 0 || c.kind != ClipKind::Media || c.hold > 0)
+        return 0;
+    const Clip *prev = previous_adjacent(c.id);
+    if (!prev)
+        return 0;
+    const Micros tail = tail_media(*prev);
+    if (tail < 0 || tail >= prev->source_span(c.transition))
+        return 0;  // the outgoing clip has enough media after its out point
+    if (c.in < c.source_span(c.transition))
+        return 0;  // and the incoming one none before its in point
+    if (c.start - c.transition < prev->start)
+        return 0;  // the outgoing clip is shorter than the transition
+    return c.transition;
+}
+
+double Project::transition_progress(const Clip &c, Micros t) const {
+    if (c.transition <= 0 || !previous_adjacent(c.id))
+        return -1;
+    const Micros from = c.start - transition_lead(c);
+    if (t < from || t - from >= c.transition)
+        return -1;
+    return std::clamp(double(t - from) / double(c.transition), 0.0, 1.0);
 }
 
 double Project::dip_alpha(const Clip &incoming, Micros t) const {

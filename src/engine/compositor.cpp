@@ -729,7 +729,8 @@ void Compositor::evict(Micros t) {
                 for (const auto &k : tr->clips)
                     if (k.transition > 0 && std::llabs(k.start - c->end()) <= project_.frame_time(1))
                         tail = k.transition;
-        const bool near = c && c->start - opt_.keep_window <= t && t <= c->end() + opt_.keep_window + tail;
+        const Micros lead = c ? project_.transition_lead(*c) : 0;
+        const bool near = c && c->start - opt_.keep_window - lead <= t && t <= c->end() + opt_.keep_window + tail;
         if (near) {
             ++it;
             continue;

@@ -316,14 +316,32 @@ void AudioMixer::fill(const Track &track, std::int64_t at, int n, float *out) {
         const Clip &c = track.clips[j];
         const std::int64_t cs = samples(c.start);
         const std::int64_t ce = samples(c.end());
-        // Crossfade out under the next clip: keep playing past the out point.
-        std::int64_t tail = 0;
+        // Crossfade out under the next clip: keep playing past the out point
+        // (fading out where the media ends, if it ends first). A transition
+        // played before the cut (Project::transition_lead) fades this clip
+        // out over its last moments instead.
+        std::int64_t tail = 0, tail_fade = 0, early_out = 0;
         if (j + 1 < track.clips.size()) {
             const Clip &k = track.clips[j + 1];
-            if (k.transition > 0 && std::llabs(k.start - c.end()) <= frame)
-                tail = samples(k.transition);
+            if (k.transition > 0 && std::llabs(k.start - c.end()) <= frame) {
+                if (const Micros lead = project_.transition_lead(k)) {
+                    early_out = samples(lead);
+                } else {
+                    tail = tail_fade = samples(k.transition);
+                    const Micros media = Project::tail_media(c);
+                    if (media >= 0) {
+                        const std::int64_t have =
+                            samples(c.speed == 1.0 ? media : Micros(std::llround(double(media) / c.speed)));
+                        tail_fade = std::max<std::int64_t>(1, std::min(tail, have));
+                    }
+                }
+            }
         }
-        const std::int64_t a = std::max(at, cs);
+        // This clip's own transition in, started before its cut.
+        std::int64_t lead = 0;
+        if (c.transition > 0 && j > 0 && project_.previous_adjacent(c.id))
+            lead = samples(project_.transition_lead(c));
+        const std::int64_t a = std::max(at, cs - lead);
         const std::int64_t b = std::min(at + n, ce + tail);
         if (b <= a)
             continue;
@@ -353,12 +371,14 @@ void AudioMixer::fill(const Track &track, std::int64_t at, int n, float *out) {
                 kg = std::max(0.0, c.key_value("volume", c.start + av_rescale(s - cs, kSecond, kRate), c.volume)) * db;
             double g = kg;
             if (s >= ce) {
-                g *= 1.0 - double(s - ce) / double(std::max<std::int64_t>(1, tail));
-            } else if (has_fade) {
+                g *= std::max(0.0, 1.0 - double(s - ce) / double(std::max<std::int64_t>(1, tail_fade)));
+            } else if (has_fade && s >= cs) {
                 g *= audio_fade_gain(c, av_rescale(s - cs, kSecond, kRate));
             }
-            if (xin > 0 && s - cs < xin)
-                g *= double(s - cs) / double(xin);
+            if (early_out > 0 && s >= ce - early_out)
+                g *= double(ce - s) / double(early_out);
+            if (xin > 0 && s - (cs - lead) < xin)
+                g *= double(s - (cs - lead)) / double(xin);
             dst[2 * i] += float(scratch_[std::size_t(2 * i)] * g);
             dst[2 * i + 1] += float(scratch_[std::size_t(2 * i + 1)] * g);
         }

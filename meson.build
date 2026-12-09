@@ -166,6 +166,15 @@ test_keyframes = executable(
 )
 test('keyframes', test_keyframes, timeout: 180)
 
+# Transitions from a clip trimmed to the end of its file.
+test_transition_tail = executable(
+  'test_transition_tail',
+  files('tests/test_transition_tail.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('transition_tail', test_transition_tail, timeout: 120)
+
 test_history = executable(
   'test_history',
   files('tests/test_history.cpp'),
