@@ -99,7 +99,18 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     source_->set_no_show_all(true);
     source_->set_size_request(280, -1);
     source_->signal_edit.connect([this](bool overwrite) { cmd_source_edit(overwrite); });
-    source_->signal_closed.connect([this] { update_actions(); });
+    source_->signal_closed.connect([this] {
+        // Give the bin and the inspector back the room the monitor took.
+        if (saved_bin_w_ >= 0) {
+            const int bin = saved_bin_w_, right = saved_right_w_;
+            saved_bin_w_ = saved_right_w_ = -1;
+            Glib::signal_idle().connect_once([this, bin, right] {
+                top_left_.set_position(bin);
+                top_right_.set_position(right);
+            });
+        }
+        update_actions();
+    });
     monitors_.pack1(*source_, false, false);
     monitors_.pack2(*preview_, true, false);
     top_right_.pack1(monitors_, true, false);
@@ -1818,6 +1829,10 @@ void MainWindow::open_source(const std::string &path, Micros in, Micros out, Mic
     if (!Glib::file_test(path, Glib::FILE_TEST_EXISTS)) {
         hint("\u201c" + m->name + "\u201d is missing: relink it first");
         return;
+    }
+    if (!source_->get_visible() && saved_bin_w_ < 0) {
+        saved_bin_w_ = top_left_.get_position();
+        saved_right_w_ = top_right_.get_position();
     }
     source_->set_tracks(editor_.project);
     source_->open(*m, editor_.project.fps(), in, out, pos);

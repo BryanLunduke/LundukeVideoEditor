@@ -117,6 +117,7 @@ private:
     bool seq_updating_ = false;
     std::string seq_key_;
     Gtk::Menu *nest_menu_ = nullptr;
+    int saved_bin_w_ = -1, saved_right_w_ = -1;  // pane sizes before the source monitor opened
     void cmd_add_track(lve::TrackKind kind);
     void cmd_remove_empty_tracks();
     void cmd_marker();
