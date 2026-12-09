@@ -159,6 +159,15 @@ private:
     const AVFrame *still(const Clip &clip);
     std::vector<Layer> usable(const std::vector<Layer> &layers);
     void evict(Micros t);
+    // Review-1 P8: each clip's time span with its transition lead and tail,
+    // worked out once per project revision instead of per source per frame.
+    struct Span {
+        Micros start = 0, end = 0, lead = 0, tail = 0;
+    };
+    void update_spans();
+    std::map<int, Span> spans_;
+    std::uint64_t spans_rev_ = 0;
+    bool spans_valid_ = false;
     FramePtr conform(const AVFrame *f, int w, int h, AVPixelFormat fmt);
 
     const Project &project_;

@@ -1143,41 +1143,49 @@ FramePtr Compositor::render(Micros t) {
     return out;
 }
 
+void Compositor::update_spans() {
+    if (spans_valid_ && spans_rev_ == project_.revision())
+        return;
+    spans_.clear();
+    const Micros frame = project_.frame_time(1);
+    for (const auto &tr : project_.tracks)
+        for (std::size_t i = 0; i < tr.clips.size(); ++i) {
+            const Clip &c = tr.clips[i];
+            Span s;
+            s.start = c.start;
+            s.end = c.end();
+            s.lead = project_.transition_lead(c);
+            // A clip that fades out under the next one plays past its end.
+            for (const auto &k : tr.clips)
+                if (k.start >= s.end - frame && k.transition > 0 && std::llabs(k.start - s.end) <= frame)
+                    s.tail = k.transition;
+            spans_[c.id] = s;
+        }
+    spans_rev_ = project_.revision();
+    spans_valid_ = true;
+}
+
 void Compositor::evict(Micros t) {
+    update_spans();
+    const Micros w = opt_.keep_window;
     for (auto it = sources_.begin(); it != sources_.end();) {
-        const Clip *c = project_.clip(it->first);
-        // A clip that fades out under the next one plays past its end.
-        Micros tail = 0;
-        if (c)
-            if (const Track *tr = project_.track_of(c->id))
-                for (const auto &k : tr->clips)
-                    if (k.transition > 0 && std::llabs(k.start - c->end()) <= project_.frame_time(1))
-                        tail = k.transition;
-        const Micros lead = c ? project_.transition_lead(*c) : 0;
-        const bool near = c && c->start - opt_.keep_window - lead <= t && t <= c->end() + opt_.keep_window + tail;
-        if (near) {
-            ++it;
-            continue;
-        }
-        it = sources_.erase(it);
-    }
-    {
-        std::lock_guard<std::mutex> lock(prep_mutex_);
-        for (auto it = prepared_.begin(); it != prepared_.end();) {
-            const Clip *c = project_.clip(it->first);
-            if (c && c->start - opt_.keep_window <= t && t <= c->end() + opt_.keep_window)
-                ++it;
-            else
-                it = prepared_.erase(it);
-        }
-    }
-    for (auto it = stills_.begin(); it != stills_.end();) {
-        const Clip *c = project_.clip(it->first);
-        if (c && c->start - opt_.keep_window <= t && t <= c->end() + opt_.keep_window)
+        auto s = spans_.find(it->first);
+        if (s != spans_.end() && s->second.start - w - s->second.lead <= t && t <= s->second.end + w + s->second.tail)
             ++it;
         else
-            it = stills_.erase(it);
+            it = sources_.erase(it);
     }
+    auto near = [&](int id) {
+        auto s = spans_.find(id);
+        return s != spans_.end() && s->second.start - w <= t && t <= s->second.end + w;
+    };
+    {
+        std::lock_guard<std::mutex> lock(prep_mutex_);
+        for (auto it = prepared_.begin(); it != prepared_.end();)
+            it = near(it->first) ? std::next(it) : prepared_.erase(it);
+    }
+    for (auto it = stills_.begin(); it != stills_.end();)
+        it = near(it->first) ? std::next(it) : stills_.erase(it);
 }
 
 }  // namespace lve
