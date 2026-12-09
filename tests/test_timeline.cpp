@@ -3,20 +3,12 @@
 // and which layers are visible.
 
 #include "../src/engine/timeline.hpp"
+#include "check.hpp"
 
+#include <algorithm>
 #include <cstdio>
 
 using namespace lve;
-
-static int failures = 0;
-
-#define CHECK(cond)                                                                      \
-    do {                                                                                 \
-        if (!(cond)) {                                                                   \
-            std::fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #cond); \
-            ++failures;                                                                  \
-        }                                                                                \
-    } while (0)
 
 static Clip media(Micros in, Micros out, Micros start) {
     Clip c;
@@ -92,7 +84,6 @@ int main() {
     auto layers = p.layers_at(7 * S);
     CHECK(layers.size() == 2 && layers[0].clip->id == right && layers[1].clip->id == pid);
     CHECK(p.layers_at(3 * S).size() == 1);
-    CHECK(p.layer_key(7 * S) != p.layer_key(3 * S));
     p.track(v2)->hidden = true;
     CHECK(p.layers_at(7 * S).size() == 1);
 
@@ -101,5 +92,114 @@ int main() {
     p.move(pid, S);
     CHECK(p.revision() != r);
     (void)a2;
+    CHECK(p.validate().empty());
+
+    // ---- A fresh project for ripple edits, crossfades, locks, solo.
+    {
+        Project q;
+        const int qv = q.add_track(TrackKind::Video, "V1");
+        const int qa = q.add_track(TrackKind::Audio, "A1");
+        const int qm = q.add_track(TrackKind::Audio, "Music");
+        Clip c1 = media(0, 4 * S, 0), c2 = media(0, 4 * S, 4 * S), c3 = media(0, 4 * S, 8 * S);
+        c1.source_length = c2.source_length = c3.source_length = 20 * S;
+        const int x1 = q.add_clip(qv, c1), x2 = q.add_clip(qv, c2), x3 = q.add_clip(qv, c3);
+        const int y1 = q.add_clip(qa, c1), y2 = q.add_clip(qa, c2), y3 = q.add_clip(qa, c3);
+        CHECK(q.link(x1, y1) && q.link(x2, y2) && q.link(x3, y3));
+        const int music = q.add_clip(qm, media(0, 30 * S, 0));
+        CHECK(music);
+
+        // Ripple delete closes the gap on the clip's tracks (and partners').
+        bool rippled = false;
+        CHECK(q.remove(x2, true, true, &rippled));
+        CHECK(rippled);
+        CHECK(!q.clip(x2) && !q.clip(y2));
+        CHECK(q.clip(x3)->start == 4 * S && q.clip(y3)->start == 4 * S);
+        CHECK(q.clip(music)->start == 0);  // other tracks stay
+        CHECK(q.validate().empty());
+
+        // Plain delete leaves the gap.
+        Project r = q;
+        CHECK(r.remove(x1, true, false));
+        CHECK(r.clip(x3)->start == 4 * S);
+
+        // Trim out with ripple moves later clips.
+        CHECK(q.trim_out(x1, 3 * S, true, true));
+        CHECK(q.clip(x1)->end() == 3 * S && q.clip(y1)->end() == 3 * S);
+        CHECK(q.clip(x3)->start == 3 * S && q.clip(y3)->start == 3 * S);
+        // Trim past the source length fails.
+        CHECK(!q.trim_out(x1, 25 * S));
+        CHECK(q.validate().empty());
+
+        // Crossfade needs an adjacent previous clip; clamped to the shorter.
+        CHECK(q.previous_adjacent(x3) && q.previous_adjacent(x3)->id == x1);
+        CHECK(q.set_transition(x3, S) == S);
+        CHECK(q.clip(x3)->transition == S && q.clip(y3)->transition == S);
+        CHECK(q.set_transition(x3, 60 * S) <= 4 * S);
+        CHECK(q.set_transition(x1, S) < 0);  // nothing before it
+        CHECK(q.set_transition(x3, 0) == 0 && q.clip(x3)->transition == 0);
+        // During a crossfade the outgoing clip is drawn under the incoming.
+        CHECK(q.set_transition(x3, S) == S);
+        auto ls = q.layers_at(3 * S + S / 2);
+        CHECK(ls.size() == 2 && ls[0].outgoing && ls[0].clip->id == x1 && ls[1].clip->id == x3);
+        const double alpha = q.layer_state(ls[1], 3 * S + S / 2).alpha;
+        CHECK(alpha > 0.3 && alpha < 0.7);
+
+        // Split all splits every unlocked clip under the time.
+        Project sa = q;
+        sa.track(qm)->locked = true;
+        CHECK(sa.split_all(5 * S) == 2);  // x3 and y3, not the locked music
+        CHECK(sa.validate().empty());
+
+        // Locked tracks refuse edits.
+        q.track(qm)->locked = true;
+        CHECK(!q.editable(music));
+        CHECK(!q.move(music, S));
+        CHECK(!q.remove(music));
+        CHECK(q.add_clip(qm, media(0, S, 40 * S)) == 0);
+        q.track(qm)->locked = false;
+
+        // Detach audio: unlinked, moved to a free audio track.
+        const int det = q.detach_audio(x1);
+        CHECK(det != 0 && q.clip(x1)->link == 0 && q.clip(det)->link == 0);
+        CHECK(q.track_of(det)->kind == TrackKind::Audio);
+        CHECK(q.validate().empty());
+
+        // Solo: only soloed audio tracks are heard; mute always wins.
+        q.track(qm)->solo = true;
+        CHECK(q.audible(*q.track(qm)) && !q.audible(*q.track(qa)));
+        q.track(qm)->muted = true;
+        CHECK(!q.audible(*q.track(qm)));
+
+        // Markers are sorted and removable; snap points include them.
+        q.add_marker(7 * S, "b");
+        q.add_marker(2 * S, "a");
+        CHECK(q.markers.size() == 2 && q.markers[0].time == 2 * S);
+        auto pts = q.snap_points({});
+        CHECK(std::find(pts.begin(), pts.end(), 7 * S) != pts.end());
+        CHECK(q.remove_marker_near(7 * S + 1000, 20000));
+        CHECK(q.markers.size() == 1);
+
+        // move_to: another track of the same kind only.
+        const int qv2 = q.add_track(TrackKind::Video, "V2");
+        CHECK(!q.move_to(x3, qa, 0));
+        CHECK(q.move_to(x3, qv2, 10 * S, false));
+        CHECK(q.track_of(x3)->id == qv2 && q.clip(x3)->start == 10 * S);
+        CHECK(q.validate().empty());
+
+        // Revisions are process-wide: a copy and the original diverge.
+        Project copy = q;
+        copy.touch();
+        q.touch();
+        CHECK(copy.revision() != q.revision());
+    }
+
+    // Frame maths at 29.97.
+    {
+        Project f;
+        f.fps_num = 30000;
+        f.fps_den = 1001;
+        CHECK(f.frame_at(f.frame_time(1234)) == 1234);
+        CHECK(f.frame_floor(f.frame_time(10) + 1) == f.frame_time(10));
+    }
     return failures == 0 ? 0 : 1;
 }

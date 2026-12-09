@@ -410,7 +410,10 @@ int Project::split_all(Micros t) {
         if (!c || !c->covers(t) || c->start == t)
             continue;  // already split with its partner
         const bool with_link = c->link && editable(c->link);
-        n += split(id, t, with_link) != 0;
+        const Clip *partner = with_link ? clip(c->link) : nullptr;
+        const bool both = partner && partner->covers(t) && partner->start != t;
+        if (split(id, t, with_link))
+            n += both ? 2 : 1;
     }
     return n;
 }

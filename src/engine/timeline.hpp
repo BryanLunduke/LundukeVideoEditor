@@ -229,7 +229,8 @@ public:
     Micros duration() const;
     double fps() const { return double(fps_num) / fps_den; }
     Micros frame_time(std::int64_t frame) const { return frame * kSecond * fps_den / fps_num; }
-    std::int64_t frame_at(Micros t) const { return t * fps_num / (kSecond * fps_den); }
+    // +1 us: frame_time truncates, so frame_at(frame_time(f)) == f.
+    std::int64_t frame_at(Micros t) const { return (t + 1) * fps_num / (kSecond * fps_den); }
     // Snap a time to the frame grid (round down).
     Micros frame_floor(Micros t) const { return frame_time(frame_at(t)); }
 

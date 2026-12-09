@@ -78,11 +78,17 @@ lunduke_video_editor = executable(
     'src/main.cpp',
     'src/application.cpp',
     'src/main_window.cpp',
+    'src/editor.cpp',
+    'src/preview/audio_output.cpp',
     'src/preview/preview_engine.cpp',
     'src/preview/preview_area.cpp',
-    'src/preview/timeline_view.cpp',
+    'src/ui/timeline_view.cpp',
+    'src/ui/media_bin.cpp',
+    'src/ui/inspector.cpp',
+    'src/ui/preview_panel.cpp',
+    'src/ui/export_dialog.cpp',
   ),
-  dependencies: [gtkmm_dep, gdk_x11_dep, engine_dep, epoxy_dep, thread_dep],
+  dependencies: [gtkmm_dep, gdk_x11_dep, engine_dep, avdevice_dep, epoxy_dep, thread_dep],
   cpp_args: app_cpp_args,
   install: true,
 )
@@ -96,10 +102,36 @@ test('launch', test_launch)
 
 test_timeline = executable(
   'test_timeline',
-  files('tests/test_timeline.cpp', 'src/engine/timeline.cpp'),
+  files('tests/test_timeline.cpp'),
+  dependencies: [engine_dep],
   install: false,
 )
 test('timeline', test_timeline)
+
+test_history = executable(
+  'test_history',
+  files('tests/test_history.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('history', test_history)
+
+test_project_io = executable(
+  'test_project_io',
+  files('tests/test_project_io.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('project_io', test_project_io)
+
+# Headless export through the presets, cancel, audio only and WebM.
+test_export = executable(
+  'test_export',
+  files('tests/test_export.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('export', test_export, timeout: 600, is_parallel: false)
 
 # End to end without a GUI: generate 4 s samples, export a 6 s project
 # through the graph, check the streams, and compare export with preview.
@@ -115,6 +147,14 @@ test(
   'cli',
   find_program('tests/cli.sh'),
   args: [lunduke_video_editor.full_path()],
+)
+
+test(
+  'headless_export',
+  find_program('tests/headless_export.sh'),
+  args: [lunduke_video_editor.full_path(), lve_spike.full_path()],
+  timeout: 300,
+  is_parallel: false,
 )
 
 test(
