@@ -865,8 +865,25 @@ bool MainWindow::open_project(const std::string &path) {
         message(*this, "Could not open \u201c" + Glib::path_get_basename(path) + "\u201d", error);
         return false;
     }
-    if (!missing.empty())
-        offer_relink(missing);
+    if (!missing.empty()) {
+        if (get_mapped()) {
+            offer_relink(missing);
+        } else {
+            // Opened from the command line: let the window appear first, so
+            // the question has something behind it.
+            auto conn = std::make_shared<sigc::connection>();
+            *conn = signal_map().connect([this, conn] {
+                conn->disconnect();
+                Glib::signal_timeout().connect_once(
+                    [this] {
+                        const auto still = editor_.project.missing_media();
+                        if (!still.empty())
+                            offer_relink(still);
+                    },
+                    400);
+            });
+        }
+    }
     timeline_->zoom_to_fit();
     preview_->seek(0);
     hint("Opened " + path);
