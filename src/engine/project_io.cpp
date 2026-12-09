@@ -151,7 +151,11 @@ std::string project_to_xml(const Project &p, const std::string &base) {
                  attr_i("length", c.source_length) + attr_i("link", c.link) + attr_i("pair", c.pair) +
                  attr_i("fit", c.fit) + attr("x", c.xf.x) + attr("y", c.xf.y) + attr("scale", c.xf.scale) +
                  attr("opacity", c.xf.opacity) + attr("rotation", c.xf.rotation) + attr("volume", c.volume) +
-                 attr_i("transition", c.transition) + ">\n";
+                 attr_i("transition", c.transition) +
+                 (c.transition_type != TransitionType::Crossfade
+                      ? attr("transition-type", std::string(transition_key(c.transition_type)))
+                      : std::string()) +
+                 ">\n";
             if (c.kind == ClipKind::Text) {
                 const TextStyle &s = c.text;
                 x += "      <text" + attr("font", s.font) + attr("size", s.size) + attr_i("bold", s.bold) +
@@ -330,6 +334,9 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
         c.xf.rotation = get_d(n, v, "rotation", 0);
         c.volume = get_d(n, v, "volume", 1);
         c.transition = get_i(n, v, "transition", 0);
+        // Unknown types (a newer file) fall back to a crossfade.
+        if (!transition_from_key(get_s(n, v, "transition-type", "crossfade"), c.transition_type))
+            c.transition_type = TransitionType::Crossfade;
         st.max_id = std::max(st.max_id, c.id);
         st.track->clips.push_back(c);
         st.clip = &st.track->clips.back();

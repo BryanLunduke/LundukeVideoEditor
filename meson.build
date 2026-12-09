@@ -124,6 +124,15 @@ test_project_io = executable(
 )
 test('project_io', test_project_io)
 
+# Crossfade, dips, wipe and slide: the model and real pixels.
+test_transitions = executable(
+  'test_transitions',
+  files('tests/test_transitions.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('transitions', test_transitions, timeout: 300, is_parallel: false)
+
 # Headless export through the presets, cancel, audio only and WebM.
 test_export = executable(
   'test_export',

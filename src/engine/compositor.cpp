@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace lve {
 
@@ -35,6 +36,28 @@ void rotated_box(int w, int h, double deg, int &rw, int &rh) {
 }
 
 bool rotated(const Clip &c) { return std::fabs(std::fmod(c.xf.rotation, 360.0)) > 0.01; }
+
+// A cache key for the wipe edge (1/4096 steps), or -1 for no wipe (all shown).
+int wipe_edge(double wipe) {
+    if (wipe >= 1.0)
+        return -1;
+    return int(std::lround(std::clamp(wipe, 0.0, 1.0) * 4096));
+}
+
+// One row of a wipe mask: `a` left of a soft edge at `wipe` (0..1), 0 right of it.
+void wipe_row(std::vector<std::uint8_t> &row, int w, int a, double wipe) {
+    row.assign(std::size_t(std::max(1, w)), std::uint8_t(a));
+    if (wipe >= 1.0)
+        return;
+    const double feather = std::max(2.0, w * 0.03);
+    const double edge = std::clamp(wipe, 0.0, 1.0) * (w + feather) - feather * 0.5;
+    for (int x = 0; x < w; ++x) {
+        const double cov = std::clamp((edge - (x + 0.5)) / feather + 0.5, 0.0, 1.0);
+        row[std::size_t(x)] = std::uint8_t(std::lround(a * cov));
+    }
+}
+
+bool is_dip(TransitionType t) { return t == TransitionType::DipBlack || t == TransitionType::DipWhite; }
 
 }  // namespace
 
@@ -203,8 +226,37 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
         bg.fmt = AV_PIX_FMT_YUV420P;
         g->inputs.push_back(std::move(bg));
     }
-    for (const auto &l : layers) {
+    for (std::size_t li = 0; li < layers.size(); ++li) {
+        const Layer &l = layers[li];
         const Clip &c = *l.clip;
+        if (!l.outgoing && li > 0 && layers[li - 1].outgoing && layers[li - 1].track == l.track && c.transition > 0 &&
+            is_dip(c.transition_type)) {
+            // The dip's solid layer covers the incoming clip's box.
+            LayerInput d;
+            d.dip_for = c.id;
+            d.dip_rgb = Project::dip_color(c.transition_type);
+            d.fmt = AV_PIX_FMT_YUV420P;
+            if (c.kind == ClipKind::Media) {
+                VideoSource &src = source(c);
+                const Placement pl = place_picture(project_, c, src.width(), src.height(), src.sar(), opt_.scale, true);
+                d.w = even(pl.w);
+                d.h = even(pl.h);
+                d.dip_x = pl.x;
+                d.dip_y = pl.y;
+            } else {
+                const AVFrame *f = still(c);
+                d.w = even(f->width);
+                d.h = even(f->height);
+                if (c.kind == ClipKind::Image && c.fit) {
+                    d.dip_x = (cw_ - f->width) / 2;
+                    d.dip_y = (ch_ - f->height) / 2;
+                } else {
+                    d.dip_x = int(std::lround(c.xf.x * opt_.scale));
+                    d.dip_y = int(std::lround(c.xf.y * opt_.scale));
+                }
+            }
+            g->inputs.push_back(std::move(d));
+        }
         LayerInput in;
         in.clip = c.id;
         in.outgoing = l.outgoing;
@@ -242,6 +294,25 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
     const std::size_t first = media_base ? 0 : 1;
     for (std::size_t i = first; i < g->inputs.size(); ++i) {
         LayerInput &in = g->inputs[i];
+        const std::string si = std::to_string(i);
+        if (in.dip_for) {
+            std::snprintf(buf, sizeof buf,
+                          "buffer@in%zu=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=1/1[s%zu];"
+                          "buffer@al%zu=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d[a%zu];[s%zu][a%zu]alphamerge[m%zu];",
+                          i, in.w, in.h, int(AV_PIX_FMT_YUV420P), project_.fps_den, project_.fps_num, i, i, in.w, in.h,
+                          int(AV_PIX_FMT_GRAY8), project_.fps_den, project_.fps_num, i, i, i, i);
+            desc += buf;
+            in.aw = in.w;
+            in.ah = in.h;
+            in.overlay = "overlay@o" + si;
+            std::snprintf(buf, sizeof buf, "[b%d][m%zu]%s=x=%d:y=%d:format=yuv420:eof_action=repeat[b%d];", b, i,
+                          in.overlay.c_str(), in.dip_x, in.dip_y, b + 1);
+            desc += buf;
+            in.x = in.sent_x = in.dip_x;
+            in.y = in.sent_y = in.dip_y;
+            ++b;
+            continue;
+        }
         const Clip &c = *project_.clip(in.clip);
         const AVRational sar{in.x, in.y};
         std::snprintf(buf, sizeof buf,
@@ -298,7 +369,6 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
         }
         if (joined.empty())
             joined = "null";
-        const std::string si = std::to_string(i);
         if (is_base) {
             std::string tail = joined;
             if (pl.w != cw_ || pl.h != ch_) {
@@ -442,7 +512,49 @@ FramePtr Compositor::render(Micros t) {
     for (std::size_t i = 0; i < g->inputs.size(); ++i) {
         LayerInput &in = g->inputs[i];
         const AVFrame *f = nullptr;
-        if (in.clip == 0) {
+        // Fill the alpha plane for opacity a (0..255) and a wipe (1 = none),
+        // only when they changed since the last frame.
+        auto fill_alpha = [&](int a, double wipe) {
+            const std::int64_t key = a + 256 * std::int64_t(wipe_edge(wipe) + 1);
+            if (!in.alpha || key == in.alpha_key)
+                return;
+            in.alpha_frame = make_frame();
+            in.alpha_frame->width = in.aw;
+            in.alpha_frame->height = in.ah;
+            in.alpha_frame->format = AV_PIX_FMT_GRAY8;
+            check(av_frame_get_buffer(in.alpha_frame.get(), 0), "alpha plane");
+            std::vector<std::uint8_t> row;
+            wipe_row(row, in.aw, a, wipe);
+            for (int y = 0; y < in.ah; ++y)
+                std::memcpy(in.alpha_frame->data[0] + std::ptrdiff_t(y) * in.alpha_frame->linesize[0], row.data(),
+                            std::size_t(in.aw));
+            in.alpha_key = key;
+        };
+        if (in.dip_for) {
+            if (!in.solid) {
+                // BT.709 limited range, the matrix the graph is tagged with.
+                const double r = ((in.dip_rgb >> 16) & 255) / 255.0, gg = ((in.dip_rgb >> 8) & 255) / 255.0,
+                             bl = (in.dip_rgb & 255) / 255.0;
+                const double yy = 0.2126 * r + 0.7152 * gg + 0.0722 * bl;
+                const std::uint8_t Y = std::uint8_t(std::lround(16 + 219 * yy));
+                const std::uint8_t U = std::uint8_t(std::lround(128 + 224 * (bl - yy) / 1.8556));
+                const std::uint8_t V = std::uint8_t(std::lround(128 + 224 * (r - yy) / 1.5748));
+                in.solid = make_frame();
+                in.solid->width = in.w;
+                in.solid->height = in.h;
+                in.solid->format = AV_PIX_FMT_YUV420P;
+                check(av_frame_get_buffer(in.solid.get(), 0), "dip frame");
+                for (int y = 0; y < in.h; ++y)
+                    std::memset(in.solid->data[0] + std::ptrdiff_t(y) * in.solid->linesize[0], Y, std::size_t(in.w));
+                for (int y = 0; y < in.h / 2; ++y) {
+                    std::memset(in.solid->data[1] + std::ptrdiff_t(y) * in.solid->linesize[1], U, std::size_t(in.w / 2));
+                    std::memset(in.solid->data[2] + std::ptrdiff_t(y) * in.solid->linesize[2], V, std::size_t(in.w / 2));
+                }
+            }
+            f = in.solid.get();
+            const Clip *inc = project_.clip(in.dip_for);
+            fill_alpha(inc ? int(std::lround(project_.dip_alpha(*inc, t) * 255)) : 0, 1.0);
+        } else if (in.clip == 0) {
             f = black_.get();
         } else {
             const Clip &c = *project_.clip(in.clip);
@@ -460,30 +572,23 @@ FramePtr Compositor::render(Micros t) {
                 }
             }
             const LayerState st = project_.layer_state(Layer{nullptr, &c, in.outgoing}, t);
-            // Opacity for this frame.
+            // Opacity (and a wipe's soft edge) for this frame.
             const int a = int(std::lround(st.alpha * 255));
-            if (in.alpha && a != in.alpha_value) {
-                in.alpha_frame = make_frame();
-                in.alpha_frame->width = in.aw;
-                in.alpha_frame->height = in.ah;
-                in.alpha_frame->format = AV_PIX_FMT_GRAY8;
-                check(av_frame_get_buffer(in.alpha_frame.get(), 0), "alpha plane");
-                for (int y = 0; y < in.ah; ++y)
-                    std::memset(in.alpha_frame->data[0] + std::ptrdiff_t(y) * in.alpha_frame->linesize[0], a,
-                                std::size_t(in.aw));
-                in.alpha_value = a;
-            }
-            if (in.still && f && a < 255) {
-                if (a != in.still_alpha || !in.still_scaled) {
+            fill_alpha(a, st.wipe);
+            if (in.still && f && (a < 255 || st.wipe < 1.0)) {
+                const std::int64_t key = a + 256 * std::int64_t(wipe_edge(st.wipe) + 1);
+                if (key != in.still_key || !in.still_scaled) {
                     in.still_scaled = make_frame();
                     av_frame_ref(in.still_scaled.get(), f);
                     av_frame_make_writable(in.still_scaled.get());
+                    std::vector<std::uint8_t> mask;
+                    wipe_row(mask, f->width, a, st.wipe);
                     for (int y = 0; y < f->height; ++y) {
                         std::uint8_t *row = in.still_scaled->data[0] + std::ptrdiff_t(y) * in.still_scaled->linesize[0];
                         for (int x = 0; x < f->width; ++x)
-                            row[4 * x + 3] = std::uint8_t((row[4 * x + 3] * a + 127) / 255);
+                            row[4 * x + 3] = std::uint8_t((row[4 * x + 3] * mask[std::size_t(x)] + 127) / 255);
                     }
-                    in.still_alpha = a;
+                    in.still_key = key;
                 }
                 f = in.still_scaled.get();
             }

@@ -13,6 +13,9 @@
 //
 // Opacity and text animation change every frame without a new graph: the
 // alpha plane is a separate input, and the overlay position is a command.
+// Transitions use the same two tools: a crossfade or dip changes the alpha
+// plane, a wipe fills it with a moving soft edge, a slide moves the overlay,
+// and a dip adds one solid-colour layer between the two clips.
 
 #include "av.hpp"
 #include "effects.hpp"
@@ -91,10 +94,16 @@ private:
         std::string overlay;  // filter instance name, "" for the base
         int x = 0, y = 0;     // overlay position without animation
         int sent_x = INT32_MIN, sent_y = INT32_MIN;
-        int alpha_value = -1;
+        std::int64_t alpha_key = -1;  // opacity and wipe edge the alpha plane was filled for
         FramePtr alpha_frame;
-        int still_alpha = -1;
+        std::int64_t still_key = -1;
         FramePtr still_scaled;
+        // A dip transition's solid layer, drawn under the incoming clip:
+        // dip_for is that clip's id (clip stays 0), at dip_x, dip_y.
+        int dip_for = 0;
+        std::uint32_t dip_rgb = 0;
+        int dip_x = 0, dip_y = 0;
+        FramePtr solid;
     };
     struct Graph {
         AVFilterGraph *graph = nullptr;
