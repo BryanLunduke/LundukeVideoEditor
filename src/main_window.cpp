@@ -1111,12 +1111,28 @@ void MainWindow::cmd_project_settings() {
         fps.append(fcur, Glib::ustring::format(p.fps()));
         fps.set_active_id(fcur);
     }
+    Gtk::ComboBoxText precision;
+    precision.append("8", "8-bit (fastest)");
+    precision.append("10", "10-bit (smooth gradients, grading, 10-bit masters)");
+    precision.set_active_id(p.precision > 8 ? "10" : "8");
     auto *l1 = Gtk::manage(new Gtk::Label("Frame size"));
     auto *l2 = Gtk::manage(new Gtk::Label("Frame rate"));
+    auto *l3 = Gtk::manage(new Gtk::Label("Colour precision"));
+    auto *note = Gtk::manage(new Gtk::Label("10-bit is used for export and for the preview at Full quality. "
+                                            "10-bit export formats always use it."));
+    note->get_style_context()->add_class("dim-label");
+    note->set_line_wrap(true);
+    note->set_max_width_chars(48);
+    note->set_xalign(0);
+    for (auto *l : {l1, l2, l3})
+        l->set_xalign(1);
     g->attach(*l1, 0, 0);
     g->attach(size, 1, 0);
     g->attach(*l2, 0, 1);
     g->attach(fps, 1, 1);
+    g->attach(*l3, 0, 2);
+    g->attach(precision, 1, 2);
+    g->attach(*note, 1, 3);
     d.get_content_area()->pack_start(*g);
     d.show_all();
     if (d.run() != Gtk::RESPONSE_OK)
@@ -1124,15 +1140,17 @@ void MainWindow::cmd_project_settings() {
     int w = 0, h = 0, fn = 0, fd = 1;
     std::sscanf(size.get_active_id().c_str(), "%dx%d", &w, &h);
     std::sscanf(fps.get_active_id().c_str(), "%d/%d", &fn, &fd);
+    const int prec = precision.get_active_id() == "10" ? 10 : 8;
     if (w < 16 || h < 16 || fn <= 0 || fd <= 0)
         return;
     editor_.edit("Project settings", [=](Project &pr) {
-        if (pr.width == w && pr.height == h && pr.fps_num == fn && pr.fps_den == fd)
+        if (pr.width == w && pr.height == h && pr.fps_num == fn && pr.fps_den == fd && pr.precision == prec)
             return false;
         pr.width = w & ~1;
         pr.height = h & ~1;
         pr.fps_num = fn;
         pr.fps_den = fd;
+        pr.precision = prec;
         return true;
     });
 }

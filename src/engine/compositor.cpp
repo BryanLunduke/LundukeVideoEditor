@@ -136,6 +136,19 @@ Compositor::~Compositor() {
     sws_freeContext(conform_sws_);
 }
 
+AVPixelFormat Compositor::alpha_fmt() const { return opt_.depth > 8 ? AV_PIX_FMT_GRAY10LE : AV_PIX_FMT_GRAY8; }
+
+std::string Compositor::alpha_join(const std::string &pic, const std::string &alpha, const std::string &out,
+                                   const std::string &si) const {
+    if (opt_.depth <= 8)
+        return pic + alpha + "alphamerge" + out + ";";
+    // alphamerge is 8-bit only; mergeplanes keeps 10 bits: Y U V from the
+    // picture, A from the gray plane.
+    return pic + "format=" + av_get_pix_fmt_name(work_) + "[mf" + si + "];[mf" + si + "]" + alpha +
+           "mergeplanes=map0s=0:map0p=0:map1s=0:map1p=1:map2s=0:map2p=2:map3s=1:map3p=0:format=" +
+           av_get_pix_fmt_name(work_alpha_) + out + ";";
+}
+
 ColourTags Compositor::layer_colour(const Clip &, FrameSource &src) const {
     return resolve_colour(src.colour(), src.width(), src.height(), src.pix_fmt());
 }
@@ -335,10 +348,11 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
         if (in.dip_for) {
             std::snprintf(buf, sizeof buf,
                           "buffer@in%zu=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=1/1[s%zu];"
-                          "buffer@al%zu=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d[a%zu];[s%zu][a%zu]alphamerge[m%zu];",
+                          "buffer@al%zu=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=1/1[a%zu];",
                           i, in.w, in.h, int(work_), project_.fps_den, project_.fps_num, i, i, in.w, in.h,
-                          int(AV_PIX_FMT_GRAY8), project_.fps_den, project_.fps_num, i, i, i, i);
+                          int(alpha_fmt()), project_.fps_den, project_.fps_num, i);
             desc += buf;
+            desc += alpha_join("[s" + si + "]", "[a" + si + "]", "[m" + si + "]", si);
             in.aw = in.w;
             in.ah = in.h;
             in.overlay = "overlay@o" + si;
@@ -474,10 +488,10 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
         if (alpha_plane) {
             in.aw = pl.w;
             in.ah = pl.h;
-            std::snprintf(buf, sizeof buf, "buffer@al%zu=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d[a%zu];", i, pl.w,
-                          pl.h, int(AV_PIX_FMT_GRAY8), project_.fps_den, project_.fps_num, i);
+            std::snprintf(buf, sizeof buf, "buffer@al%zu=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=1/1[a%zu];", i, pl.w,
+                          pl.h, int(alpha_fmt()), project_.fps_den, project_.fps_num, i);
             desc += buf;
-            desc += cur + "[a" + si + "]alphamerge[m" + si + "];";
+            desc += alpha_join(cur, "[a" + si + "]", "[m" + si + "]", si);
             cur = "[m" + si + "]";
         }
         int x = pl.x, y = pl.y;
@@ -635,13 +649,22 @@ FramePtr Compositor::render(Micros t) {
             in.alpha_frame = make_frame();
             in.alpha_frame->width = in.aw;
             in.alpha_frame->height = in.ah;
-            in.alpha_frame->format = AV_PIX_FMT_GRAY8;
+            in.alpha_frame->format = alpha_fmt();
             check(av_frame_get_buffer(in.alpha_frame.get(), 0), "alpha plane");
             std::vector<std::uint8_t> row;
             wipe_row(row, in.aw, a, wipe);
-            for (int y = 0; y < in.ah; ++y)
-                std::memcpy(in.alpha_frame->data[0] + std::ptrdiff_t(y) * in.alpha_frame->linesize[0], row.data(),
-                            std::size_t(in.aw));
+            if (opt_.depth > 8) {
+                std::vector<std::uint16_t> row16(row.size());
+                for (std::size_t x = 0; x < row.size(); ++x)
+                    row16[x] = std::uint16_t((row[x] * 1023 + 127) / 255);
+                for (int y = 0; y < in.ah; ++y)
+                    std::memcpy(in.alpha_frame->data[0] + std::ptrdiff_t(y) * in.alpha_frame->linesize[0],
+                                row16.data(), std::size_t(in.aw) * 2);
+            } else {
+                for (int y = 0; y < in.ah; ++y)
+                    std::memcpy(in.alpha_frame->data[0] + std::ptrdiff_t(y) * in.alpha_frame->linesize[0], row.data(),
+                                std::size_t(in.aw));
+            }
             in.alpha_key = key;
         };
         if (in.dip_for) {

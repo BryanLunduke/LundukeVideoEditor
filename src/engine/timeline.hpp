@@ -263,6 +263,10 @@ public:
     int fps_num = 30;
     int fps_den = 1;
     int sample_rate = 48000;
+    // Colour precision of the working space (FW4): 8 or 10 bits. 10 keeps
+    // gradients and grades smooth for 10-bit masters; the preview uses it
+    // at Full quality, export always (and 10-bit export formats force it).
+    int precision = 8;
     // Picture tracks are drawn in vector order: the first is the bottom.
     std::vector<Track> tracks;
     std::vector<Marker> markers;  // sorted by time

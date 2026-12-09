@@ -81,6 +81,22 @@ double estimate_bytes(const Project &p, const ExportSettings &s) {
     return bps * secs / 8.0;
 }
 
+void export_working_space(const Project &project, const ExportSettings &s, int &depth, int &chroma) {
+    depth = project.precision > 8 ? 10 : 8;
+    chroma = 420;
+    const AVPixelFormat f = s.pix_fmt.empty() ? AV_PIX_FMT_YUV420P : av_get_pix_fmt(s.pix_fmt.c_str());
+    if (const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(f)) {
+        if (d->comp[0].depth > 8)
+            depth = 10;
+        if (d->flags & AV_PIX_FMT_FLAG_RGB)
+            chroma = 444;
+        else if (d->log2_chroma_w == 0 && d->log2_chroma_h == 0)
+            chroma = 444;
+        else if (d->log2_chroma_h == 0)
+            chroma = 422;
+    }
+}
+
 namespace {
 
 std::string temp_path_for(const std::string &path) {
@@ -120,7 +136,10 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
         if (s.video) {
             CompositorOptions co;
             co.scale = s.width > 0 ? double(s.width) / project.width : 1.0;
-            co.out_format = AV_PIX_FMT_YUV420P;
+            co.out_format = s.pix_fmt.empty() ? AV_PIX_FMT_YUV420P : av_get_pix_fmt(s.pix_fmt.c_str());
+            if (co.out_format == AV_PIX_FMT_NONE)
+                throw AvError("unknown pixel format " + s.pix_fmt);
+            export_working_space(project, s, co.depth, co.chroma);
             co.keep_window = kSecond / 2;  // export only goes forward
             comp = std::make_unique<Compositor>(project, co);
             r.width = comp->width();
@@ -134,6 +153,8 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
         wo.audio = s.audio;
         wo.video_codec = s.video_codec;
         wo.audio_codec = s.audio_codec;
+        if (!s.pix_fmt.empty())
+            wo.pix_fmt = av_get_pix_fmt(s.pix_fmt.c_str());
         wo.x264_preset = s.speed;
         wo.crf = s.crf;
         wo.gop = std::max(1, int(std::lround(2.0 * fps_num / fps_den)));

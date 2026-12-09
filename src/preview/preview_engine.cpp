@@ -334,9 +334,16 @@ void PreviewEngine::run() {
             if (!comp_ || project_.revision() != snapshot_.revision())
                 snapshot_ = project_;
         }
+        // 10-bit projects preview in 10 bits at Full quality (FW4); below
+        // Full the preview is a draft and stays 8-bit.
+        const int depth = scale >= 0.99 && snapshot_.precision > 8 ? 10 : 8;
+        if (depth != comp_depth_)
+            rebuild = true;
         if (rebuild || !comp_) {
+            comp_depth_ = depth;
             CompositorOptions co;
             co.scale = scale;
+            co.depth = depth;
             co.out_format = AV_PIX_FMT_RGBA;
             co.fast_scaling = true;
             if (scale < 0.99)

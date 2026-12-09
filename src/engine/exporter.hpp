@@ -24,6 +24,9 @@ struct ExportSettings {
     std::string video_codec = "libx264";
     std::string audio_codec = "aac";
     std::string speed = "veryfast";  // x264 preset name (see WriterOptions)
+    // Encoder pixel format ("" = yuv420p). 10-bit and 4:2:2 / 4:4:4 formats
+    // composite in that precision and chroma (FW4).
+    std::string pix_fmt;
     int crf = 20;
     int audio_bitrate = 192000;
     bool loudnorm = false;  // to -14 LUFS (YouTube)
@@ -45,6 +48,9 @@ const std::vector<ExportPreset> &export_presets();
 ExportSettings preset_settings(const std::string &id);
 // Rough size of the result, for the dialog.
 double estimate_bytes(const Project &project, const ExportSettings &s);
+
+// The working precision and chroma an export composites in.
+void export_working_space(const Project &project, const ExportSettings &s, int &depth, int &chroma);
 
 struct ExportResult {
     bool ok = false;

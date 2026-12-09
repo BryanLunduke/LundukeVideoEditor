@@ -151,6 +151,8 @@ int fold_volume_effects(Project &p) {
 }
 
 int project_format_needed(const Project &p) {
+    if (p.precision != 8)
+        return 3;
     for (const auto &t : p.tracks)
         if (t.captions)
             return 2;
@@ -165,7 +167,8 @@ std::string project_to_xml(const Project &p, const std::string &base) {
     std::string x = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
     x += "<lve" + attr_i("version", project_format_needed(p)) + attr_i("width", p.width) + attr_i("height", p.height) +
          attr("fps", std::to_string(p.fps_num) + "/" + std::to_string(p.fps_den)) + attr_i("rate", p.sample_rate) +
-         attr_i("next-id", p.next_id()) + attr_i("in", p.in_point) + attr_i("out", p.out_point) + ">\n";
+         attr_i("next-id", p.next_id()) + attr_i("in", p.in_point) + attr_i("out", p.out_point) +
+         (p.precision != 8 ? attr_i("precision", p.precision) : std::string()) + ">\n";
     for (const auto &m : p.media) {
         x += "  <media" + attr("path", m.path) + attr("rel", relative_path(m.path, base)) + attr("name", m.name) +
              attr("type", std::string(media_type_name(m.type))) + attr_i("duration", m.duration) +
@@ -313,6 +316,7 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
         p.fps_num = num;
         p.fps_den = den;
         p.sample_rate = int(get_i(n, v, "rate", 48000));
+        p.precision = get_i(n, v, "precision", 8) > 8 ? 10 : 8;
         p.set_next_id(int(get_i(n, v, "next-id", 1)));
         p.in_point = get_i(n, v, "in", -1);
         p.out_point = get_i(n, v, "out", -1);

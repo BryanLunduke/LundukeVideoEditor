@@ -258,6 +258,15 @@ test_colour = executable(
 )
 test('colour', test_colour, timeout: 300)
 
+# FW4: 10-bit ramps through the compositor and export.
+test_10bit = executable(
+  'test_10bit',
+  files('tests/test_10bit.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('10bit', test_10bit, timeout: 300)
+
 test_export = executable(
   'test_export',
   files('tests/test_export.cpp'),

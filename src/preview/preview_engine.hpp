@@ -94,6 +94,7 @@ private:
     Project snapshot_;
     std::unique_ptr<Compositor> comp_;
     std::unique_ptr<Compositor> before_;
+    int comp_depth_ = 8;
 
     std::mutex mutex_;
     std::condition_variable cv_;

@@ -130,6 +130,10 @@ private:
     FrameSource &source(const Clip &clip);
     // The colour tags a layer is converted from (file tags, guesses).
     ColourTags layer_colour(const Clip &clip, FrameSource &src) const;
+    AVPixelFormat alpha_fmt() const;
+    // Joins a picture and a gray alpha plane (8-bit alphamerge, 10-bit mergeplanes).
+    std::string alpha_join(const std::string &pic, const std::string &alpha, const std::string &out,
+                           const std::string &si) const;
     const AVFrame *still(const Clip &clip);
     std::vector<Layer> usable(const std::vector<Layer> &layers);
     void evict(Micros t);
