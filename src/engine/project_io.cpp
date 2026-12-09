@@ -127,6 +127,29 @@ std::string relative_path(const std::string &path, const std::string &base_dir) 
     return out.empty() ? "." : out;
 }
 
+int fold_volume_effects(Project &p) {
+    int n = 0;
+    for (auto &t : p.tracks)
+        for (auto &c : t.clips) {
+            auto it = std::find_if(c.effects.begin(), c.effects.end(), [](const Effect &e) { return e.type == "volume"; });
+            if (it == c.effects.end())
+                continue;
+            if (it->enabled) {
+                const auto g = it->params.find("gain");
+                const double db = g != it->params.end() && std::isfinite(g->second) ? g->second : 0.0;
+                const double f = std::pow(10.0, std::clamp(db, -60.0, 24.0) / 20.0);
+                c.volume = std::clamp(c.volume * f, 0.0, Project::kMaxClipVolume);
+                for (auto &kv : c.keys)
+                    if (kv.first == "volume")
+                        for (Key &k : kv.second)
+                            k.v = std::clamp(k.v * f, 0.0, Project::kMaxClipVolume);
+            }
+            c.effects.erase(it);
+            ++n;
+        }
+    return n;
+}
+
 int project_format_needed(const Project &p) {
     for (const auto &t : p.tracks)
         for (const auto &c : t.clips)
@@ -480,6 +503,10 @@ bool project_from_xml(const std::string &xml, const std::string &base_dir, Proje
             c.effects.shrink_to_fit();
     }
     p.set_next_id(st.max_id + 1);
+    // One volume control: older projects could also have a Volume (dB)
+    // effect, which multiplied the clip volume. Fold it into the clip's
+    // volume (up to 400 %, +12 dB) and drop the effect.
+    fold_volume_effects(p);
     // Drop links to clips that are not there (hand-edited files).
     for (auto &t : p.tracks)
         for (auto &c : t.clips)

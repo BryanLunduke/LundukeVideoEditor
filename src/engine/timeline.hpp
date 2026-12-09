@@ -307,6 +307,7 @@ public:
     // partners) move to make room or close up. False, changing nothing, if
     // that would make anything overlap.
     bool set_speed(int clip_id, double speed, bool with_link = true);
+    static constexpr double kMaxClipVolume = 4.0;  // +12 dB
     static constexpr double kMinSpeed = 0.25, kMaxSpeed = 4.0;
     // Freeze frame: split the clip under t (and its linked partner) and put a
     // still of that frame, `length` long, between the halves; everything

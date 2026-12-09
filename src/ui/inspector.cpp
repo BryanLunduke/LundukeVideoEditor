@@ -131,7 +131,7 @@ void Inspector::build_anim_card() {
                         {"x", "Move X", "px", -8000, 8000, 1, 1},
                         {"y", "Move Y", "px", -8000, 8000, 1, 1},
                         {"scale", "Zoom", "%", 5, 1000, 1, 100},
-                        {"volume", "Volume", "%", 0, 200, 1, 100}};
+                        {"volume", "Volume", "%", 0, 400, 1, 100}};
     int row = 0;
     for (const Def &d : defs) {
         KeyRow r;
@@ -1040,7 +1040,8 @@ void Inspector::sync_gallery() {
         thumbs_.clear();
         if (c) {
             for (const auto &info : effect_catalog()) {
-                if (info.audio != audio)
+                // The old Volume (dB) effect is the clip's Volume now.
+                if (info.audio != audio || info.type == "volume")
                     continue;
                 auto *ev = Gtk::manage(new Gtk::Button());
                 ev->get_style_context()->add_class("fx-tile");

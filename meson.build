@@ -175,6 +175,15 @@ test_transition_tail = executable(
 )
 test('transition_tail', test_transition_tail, timeout: 120)
 
+# Projects from 0.1 and 0.2 still open.
+test_compat = executable(
+  'test_compat',
+  files('tests/test_compat.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('compat', test_compat, args: [meson.current_source_dir() / 'tests' / 'data'])
+
 test_history = executable(
   'test_history',
   files('tests/test_history.cpp'),

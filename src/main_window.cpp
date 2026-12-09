@@ -450,6 +450,8 @@ Gtk::Menu *MainWindow::effects_menu() {
     auto *m = Gtk::manage(new Gtk::Menu());
     bool audio_sep = false;
     for (const auto &info : effect_catalog()) {
+        if (info.type == "volume")
+            continue;  // the clip's own Volume does this now
         if (info.audio && !audio_sep) {
             sep(*m);
             audio_sep = true;

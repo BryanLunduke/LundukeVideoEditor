@@ -18,6 +18,8 @@ namespace lve {
 // open it; they refuse a format 2 file with a clear message.
 constexpr int kProjectFormat = 2;
 int project_format_needed(const Project &project);
+// Fold old Volume (dB) effects into clip volume; returns how many.
+int fold_volume_effects(Project &project);
 
 std::string project_to_xml(const Project &project, const std::string &base_dir);
 // `missing` gets media paths that do not exist on this computer.

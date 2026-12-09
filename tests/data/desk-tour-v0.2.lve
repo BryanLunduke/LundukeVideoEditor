@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lve version="1" width="1920" height="1080" fps="30/1" rate="48000" next-id="200" in="-1" out="-1">
+  <media path="/home/lcos/Videos/Desk Tour/Studio A-roll.mp4" rel="Studio A-roll.mp4" name="Studio A-roll.mp4" type="video" duration="20000000" width="1280" height="720" audio="1" video="1" fps="30" codecs="H.264 + AAC"/>
+  <media path="/home/lcos/Videos/Desk Tour/Screen Capture.mp4" rel="Screen Capture.mp4" name="Screen Capture.mp4" type="video" duration="16000000" width="1280" height="720" audio="1" video="1" fps="30" codecs="H.264 + AAC"/>
+  <media path="/home/lcos/Videos/Desk Tour/Keyboard B-roll.mp4" rel="Keyboard B-roll.mp4" name="Keyboard B-roll.mp4" type="video" duration="10000000" width="1280" height="720" audio="1" video="1" fps="30" codecs="H.264 + AAC"/>
+  <media path="/home/lcos/Videos/Desk Tour/Server Rack.mp4" rel="Server Rack.mp4" name="Server Rack.mp4" type="video" duration="8000000" width="1280" height="720" audio="0" video="1" fps="30" codecs="H.264 + AAC"/>
+  <media path="/home/lcos/Videos/Desk Tour/Dusk Ridge.mp4" rel="Dusk Ridge.mp4" name="Dusk Ridge.mp4" type="video" duration="10000000" width="1280" height="720" audio="1" video="1" fps="30" codecs="H.264 + AAC"/>
+  <media path="/home/lcos/Videos/Desk Tour/Neon Drive (music).m4a" rel="Neon Drive (music).m4a" name="Neon Drive (music).m4a" type="audio" duration="60000000" width="0" height="0" audio="1" video="0" fps="0" codecs="AAC"/>
+  <media path="/home/lcos/Videos/Desk Tour/Logo Bug.png" rel="Logo Bug.png" name="Logo Bug.png" type="image" duration="0" width="320" height="320" audio="0" video="1" fps="0" codecs="PNG"/>
+  <media path="/home/lcos/Videos/Desk Tour/Title Card.png" rel="Title Card.png" name="Title Card.png" type="image" duration="0" width="1920" height="1080" audio="0" video="1" fps="0" codecs="PNG"/>
+  <marker t="12000000" name="Intro ends"/>
+  <marker t="35000000" name="Outro"/>
+  <track id="1" kind="video" name="Video 1" volume="1" muted="0" solo="0" locked="0" hidden="0">
+    <clip id="11" kind="image" name="Title Card.png" path="/home/lcos/Videos/Desk Tour/Title Card.png" rel="Title Card.png" in="0" out="4000000" start="0" length="0" link="0" pair="0" fit="1"  volume="1" transition="0">
+    </clip>
+    <clip id="12" kind="media" name="Studio A-roll.mp4" path="/home/lcos/Videos/Desk Tour/Studio A-roll.mp4" rel="Studio A-roll.mp4" in="0" out="18000000" start="4000000" length="20000000" link="21" pair="21" fit="1"  volume="1" transition="0">
+      <effect type="colour" enabled="1"><param name="saturation" value="118"/></effect>
+    </clip>
+    <clip id="13" kind="media" name="Screen Capture.mp4" path="/home/lcos/Videos/Desk Tour/Screen Capture.mp4" rel="Screen Capture.mp4" in="0" out="14000000" start="22000000" length="16000000" link="22" pair="22" fit="1"  volume="1" transition="1000000">
+    </clip>
+    <clip id="14" kind="media" name="Keyboard B-roll.mp4" path="/home/lcos/Videos/Desk Tour/Keyboard B-roll.mp4" rel="Keyboard B-roll.mp4" in="0" out="8000000" start="36000000" length="10000000" link="23" pair="23" fit="1"  volume="1" transition="0">
+    </clip>
+    <clip id="15" kind="media" name="Dusk Ridge.mp4" path="/home/lcos/Videos/Desk Tour/Dusk Ridge.mp4" rel="Dusk Ridge.mp4" in="0" out="8000000" start="44000000" length="10000000" link="24" pair="24" fit="1"  volume="1" transition="0">
+    </clip>
+  </track>
+  <track id="2" kind="video" name="Video 2" volume="1" muted="0" solo="0" locked="0" hidden="0">
+    <clip id="31" kind="image" name="Logo Bug.png" path="/home/lcos/Videos/Desk Tour/Logo Bug.png" rel="Logo Bug.png" in="0" out="16000000" start="6000000" length="0" link="0" pair="0" fit="0" x="1700" y="40" scale="0.6" opacity="0.9" rotation="0" volume="1" transition="0">
+    </clip>
+    <clip id="32" kind="media" name="Server Rack.mp4" path="/home/lcos/Videos/Desk Tour/Server Rack.mp4" rel="Server Rack.mp4" in="0" out="6000000" start="25000000" length="8000000" link="0" pair="0" fit="0" x="1220" y="600" scale="0.3" opacity="1" rotation="0" volume="1" transition="0">
+    </clip>
+  </track>
+  <track id="3" kind="overlay" name="Titles" volume="1" muted="0" solo="0" locked="0" hidden="0">
+    <clip id="41" kind="text" name="Desk Tour  Part 1" in="0" out="3000000" start="800000" length="0" link="0" pair="0" fit="1"  volume="1" transition="0">
+      <text font="Sans" size="64" bold="1" italic="0" align="1" color="#ffffffff" outline="#000000ff" outline-width="0" shadow="1" box="1" box-color="#00000099" accent="#39ff14ff" padding="18" anim-in="1" anim-out="1">Desk Tour  Part 1
+A Lunduke Video Editor demo</text>
+    </clip>
+    <clip id="42" kind="text" name="LCOS 1.1 Beta 1" in="0" out="7000000" start="8000000" length="0" link="0" pair="0" fit="1"  volume="1" transition="0">
+      <text font="Sans" size="56" bold="1" italic="0" align="1" color="#ffffffff" outline="#000000ff" outline-width="0" shadow="1" box="1" box-color="#00000099" accent="#39ff14ff" padding="18" anim-in="1" anim-out="1">LCOS 1.1 Beta 1
+Now with a better Command Center</text>
+    </clip>
+    <clip id="43" kind="text" name="Thanks for watching" in="0" out="7000000" start="44000000" length="0" link="0" pair="0" fit="1"  volume="1" transition="0">
+      <text font="Sans" size="64" bold="1" italic="0" align="1" color="#ffffffff" outline="#000000ff" outline-width="0" shadow="1" box="1" box-color="#00000099" accent="#39ff14ff" padding="18" anim-in="1" anim-out="1">Thanks for watching</text>
+    </clip>
+  </track>
+  <track id="4" kind="audio" name="Audio 1" volume="1" muted="0" solo="0" locked="0" hidden="0">
+    <clip id="21" kind="media" name="Studio A-roll.mp4" path="/home/lcos/Videos/Desk Tour/Studio A-roll.mp4" rel="Studio A-roll.mp4" in="0" out="18000000" start="4000000" length="20000000" link="12" pair="12" fit="1"  volume="1" transition="0">
+    </clip>
+    <clip id="22" kind="media" name="Screen Capture.mp4" path="/home/lcos/Videos/Desk Tour/Screen Capture.mp4" rel="Screen Capture.mp4" in="0" out="14000000" start="22000000" length="16000000" link="13" pair="13" fit="1"  volume="1" transition="0">
+    </clip>
+    <clip id="23" kind="media" name="Keyboard B-roll.mp4" path="/home/lcos/Videos/Desk Tour/Keyboard B-roll.mp4" rel="Keyboard B-roll.mp4" in="0" out="8000000" start="36000000" length="10000000" link="14" pair="14" fit="1"  volume="1" transition="0">
+    </clip>
+  </track>
+  <track id="5" kind="audio" name="Music" volume="0.6" muted="0" solo="0" locked="0" hidden="0">
+    <clip id="51" kind="media" name="Neon Drive (music).m4a" path="/home/lcos/Videos/Desk Tour/Neon Drive (music).m4a" rel="Neon Drive (music).m4a" in="0" out="52000000" start="0" length="60000000" link="0" pair="0" fit="1"  volume="1" transition="0">
+    </clip>
+  </track>
+</lve>

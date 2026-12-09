@@ -83,7 +83,7 @@ private:
     void key_edit(const std::string &prop, const std::string &label,
                   const std::function<bool(lve::Clip &, lve::Micros)> &fn);
     Card sound_card_{"Sound"};
-    NumberSlider volume_{"Volume", 0, 200, 1, 0, "%"};
+    NumberSlider volume_{"Volume", 0, 400, 1, 0, "%"};  // 400 % = +12 dB
     Gtk::Box link_row_{Gtk::ORIENTATION_HORIZONTAL, 6};
     Gtk::Label link_note_;
     Gtk::Button *link_btn_ = nullptr;
