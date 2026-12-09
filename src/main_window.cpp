@@ -3253,13 +3253,30 @@ void MainWindow::build_overlays() {
             c->pack_start(*kbd_row(k, w), Gtk::PACK_SHRINK);
         cols->pack_start(*c, Gtk::PACK_SHRINK);
     }
-    shortcuts_.pack_start(*cols, Gtk::PACK_SHRINK);
-    shortcuts_.pack_start(*dim_text("On the timeline: drag a clip edge to trim (Shift closes the gap), Alt+drag moves "
+    // U2: the hint wraps, the card keeps a margin from the window edges,
+    // and in a small window the list scrolls instead of being cut off.
+    auto *sbody = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 10));
+    auto *ssc = Gtk::manage(new Gtk::ScrolledWindow());
+    ssc->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
+    ssc->set_propagate_natural_width(true);
+    ssc->set_propagate_natural_height(true);
+    ssc->add(*sbody);
+    shortcuts_.set_margin_start(24);
+    shortcuts_.set_margin_end(24);
+    shortcuts_.set_margin_top(24);
+    shortcuts_.set_margin_bottom(24);
+    sbody->pack_start(*cols, Gtk::PACK_SHRINK);
+    Gtk::Label *shint = dim_text("On the timeline: drag a clip edge to trim (Shift closes the gap), Alt+drag moves "
                                     "one half of a linked clip, Ctrl+wheel zooms, drag the line in a sound clip to set "
                                     "its volume. Ctrl-click or Shift-click adds clips to the selection; drag on empty space for a box. "
                                     "Double-click a divider to reset it. Trim tool: drag a cut to roll it, drag a clip to slip "
-                                    "it, Shift+drag to slide it."),
-                          Gtk::PACK_SHRINK);
+                                    "it, Shift+drag to slide it.");
+    shint->set_line_wrap(true);
+    shint->set_max_width_chars(110);
+    shint->set_width_chars(60);
+    shint->set_xalign(0);
+    sbody->pack_start(*shint, Gtk::PACK_SHRINK);
+    shortcuts_.pack_start(*ssc, Gtk::PACK_EXPAND_WIDGET);
     window_overlay_.add_overlay(shortcuts_);
 
     // Quick tour: three short cards, bottom right.
