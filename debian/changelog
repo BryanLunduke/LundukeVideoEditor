@@ -1,3 +1,9 @@
+lunduke-video-editor (0.4.0~film-1) UNRELEASED; urgency=medium
+
+  * Film round 1 (dev/test build): work in progress, see the PR.
+
+ -- Bryan Lunduke <bryanlunduke@gmail.com>  Wed, 09 Dec 2026 10:45:00 -0600
+
 lunduke-video-editor (0.3.0~feat-1) UNRELEASED; urgency=medium
 
   * Features round 1 (dev/test build):
