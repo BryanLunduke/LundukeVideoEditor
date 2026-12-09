@@ -323,6 +323,13 @@ double get_d(const gchar **n, const gchar **v, const char *key, double def) {
     return s ? g_ascii_strtod(s, nullptr) : def;
 }
 
+// V clamped to [LO, HI]; DEF if it is not a number.
+double finite_clamp(double v, double lo, double hi, double def) {
+    if (!std::isfinite(v))
+        return std::clamp(def, lo, hi);
+    return std::clamp(v, lo, hi);
+}
+
 std::string get_s(const gchar **n, const gchar **v, const char *key, const std::string &def = {}) {
     const char *s = get(n, v, key);
     return s ? std::string(s) : def;
@@ -470,7 +477,7 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
         c.xf.rotation = get_d(n, v, "rotation", 0);
         c.volume = get_d(n, v, "volume", 1);
         c.transition = get_i(n, v, "transition", 0);
-        c.speed = std::clamp(get_d(n, v, "speed", 1.0), Project::kMinSpeed, Project::kMaxSpeed);
+        c.speed = finite_clamp(get_d(n, v, "speed", 1.0), Project::kMinSpeed, Project::kMaxSpeed, 1.0);
         c.hold = std::max<long long>(0, get_i(n, v, "hold", 0));
         // Unknown types (a newer file) fall back to a crossfade.
         if (!transition_from_key(get_s(n, v, "transition-type", "crossfade"), c.transition_type))
@@ -494,18 +501,20 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
     } else if (std::strcmp(el, "text") == 0 && st.clip) {
         TextStyle &s = st.clip->text;
         s.font = get_s(n, v, "font", s.font);
-        s.size = get_d(n, v, "size", s.size);
+        // Bounded like the caption style: a huge size made pango fail and
+        // the export leak (review-1 B6).
+        s.size = finite_clamp(get_d(n, v, "size", s.size), 4.0, 1000.0, s.size);
         s.bold = get_i(n, v, "bold", s.bold) != 0;
         s.italic = get_i(n, v, "italic", s.italic) != 0;
         s.align = int(get_i(n, v, "align", s.align));
         s.color = get_color(n, v, "color", s.color);
         s.outline = get_color(n, v, "outline", s.outline);
-        s.outline_width = get_d(n, v, "outline-width", s.outline_width);
+        s.outline_width = finite_clamp(get_d(n, v, "outline-width", s.outline_width), 0.0, 40.0, s.outline_width);
         s.shadow = get_i(n, v, "shadow", s.shadow) != 0;
         s.box = get_i(n, v, "box", s.box) != 0;
         s.box_color = get_color(n, v, "box-color", s.box_color);
         s.accent = get_color(n, v, "accent", s.accent);
-        s.padding = int(get_i(n, v, "padding", s.padding));
+        s.padding = int(std::clamp<long long>(get_i(n, v, "padding", s.padding), 0, 200));
         s.anim_in = TextAnim(std::clamp<long long>(get_i(n, v, "anim-in", 1), 0, 2));
         s.anim_out = TextAnim(std::clamp<long long>(get_i(n, v, "anim-out", 1), 0, 2));
         s.text.clear();

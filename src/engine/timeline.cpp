@@ -1309,6 +1309,15 @@ std::string Project::validate() const {
             const Clip &c = t.clips[i];
             if (!ids.insert(c.id).second)
                 return "duplicate clip id " + std::to_string(c.id);
+            // Bound the times before any arithmetic on them: a huge start
+            // overflowed Clip::end() (review-1 B7). 100 hours is far past any
+            // real edit.
+            constexpr Micros kMaxTime = Micros(100) * 3600 * kSecond;
+            if (c.start < 0 || c.start > kMaxTime || c.in < -kMaxTime || c.in > kMaxTime || c.out < -kMaxTime ||
+                c.out > kMaxTime || c.hold < 0 || c.hold > kMaxTime || !std::isfinite(c.speed) || c.speed <= 0) {
+                std::snprintf(buf, sizeof buf, "clip %d has a bad range", c.id);
+                return buf;
+            }
             if (c.duration() <= 0 || c.start < 0) {
                 std::snprintf(buf, sizeof buf, "clip %d has a bad range", c.id);
                 return buf;
