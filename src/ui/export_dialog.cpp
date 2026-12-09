@@ -2,7 +2,11 @@
 #include "export_dialog.hpp"
 
 #include "../engine/writer.hpp"
+#include "glyphs.hpp"
+#include "render_util.hpp"
+#include "theme.hpp"
 #include "ui_util.hpp"
+#include "widgets.hpp"
 
 #include <glib/gstdio.h>
 
@@ -62,57 +66,106 @@ Gtk::Label *label(const std::string &t) {
 
 }  // namespace
 
-ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
-    : Gtk::Dialog("Export", parent, true), editor_(editor), snapshot_(editor.project) {
-    set_default_size(760, 460);
-    set_border_width(8);
-    get_style_context()->add_class("lve-export");
 
-    // Presets.
-    auto *left = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 4));
-    left->pack_start(*heading("Presets"), Gtk::PACK_SHRINK);
-    presets_.set_selection_mode(Gtk::SELECTION_BROWSE);
+
+namespace {
+
+double clip_seconds(const Project &p, const ExportSettings &s) {
+    const Micros a = s.start, b = s.end >= 0 ? s.end : p.duration();
+    return std::max(0.0, double(b - a) / kSecond);
+}
+
+// A rough encode time, so the button can say "roughly 15 seconds".
+double estimate_seconds(const Project &p, const ExportSettings &s) {
+    const double len = clip_seconds(p, s);
+    if (!s.video)
+        return len * 0.03 + 0.5;
+    const double w = s.width > 0 ? s.width : p.width, h = s.height > 0 ? s.height : p.height;
+    const double px = w * h / (1920.0 * 1080.0);
+    double per = s.speed == "slow" ? 1.2 : s.speed == "medium" ? 0.55 : 0.28;
+    if (s.video_codec == "libsvtav1" || s.video_codec == "libaom-av1")
+        per *= 3.0;
+    else if (s.video_codec == "libvpx-vp9")
+        per *= 2.5;
+    const double fps = s.fps_num > 0 ? double(s.fps_num) / std::max(1, s.fps_den) : p.fps();
+    return len * (0.12 + per * px) * fps / 30.0 + 1.0;
+}
+
+std::string human_time(double secs) {
+    char buf[64];
+    if (secs < 60)
+        std::snprintf(buf, sizeof buf, "%.0f seconds", std::max(1.0, std::round(secs / 5) * 5));
+    else
+        std::snprintf(buf, sizeof buf, "%.0f minute%s", std::round(secs / 60), std::round(secs / 60) == 1 ? "" : "s");
+    return buf;
+}
+
+}  // namespace
+
+ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
+    : Gtk::Window(Gtk::WINDOW_TOPLEVEL), editor_(editor), snapshot_(editor.project) {
+    set_title("Export");
+    set_transient_for(parent);
+    set_type_hint(Gdk::WINDOW_TYPE_HINT_DIALOG);
+    set_position(Gtk::WIN_POS_CENTER_ON_PARENT);
+    set_default_size(820, 540);
+    get_style_context()->add_class("lve-export");
+    thumb_ = ui::frame_pixbuf(snapshot_, snapshot_.duration() / 3, 320);
+
+    // ---- Setup page.
+    auto *setup = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 18));
+    setup->set_border_width(18);
+    auto *left = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8));
+    left->pack_start(*cap_label("CHOOSE A PRESET"), Gtk::PACK_SHRINK);
     for (const auto &p : export_presets()) {
-        auto *row = Gtk::manage(new Gtk::ListBoxRow());
-        auto *b = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 1));
-        b->set_border_width(6);
+        auto *ev = Gtk::manage(new Gtk::EventBox());
+        ev->get_style_context()->add_class("preset");
+        auto *row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 10));
+        auto *g = Gtk::manage(new glyph::Icon(p.id == "audio-only" ? "music" : p.id == "archive" ? "save" : "film", 18));
+        row->pack_start(*g, Gtk::PACK_SHRINK);
+        auto *col = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 1));
         auto *n = Gtk::manage(new Gtk::Label());
         n->set_markup("<b>" + Glib::Markup::escape_text(p.name) + "</b>");
         n->set_xalign(0);
-        auto *d = Gtk::manage(new Gtk::Label(p.detail));
-        d->set_xalign(0);
-        d->get_style_context()->add_class("dim-label");
-        b->pack_start(*n, Gtk::PACK_SHRINK);
-        b->pack_start(*d, Gtk::PACK_SHRINK);
-        row->add(*b);
-        row->set_name(p.id);
-        presets_.append(*row);
+        col->pack_start(*n, Gtk::PACK_SHRINK);
+        col->pack_start(*dim_text(p.detail), Gtk::PACK_SHRINK);
+        row->pack_start(*col, Gtk::PACK_EXPAND_WIDGET);
+        auto *sz = Gtk::manage(new Gtk::Label());
+        sz->get_style_context()->add_class("chip");
+        sz->set_valign(Gtk::ALIGN_CENTER);
+        row->pack_end(*sz, Gtk::PACK_SHRINK);
+        preset_sizes_[p.id] = sz;
+        ev->add(*row);
+        const std::string id = p.id;
+        ev->signal_button_press_event().connect([this, id](GdkEventButton *e) {
+            if (e->button == 1)
+                select_preset(id);
+            return true;
+        });
+        preset_cards_[p.id] = ev;
+        presets_.pack_start(*ev, Gtk::PACK_SHRINK);
     }
-    presets_.signal_row_selected().connect([this](Gtk::ListBoxRow *row) {
-        if (row)
-            apply_preset(row->get_name());
-    });
-    auto *ps = Gtk::manage(new Gtk::ScrolledWindow());
-    ps->set_policy(Gtk::POLICY_NEVER, Gtk::POLICY_AUTOMATIC);
-    ps->set_size_request(250, -1);
-    ps->add(presets_);
-    left->pack_start(*ps, Gtk::PACK_EXPAND_WIDGET);
-    body_.pack_start(*left, Gtk::PACK_SHRINK);
+    left->pack_start(presets_, Gtk::PACK_SHRINK);
+    left->set_size_request(330, -1);
+    setup->pack_start(*left, Gtk::PACK_SHRINK);
 
-    // Settings.
-    grid_.set_row_spacing(6);
-    grid_.set_column_spacing(8);
-    int r = 0;
+    auto *right = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8));
+    right->pack_start(*make_thumb(320, 180), Gtk::PACK_SHRINK);
     std::string base = editor_.path().empty() ? "Untitled" : Glib::path_get_basename(editor_.path());
     if (base.size() > 4 && base.substr(base.size() - 4) == ".lve")
         base = base.substr(0, base.size() - 4);
     name_.set_text(base);
     name_.set_hexpand(true);
-    grid_.attach(*label("File name"), 0, r);
-    grid_.attach(name_, 1, r++);
+    right->pack_start(*cap_label("FILE NAME"), Gtk::PACK_SHRINK);
+    right->pack_start(name_, Gtk::PACK_SHRINK);
+    right->pack_start(*cap_label("SAVE IN"), Gtk::PACK_SHRINK);
     folder_.set_current_folder(editor_.path().empty() ? default_folder() : Glib::path_get_dirname(editor_.path()));
-    grid_.attach(*label("Folder"), 0, r);
-    grid_.attach(folder_, 1, r++);
+    right->pack_start(folder_, Gtk::PACK_SHRINK);
+
+    grid_.set_row_spacing(6);
+    grid_.set_column_spacing(8);
+    grid_.set_margin_top(6);
+    int r = 0;
     for (const auto &f : kFormats) {
         if (std::string(f.vcodec) == "av1" && !Writer::encoder_available("libsvtav1") &&
             !Writer::encoder_available("libaom-av1"))
@@ -165,30 +218,179 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
     range_.set_active_id("all");
     grid_.attach(*label("Range"), 0, r);
     grid_.attach(range_, 1, r++);
+    advanced_.add(grid_);
+    advanced_.set_expanded(false);
+    right->pack_start(advanced_, Gtk::PACK_SHRINK);
+
+    auto *spacer = Gtk::manage(new Gtk::Box());
+    right->pack_start(*spacer, Gtk::PACK_EXPAND_WIDGET);
     estimate_.set_xalign(0);
-    estimate_.get_style_context()->add_class("dim-label");
-    grid_.attach(estimate_, 1, r++);
-    progress_.set_show_text(true);
-    progress_.set_no_show_all(true);
-    grid_.attach(progress_, 0, r++, 2, 1);
+    estimate_.get_style_context()->add_class("h2");
+    right->pack_start(estimate_, Gtk::PACK_SHRINK);
     status_.set_xalign(0);
     status_.set_line_wrap(true);
-    grid_.attach(status_, 0, r++, 2, 1);
-    body_.pack_start(grid_, Gtk::PACK_EXPAND_WIDGET);
-    get_content_area()->pack_start(body_, Gtk::PACK_EXPAND_WIDGET);
+    status_.get_style_context()->add_class("dim");
+    right->pack_start(status_, Gtk::PACK_SHRINK);
+    auto *buttons = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8));
+    auto *close = Gtk::manage(new Gtk::Button("Close"));
+    close->get_style_context()->add_class("flat");
+    close->signal_clicked().connect([this] { hide(); });
+    export_ = glyph::button("export", "Export with these settings (Enter)", "Export", "accent");
+    export_->get_style_context()->add_class("big");
+    if (auto *icon = dynamic_cast<glyph::Icon *>(static_cast<Gtk::Box *>(export_->get_child())->get_children()[0]))
+        icon->set_color(1, 1, 1);
+    export_->signal_clicked().connect([this] { start(); });
+    buttons->pack_end(*export_, Gtk::PACK_SHRINK);
+    buttons->pack_end(*close, Gtk::PACK_SHRINK);
+    right->pack_start(*buttons, Gtk::PACK_SHRINK);
+    setup->pack_start(*right, Gtk::PACK_EXPAND_WIDGET);
+    stack_.add(*setup, "setup");
+
+    // ---- Progress page.
+    auto *prog = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 10));
+    prog->set_border_width(24);
+    prog->set_valign(Gtk::ALIGN_CENTER);
+    prog->set_halign(Gtk::ALIGN_CENTER);
+    prog->get_style_context()->add_class("card");
+    auto *pin = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 10));
+    pin->set_border_width(20);
+    pin->pack_start(*make_thumb(320, 180), Gtk::PACK_SHRINK);
+    progress_title_.get_style_context()->add_class("h1");
+    progress_title_.set_xalign(0);
+    progress_title_.set_ellipsize(Pango::ELLIPSIZE_MIDDLE);
+    pin->pack_start(progress_title_, Gtk::PACK_SHRINK);
+    progress_.set_size_request(380, -1);
+    pin->pack_start(progress_, Gtk::PACK_SHRINK);
+    progress_text_.set_xalign(0);
+    progress_text_.get_style_context()->add_class("num");
+    pin->pack_start(progress_text_, Gtk::PACK_SHRINK);
+    pin->pack_start(*dim_text("You can keep editing while this runs, or close this window: the export carries on "
+                              "and the status bar shows how far it is.",
+                              true),
+                    Gtk::PACK_SHRINK);
+    auto *pb = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8));
+    auto *cancel = Gtk::manage(new Gtk::Button("Cancel export"));
+    cancel->signal_clicked().connect([this] { cancel_ = true; });
+    auto *bg = Gtk::manage(new Gtk::Button("Keep editing"));
+    bg->get_style_context()->add_class("flat");
+    bg->signal_clicked().connect([this] { hide(); });
+    pb->pack_end(*bg, Gtk::PACK_SHRINK);
+    pb->pack_end(*cancel, Gtk::PACK_SHRINK);
+    pin->pack_start(*pb, Gtk::PACK_SHRINK);
+    prog->pack_start(*pin, Gtk::PACK_SHRINK);
+    stack_.add(*prog, "progress");
+
+    // ---- Done page.
+    auto *done = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 10));
+    done->set_valign(Gtk::ALIGN_CENTER);
+    done->set_halign(Gtk::ALIGN_CENTER);
+    auto *badge = Gtk::manage(new Gtk::DrawingArea());
+    badge->set_size_request(64, 64);
+    badge->signal_draw().connect([this](const Cairo::RefPtr<Cairo::Context> &cr) {
+        const bool ok = result_.ok;
+        cr->arc(32, 32, 28, 0, 2 * M_PI);
+        if (ok)
+            cr->set_source_rgb(theme::kAccent.r, theme::kAccent.g, theme::kAccent.b);
+        else
+            cr->set_source_rgb(0.70, 0.22, 0.18);
+        cr->fill();
+        cr->set_source_rgb(1, 1, 1);
+        cr->translate(16, 16);
+        glyph::draw(cr, ok ? "check" : "x", 32);
+        return true;
+    });
+    done->pack_start(*badge, Gtk::PACK_SHRINK);
+    done_title_.get_style_context()->add_class("big-title");
+    done->pack_start(done_title_, Gtk::PACK_SHRINK);
+    done_detail_.get_style_context()->add_class("dim");
+    done_detail_.set_line_wrap(true);
+    done_detail_.set_justify(Gtk::JUSTIFY_CENTER);
+    done_detail_.set_max_width_chars(60);
+    done_detail_.set_selectable(true);
+    done_detail_.set_can_focus(false);  // selectable, but not selected-all on show
+    done->pack_start(done_detail_, Gtk::PACK_SHRINK);
+    auto *db = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8));
+    db->set_halign(Gtk::ALIGN_CENTER);
+    auto *show = glyph::button("folder", "Open the folder in the file manager", "Show in folder", "");
+    show->signal_clicked().connect([this] {
+        try {
+            Gio::AppInfo::launch_default_for_uri(Glib::filename_to_uri(Glib::path_get_dirname(last_file_)));
+        } catch (...) {
+        }
+    });
+    auto *open = glyph::button("play", "Play it in the default video player", "Open", "");
+    open->signal_clicked().connect([this] {
+        try {
+            Gio::AppInfo::launch_default_for_uri(Glib::filename_to_uri(last_file_));
+        } catch (...) {
+        }
+    });
+    auto *copy = glyph::button("copy", "Copy the file's path", "Copy path", "");
+    copy->signal_clicked().connect([this] {
+        Gtk::Clipboard::get()->set_text(last_file_);
+        done_detail_.set_text(done_detail_.get_text().raw() + "\nPath copied.");
+    });
+    auto *again = Gtk::manage(new Gtk::Button("Export again"));
+    again->get_style_context()->add_class("flat");
+    again->signal_clicked().connect([this] { stack_.set_visible_child("setup"); });
+    auto *finished = Gtk::manage(new Gtk::Button("Done"));
+    finished->get_style_context()->add_class("accent");
+    finished->signal_clicked().connect([this] { hide(); });
+    for (auto *b : std::initializer_list<Gtk::Widget *>{show, open, copy})
+        db->pack_start(*b, Gtk::PACK_SHRINK);
+    done->pack_start(*db, Gtk::PACK_SHRINK);
+    auto *db2 = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8));
+    db2->set_halign(Gtk::ALIGN_CENTER);
+    db2->pack_start(*again, Gtk::PACK_SHRINK);
+    db2->pack_start(*finished, Gtk::PACK_SHRINK);
+    done->pack_start(*db2, Gtk::PACK_SHRINK);
+    stack_.add(*done, "done");
+
+    stack_.set_transition_type(Gtk::STACK_TRANSITION_TYPE_CROSSFADE);
+    stack_.set_transition_duration(theme::animations() ? 160 : 0);
+    add(stack_);
 
     for (auto *w : std::initializer_list<Gtk::ComboBoxText *>{&format_, &size_, &fps_, &quality_, &speed_, &audio_, &range_})
         w->signal_changed().connect([this] { update_estimate(); });
     loudnorm_.signal_toggled().connect([this] { update_estimate(); });
     format_.signal_changed().connect([this] { on_format(); });
+    name_.signal_changed().connect([this] { update_estimate(); });
+    name_.signal_activate().connect([this] { start(); });
 
-    close_ = add_button("Close", Gtk::RESPONSE_CLOSE);
-    export_ = add_button("Export", Gtk::RESPONSE_OK);
-    export_->get_style_context()->add_class("suggested-action");
-    set_default_response(Gtk::RESPONSE_OK);
-
-    presets_.select_row(*presets_.get_row_at_index(0));
     show_all_children();
+    select_preset("youtube-1080p");
+    // Size estimates on every preset card.
+    for (const auto &p : export_presets()) {
+        ExportSettings s = preset_settings(p.id);
+        preset_sizes_[p.id]->set_text("\u2248 " + human_size(estimate_bytes(snapshot_, s)));
+    }
+    export_->grab_focus();
+}
+
+Gtk::Widget *ExportDialog::make_thumb(int w, int h) {
+    auto *d = Gtk::manage(new Gtk::DrawingArea());
+    d->set_size_request(w, h);
+    d->set_halign(Gtk::ALIGN_START);
+    d->signal_draw().connect([this, w, h](const Cairo::RefPtr<Cairo::Context> &cr) {
+        theme::rounded_rect(cr, 0, 0, w, h, 8);
+        cr->clip();
+        cr->set_source_rgb(0.06, 0.07, 0.08);
+        cr->paint();
+        if (thumb_) {
+            const double s = std::min(double(w) / thumb_->get_width(), double(h) / thumb_->get_height());
+            cr->save();
+            cr->translate((w - thumb_->get_width() * s) / 2, (h - thumb_->get_height() * s) / 2);
+            cr->scale(s, s);
+            Gdk::Cairo::set_source_pixbuf(cr, thumb_, 0, 0);
+            cr->paint();
+            cr->restore();
+        }
+        // Duration pill.
+        const std::string len = format_time(snapshot_.duration(), snapshot_.fps());
+        theme::pill(cr, *this, w - 70, h - 26, len, {0.92, 0.94, 0.96}, 8, true);
+        return true;
+    });
+    return d;
 }
 
 ExportDialog::~ExportDialog() {
@@ -196,6 +398,16 @@ ExportDialog::~ExportDialog() {
     cancel_ = true;
     if (thread_.joinable())
         thread_.join();
+}
+
+void ExportDialog::select_preset(const std::string &id) {
+    for (auto &[k, ev] : preset_cards_) {
+        if (k == id)
+            ev->get_style_context()->add_class("sel");
+        else
+            ev->get_style_context()->remove_class("sel");
+    }
+    apply_preset(id);
 }
 
 void ExportDialog::on_format() {
@@ -206,7 +418,9 @@ void ExportDialog::on_format() {
     audio_.set_sensitive(std::string(f->acodec) != "flac" && std::string(f->acodec) != "pcm_s16le");
 }
 
+
 std::string ExportDialog::extension() const { return format_by_id(format_.get_active_id())->ext; }
+
 
 void ExportDialog::apply_preset(const std::string &id) {
     preset_ = id;
@@ -238,6 +452,7 @@ void ExportDialog::apply_preset(const std::string &id) {
     loudnorm_.set_active(s.loudnorm);
     update_estimate();
 }
+
 
 ExportSettings ExportDialog::settings() const {
     ExportSettings s = preset_settings(preset_);
@@ -278,22 +493,14 @@ ExportSettings ExportDialog::settings() const {
     return s;
 }
 
+
 void ExportDialog::update_estimate() {
     if (format_.get_active_row_number() < 0)
         return;
     const ExportSettings s = settings();
-    estimate_.set_text("About " + human_size(estimate_bytes(snapshot_, s)) + " \u00b7 " + Glib::path_get_basename(s.path));
-}
-
-void ExportDialog::set_running(bool on) {
-    for (auto *w : std::initializer_list<Gtk::Widget *>{&presets_, &name_, &folder_, &format_, &size_, &fps_, &quality_,
-                                                        &speed_, &audio_, &loudnorm_, &range_})
-        w->set_sensitive(!on);
-    if (!on)
-        on_format();
-    export_->set_sensitive(!on);
-    close_->set_label(on ? "Cancel" : "Close");
-    progress_.set_visible(true);
+    estimate_.set_text("About " + human_size(estimate_bytes(snapshot_, s)) + ", roughly " +
+                       human_time(estimate_seconds(snapshot_, s)));
+    status_.set_text("Saves as " + Glib::path_get_basename(s.path));
 }
 
 void ExportDialog::start() {
@@ -306,6 +513,7 @@ void ExportDialog::start() {
     ExportSettings s = settings();
     if (Glib::path_get_basename(s.path).empty() || name_.get_text().empty()) {
         status_.set_text("Type a file name.");
+        name_.grab_focus();
         return;
     }
     if (!Glib::file_test(Glib::path_get_dirname(s.path), Glib::FILE_TEST_IS_DIR)) {
@@ -317,7 +525,7 @@ void ExportDialog::start() {
                              Gtk::MESSAGE_QUESTION, Gtk::BUTTONS_NONE, true);
         d.set_secondary_text("A file with this name is already in the folder. It is only replaced when the export finishes.");
         d.add_button("Cancel", Gtk::RESPONSE_CANCEL);
-        d.add_button("Replace", Gtk::RESPONSE_ACCEPT);
+        d.add_button("Replace", Gtk::RESPONSE_ACCEPT)->get_style_context()->add_class("accent");
         if (d.run() != Gtk::RESPONSE_ACCEPT)
             return;
     }
@@ -331,10 +539,10 @@ void ExportDialog::start() {
         fraction_ = f;
         return !cancel_.load();
     };
-    set_running(true);
     progress_.set_fraction(0);
-    progress_.set_text("Starting\u2026");
-    status_.set_text("Exporting to " + target_);
+    progress_title_.set_text("Exporting \u201c" + Glib::path_get_basename(target_) + "\u201d");
+    progress_text_.set_text("Starting\u2026");
+    stack_.set_visible_child("progress");
     if (thread_.joinable())
         thread_.join();
     thread_ = std::thread([this, s] {
@@ -350,12 +558,13 @@ bool ExportDialog::poll() {
     char buf[96];
     if (f > 0.02) {
         const double left = secs / f - secs;
-        std::snprintf(buf, sizeof buf, "%.0f%% \u00b7 about %.0f s left", f * 100, std::max(0.0, left));
+        std::snprintf(buf, sizeof buf, "%.0f%%  \u00b7  about %.0f s left", f * 100, std::max(0.0, left));
     } else {
         std::snprintf(buf, sizeof buf, "%.0f%%", f * 100);
     }
     progress_.set_fraction(std::clamp(f, 0.0, 1.0));
-    progress_.set_text(cancel_ ? "Cancelling\u2026" : buf);
+    progress_text_.set_text(cancel_ ? "Cancelling\u2026" : buf);
+    signal_progress.emit(f);
     if (!done_)
         return true;
     finish();
@@ -366,42 +575,41 @@ void ExportDialog::finish() {
     if (thread_.joinable())
         thread_.join();
     running_ = false;
-    set_running(false);
-    char buf[160];
+    char buf[200];
     if (result_.ok) {
-        std::snprintf(buf, sizeof buf, "Done in %.1f s (%.1f\u00d7 real time).", result_.wall_seconds,
-                      result_.realtime_factor);
-        progress_.set_fraction(1);
-        progress_.set_text("Finished");
-        status_.set_text(std::string(buf) + "\n" + target_);
         last_file_ = target_;
+        double bytes = 0;
+        try {
+            bytes = double(Gio::File::create_for_path(target_)->query_info("standard::size")->get_size());
+        } catch (...) {
+        }
+        std::snprintf(buf, sizeof buf, "%s  \u00b7  %s  \u00b7  done in %.1f s (%.1f\u00d7 real time)",
+                      Glib::path_get_basename(target_).c_str(), human_size(bytes).c_str(), result_.wall_seconds,
+                      result_.realtime_factor);
+        done_title_.set_text("Your video is ready");
+        done_detail_.set_text(std::string(buf) + "\n" + Glib::path_get_dirname(target_));
+        stack_.set_visible_child("done");
     } else if (result_.cancelled) {
-        progress_.set_fraction(0);
-        progress_.set_text("Cancelled");
+        stack_.set_visible_child("setup");
         status_.set_text("Export cancelled. Nothing was written.");
     } else {
-        progress_.set_text("Failed");
-        status_.set_text("Export failed: " + result_.error);
+        done_title_.set_text("The export didn't finish");
+        done_detail_.set_text(result_.error);
+        stack_.set_visible_child("done");
     }
+    signal_finished.emit(result_.ok, target_);
 }
 
-void ExportDialog::on_response(int id) {
-    if (id == Gtk::RESPONSE_OK) {
-        start();
-        return;
+bool ExportDialog::on_key_press_event(GdkEventKey *e) {
+    if (e->keyval == GDK_KEY_Escape) {
+        hide();
+        return true;
     }
-    if (running_) {
-        // Cancel; the dialog stays until the thread has cleaned up.
-        cancel_ = true;
-        return;
-    }
-    hide();
+    return Gtk::Window::on_key_press_event(e);
 }
 
 bool ExportDialog::on_delete_event(GdkEventAny *) {
-    if (running_) {
-        cancel_ = true;
-        return true;
-    }
-    return false;
+    // Closing while it runs hides the window; the export carries on.
+    hide();
+    return true;
 }

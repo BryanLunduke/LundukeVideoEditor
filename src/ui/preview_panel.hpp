@@ -8,6 +8,7 @@
 #include "../editor.hpp"
 #include "../preview/preview_area.hpp"
 #include "../preview/preview_engine.hpp"
+#include "widgets.hpp"
 
 #include <gtkmm.h>
 
@@ -18,6 +19,8 @@
 class PreviewPanel : public Gtk::Box {
 public:
     explicit PreviewPanel(Editor &editor);
+    // Esc: drop a move or resize on the picture (the caller puts the project back).
+    bool cancel_drag();
     ~PreviewPanel() override;
 
     lve::PreviewEngine &engine() { return *engine_; }
@@ -31,9 +34,17 @@ public:
     void step(int frames);
     void seek(lve::Micros t);
     void set_quality(const std::string &id);  // "full", "half", "quarter"
-    std::string quality() const { return quality_.get_active_id(); }
+    std::string quality() const { return quality_.active(); }
     void set_compare(bool on);
     void set_safe_area(bool on);
+
+    // Start screen (empty project): "import", "open", "sample", "recent:<path>".
+    sigc::signal<void(std::string)> signal_start;
+    void set_recent(const std::vector<std::string> &paths);
+    void set_busy(const std::string &text);  // "" = not busy
+    // Arrow keys nudge the selected picture when the preview has focus.
+    bool picture_focused() const { return handles_.has_focus(); }
+    bool nudge(int dx, int dy);
 
     sigc::signal<void()> signal_fullscreen;
     sigc::signal<void()> signal_edit_text;  // double-click a text clip
@@ -60,6 +71,8 @@ private:
     bool on_motion(GdkEventMotion *e);
     bool on_release(GdkEventButton *e);
     bool on_meter_draw(const Cairo::RefPtr<Cairo::Context> &cr);
+    void update_start();
+    void edit_text_in_place(int clip);
 
     Editor &editor_;
     std::unique_ptr<lve::PreviewEngine> engine_;
@@ -71,16 +84,32 @@ private:
     Gtk::Box picture_row_{Gtk::ORIENTATION_HORIZONTAL};
     Gtk::Box bar_{Gtk::ORIENTATION_HORIZONTAL, 4};
     Gtk::Label time_;
+    Gtk::Label duration_;
     Gtk::Button *start_ = nullptr, *back_ = nullptr, *play_ = nullptr, *fwd_ = nullptr, *end_ = nullptr,
                 *full_ = nullptr;
-    Gtk::ComboBoxText quality_;
+    Segmented quality_;
+    // Start screen and busy note, over the picture.
+    Gtk::Box start_screen_{Gtk::ORIENTATION_VERTICAL, 10};
+    Gtk::Box recent_box_{Gtk::ORIENTATION_HORIZONTAL, 4};
+    Gtk::Box busy_{Gtk::ORIENTATION_HORIZONTAL, 10};
+    Gtk::Spinner busy_spin_;
+    Gtk::Label busy_label_;
+    bool is_busy_ = false;
+    // In-place title editing.
+    Gtk::Popover text_pop_;
+    Gtk::TextView text_edit_;
+    int text_clip_ = 0;
+    // Before / After divider (0..1 of the picture width).
+    double split_ = 0.5;
+    bool split_drag_ = false;
+    bool guide_x_ = false, guide_y_ = false;
     Gtk::Scale volume_{Gtk::ORIENTATION_HORIZONTAL};
     Gtk::Label speed_;
     sigc::connection tick_;
 
     std::map<std::string, std::pair<int, int>> image_sizes_;
     bool compare_ = false;
-    bool safe_area_ = true;
+    bool safe_area_ = false;
 
     // On-picture drag.
     int drag_clip_ = 0;

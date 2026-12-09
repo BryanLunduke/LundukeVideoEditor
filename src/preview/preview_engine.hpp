@@ -65,6 +65,8 @@ public:
     Micros position() const { return position_; }
     // Before / After: left half without the clip effects.
     void set_compare(bool on);
+    // Where Before ends, 0..1 of the width.
+    void set_compare_split(double f);
     // Monitor volume (0..1), not saved in the project.
     void set_monitor_volume(double v) { monitor_volume_ = float(v); }
     float meter(int channel) const { return meters_[channel & 1]; }
@@ -100,6 +102,7 @@ private:
     bool rebuild_ = true;
     double scale_ = 0.5;
     bool compare_ = false;
+    double compare_split_ = 0.5;
     std::function<std::string(const std::string &)> proxy_for_;
     std::atomic<bool> playing_{false};
     std::atomic<double> speed_{1.0};

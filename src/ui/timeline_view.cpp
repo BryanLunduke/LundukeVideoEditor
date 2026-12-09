@@ -3,6 +3,9 @@
 #include "timeline_view.hpp"
 
 #include "../engine/effects.hpp"
+#include "glyphs.hpp"
+#include "theme.hpp"
+#include "bubble_place.hpp"
 #include "ui_util.hpp"
 
 #include <algorithm>
@@ -13,48 +16,46 @@ using namespace lve;
 
 namespace {
 
-constexpr int kRuler = 24;
-constexpr int kHeaderWidth = 178;
+constexpr int kRuler = 28;
+constexpr int kHeaderWidth = 176;
 constexpr int kEdge = 6;  // pixels that grab a clip edge
 constexpr double kSnapPx = 8;
+constexpr int kLabel = 17;  // the name strip on top of a clip
 
 int row_height(TrackKind k) {
     switch (k) {
     case TrackKind::Video:
-        return 58;
+        return 66;
     case TrackKind::Overlay:
-        return 34;
+        return 38;
     case TrackKind::Audio:
-        return 50;
+        return 54;
     }
-    return 50;
+    return 54;
 }
 
-struct Rgb {
-    double r, g, b;
-};
+using theme::Rgb;
+using theme::mix;
 
 Rgb clip_color(const Track &t, const Clip &c, int audio_index) {
     if (c.kind == ClipKind::Text)
-        return {0.88, 0.62, 0.20};
+        return theme::kTitle;
     if (c.kind == ClipKind::Image)
-        return {0.20, 0.55, 0.53};
-    if (t.kind == TrackKind::Audio) {
-        static const Rgb list[] = {{0.27, 0.58, 0.33}, {0.45, 0.33, 0.66}, {0.20, 0.52, 0.60}, {0.62, 0.45, 0.22}};
-        return list[audio_index % 4];
-    }
-    return {0.24, 0.43, 0.65};
+        return theme::kPicture;
+    if (t.kind == TrackKind::Audio)
+        return theme::audio_color(audio_index);
+    return theme::kVideo;
+}
+
+Rgb track_color(TrackKind k, int audio_index) {
+    return k == TrackKind::Audio ? theme::audio_color(audio_index) : k == TrackKind::Overlay ? theme::kTitle : theme::kVideo;
 }
 
 void rounded_rect(const Cairo::RefPtr<Cairo::Context> &cr, double x, double y, double w, double h, double r) {
-    r = std::min({r, w / 2, h / 2});
-    cr->begin_new_sub_path();
-    cr->arc(x + w - r, y + r, r, -M_PI / 2, 0);
-    cr->arc(x + w - r, y + h - r, r, 0, M_PI / 2);
-    cr->arc(x + r, y + h - r, r, M_PI / 2, M_PI);
-    cr->arc(x + r, y + r, r, M_PI, 3 * M_PI / 2);
-    cr->close_path();
+    theme::rounded_rect(cr, x, y, w, h, r);
 }
+
+double ease_out(double t) { return 1 - std::pow(1 - std::clamp(t, 0.0, 1.0), 3); }
 
 std::string tick_label(double secs) {
     char buf[32];
@@ -118,12 +119,50 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
     pack_start(vscroll_, Gtk::PACK_EXPAND_WIDGET);
     pack_start(hbar_, Gtk::PACK_SHRINK);
 
+    // Pinch to zoom around the middle of the pinch.
+    pinch_ = Gtk::GestureZoom::create(canvas_);
+    pinch_->signal_begin().connect([this](GdkEventSequence *) { pinch_base_ = pps_; });
+    pinch_->signal_scale_changed().connect([this](double scale) {
+        double cx = 0, cy = 0;
+        if (!pinch_->get_bounding_box_center(cx, cy))
+            cx = canvas_.get_allocated_width() / 2.0;
+        set_zoom(pinch_base_ * scale, double(time_at(cx)) / kSecond, false);
+    });
+
+    // Rename a marker: click its flag.
+    marker_entry_.set_width_chars(18);
+    marker_entry_.set_margin_start(6);
+    marker_entry_.set_margin_end(6);
+    marker_entry_.set_margin_top(6);
+    marker_entry_.set_margin_bottom(6);
+    marker_pop_.add(marker_entry_);
+    marker_pop_.set_relative_to(canvas_);
+    marker_entry_.show();
+    marker_entry_.signal_activate().connect([this] { marker_pop_.popdown(); });
+    marker_pop_.signal_closed().connect([this] {
+        const int i = marker_index_;
+        marker_index_ = -1;
+        const std::string name = marker_entry_.get_text();
+        if (i < 0 || name.empty())
+            return;
+        editor_.edit("Rename marker", [i, name](Project &p) {
+            if (i >= int(p.markers.size()) || p.markers[i].name == name)
+                return false;
+            p.markers[i].name = name;
+            return true;
+        });
+    });
+
     changed_conn_ = editor_.signal_changed.connect([this] { refresh(); });
-    selection_conn_ = editor_.signal_selection.connect([this] { canvas_.queue_draw(); });
+    selection_conn_ = editor_.signal_selection.connect([this] {
+        if (editor_.selected() && theme::animations())
+            start_tick(sel_tick_, sel_t0_, 140);
+        canvas_.queue_draw();
+    });
     playhead_conn_ = editor_.signal_playhead.connect([this](bool from_preview) {
         if (from_preview)
             ensure_visible(editor_.playhead());
-        time_label_.set_text("  " + format_time(editor_.playhead(), editor_.project.fps()));
+        time_label_.set_text(format_time(editor_.playhead(), editor_.project.fps()));
         canvas_.queue_draw();
     });
     media_conn_ = editor_.signal_media.connect([this] {
@@ -135,10 +174,37 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
 }
 
 TimelineView::~TimelineView() {
+    if (zoom_tick_)
+        canvas_.remove_tick_callback(zoom_tick_);
+    if (settle_tick_)
+        canvas_.remove_tick_callback(settle_tick_);
+    if (sel_tick_)
+        canvas_.remove_tick_callback(sel_tick_);
+    if (glide_tick_)
+        canvas_.remove_tick_callback(glide_tick_);
+    if (thumb_tick_)
+        canvas_.remove_tick_callback(thumb_tick_);
     changed_conn_.disconnect();
     selection_conn_.disconnect();
     playhead_conn_.disconnect();
     media_conn_.disconnect();
+}
+
+// Redraw every frame for MS milliseconds after now (one short animation).
+void TimelineView::start_tick(guint &tick, gint64 &t0, int ms) {
+    t0 = g_get_monotonic_time();
+    if (tick)
+        return;
+    guint *tp = &tick;
+    gint64 *tp0 = &t0;
+    tick = canvas_.add_tick_callback([this, tp, tp0, ms](const Glib::RefPtr<Gdk::FrameClock> &) {
+        canvas_.queue_draw();
+        if (g_get_monotonic_time() - *tp0 > gint64(ms) * 1000 + 20000) {
+            *tp = 0;
+            return false;
+        }
+        return true;
+    });
 }
 
 void TimelineView::set_tool(Tool t) {
@@ -165,11 +231,9 @@ void TimelineView::update_scroll() {
                      view);
 }
 
-void TimelineView::set_zoom(double pps, double anchor) {
+void TimelineView::apply_zoom(double pps, double anchor) {
     pps = std::clamp(pps, 1.0, 600.0);
     const double w = canvas_.get_allocated_width();
-    if (anchor < 0)
-        anchor = double(editor_.playhead()) / kSecond;
     const double anchor_x = (anchor - hadj_->get_value()) * pps_;
     pps_ = pps;
     update_scroll();
@@ -177,6 +241,37 @@ void TimelineView::set_zoom(double pps, double anchor) {
     hadj_->set_value(std::max(0.0, value));
     canvas_.queue_draw();
     signal_zoom_changed.emit(pps_);
+}
+
+void TimelineView::set_zoom(double pps, double anchor, bool animate) {
+    pps = std::clamp(pps, 1.0, 600.0);
+    if (anchor < 0)
+        anchor = double(editor_.playhead()) / kSecond;
+    if (!animate || !theme::animations() || !canvas_.get_mapped()) {
+        if (zoom_tick_) {
+            canvas_.remove_tick_callback(zoom_tick_);
+            zoom_tick_ = 0;
+        }
+        apply_zoom(pps, anchor);
+        return;
+    }
+    // Smooth zoom about the anchor (the pointer for Ctrl+wheel): ~150 ms,
+    // geometric so it feels even at every scale.
+    zoom_from_ = pps_;
+    zoom_to_ = pps;
+    zoom_anchor_ = anchor;
+    zoom_t0_ = g_get_monotonic_time();
+    if (!zoom_tick_)
+        zoom_tick_ = canvas_.add_tick_callback([this](const Glib::RefPtr<Gdk::FrameClock> &) {
+            const double t = (g_get_monotonic_time() - zoom_t0_) / 150000.0;
+            const double e = ease_out(t);
+            apply_zoom(zoom_from_ * std::pow(zoom_to_ / zoom_from_, e), zoom_anchor_);
+            if (t >= 1) {
+                zoom_tick_ = 0;
+                return false;
+            }
+            return true;
+        });
 }
 
 void TimelineView::zoom_to_fit() {
@@ -187,12 +282,11 @@ void TimelineView::zoom_to_fit() {
     }
     fit_pending_ = false;
     const double d = std::max(1.0, double(editor_.project.duration()) / kSecond);
-    const double w = std::max(200, canvas_.get_allocated_width() - 20);
-    pps_ = std::clamp(w / d, 1.0, 600.0);
-    update_scroll();
+    const double w = std::max(200, canvas_.get_allocated_width() - 24);
+    const double target = std::clamp(w / d, 1.0, 600.0);
+    // Animated: the view eases to the whole project from the left edge.
     hadj_->set_value(0);
-    canvas_.queue_draw();
-    signal_zoom_changed.emit(pps_);
+    set_zoom(target, 0, true);
 }
 
 void TimelineView::ensure_visible(Micros t) {
@@ -277,7 +371,9 @@ void TimelineView::rebuild_headers() {
         const Track *t = editor_.project.track(r.track);
         if (!t)
             continue;
-        auto row = std::make_unique<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 2);
+        // A rounded header card: colour spine, bold name, flat icon toggles,
+        // a slim volume for sound tracks. Title tracks are one slim line.
+        auto row = std::make_unique<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 0);
         row->set_size_request(kHeaderWidth, r.h);
         row->get_style_context()->add_class("lve-track-header");
         row->get_style_context()->add_class(t->kind == TrackKind::Audio     ? "audio"
@@ -285,8 +381,6 @@ void TimelineView::rebuild_headers() {
                                                                             : "video");
         HeaderWidgets hw;
         hw.track = t->id;
-        auto *bar = Gtk::manage(new Gtk::DrawingArea());
-        bar->set_size_request(4, -1);
         const TrackKind kind = t->kind;
         const int index = [&] {
             int i = 0;
@@ -297,49 +391,45 @@ void TimelineView::rebuild_headers() {
             }
             return i;
         }();
-        bar->signal_draw().connect([kind, index](const Cairo::RefPtr<Cairo::Context> &cr) {
-            Track tt;
-            tt.kind = kind;
-            Clip cc;
-            cc.kind = kind == TrackKind::Overlay ? ClipKind::Text : ClipKind::Media;
-            const Rgb c = clip_color(tt, cc, index);
+        auto *spine = Gtk::manage(new Gtk::DrawingArea());
+        spine->set_size_request(4, -1);
+        spine->set_margin_top(3);
+        spine->set_margin_bottom(3);
+        spine->set_margin_start(6);
+        spine->signal_draw().connect([kind, index, spine](const Cairo::RefPtr<Cairo::Context> &cr) {
+            const Rgb c = track_color(kind, index);
+            theme::rounded_rect(cr, 0, 0, spine->get_allocated_width(), spine->get_allocated_height(), 2);
             cr->set_source_rgb(c.r, c.g, c.b);
-            cr->paint();
+            cr->fill();
             return true;
         });
-        row->pack_start(*bar, Gtk::PACK_SHRINK);
+        row->pack_start(*spine, Gtk::PACK_SHRINK);
+        const bool slim = t->kind == TrackKind::Overlay;
+        auto *inner = Gtk::manage(new Gtk::Box(slim ? Gtk::ORIENTATION_HORIZONTAL : Gtk::ORIENTATION_VERTICAL, 2));
+        inner->set_margin_start(8);
+        inner->set_margin_end(8);
+        inner->set_valign(Gtk::ALIGN_CENTER);
         hw.title = Gtk::manage(new Gtk::Label());
         hw.title->set_xalign(0);
         hw.title->set_ellipsize(Pango::ELLIPSIZE_END);
-        hw.title->set_width_chars(8);
-        hw.title->set_max_width_chars(10);
-        row->pack_start(*hw.title, Gtk::PACK_EXPAND_WIDGET, 4);
+        hw.title->set_max_width_chars(12);
+        hw.title->get_style_context()->add_class("track-name");
+        inner->pack_start(*hw.title, slim ? Gtk::PACK_EXPAND_WIDGET : Gtk::PACK_SHRINK);
+        auto *buttons = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 3));
+        inner->pack_start(*buttons, Gtk::PACK_SHRINK);
+        row->pack_start(*inner, Gtk::PACK_EXPAND_WIDGET);
         const int tid = t->id;
-        auto toggle = [&](const char *icon, const char *fallback, const char *tip) {
-            auto *b = Gtk::manage(new Gtk::ToggleButton());
-            set_button_icon(*b, icon, fallback);
-            b->set_tooltip_text(tip);
-            b->set_relief(Gtk::RELIEF_NORMAL);
+        auto toggle = [&](const char *g, const char *tip) {
+            auto *b = glyph::toggle(g, tip, "", "lve-track-button");
             b->set_valign(Gtk::ALIGN_CENTER);
-            b->set_focus_on_click(false);
-            b->get_style_context()->add_class("lve-track-button");
+            buttons->pack_start(*b, Gtk::PACK_SHRINK);
             return b;
         };
         if (t->kind == TrackKind::Audio) {
-            hw.mute = toggle("", "M", "Mute this track");
-            hw.solo = toggle("", "S", "Solo: hear only the soloed tracks");
-            hw.volume = Gtk::manage(new Gtk::Scale(Gtk::ORIENTATION_HORIZONTAL));
-            hw.volume->set_range(0, 2);
-            hw.volume->set_increments(0.05, 0.1);
-            hw.volume->set_draw_value(false);
-            hw.volume->set_size_request(44, -1);
-            hw.volume->set_valign(Gtk::ALIGN_CENTER);
-            hw.volume->set_tooltip_text("Track volume");
-            hw.volume->add_mark(1.0, Gtk::POS_BOTTOM, "");
-            row->pack_start(*hw.volume, Gtk::PACK_SHRINK);
-            row->pack_start(*hw.mute, Gtk::PACK_SHRINK);
-            row->pack_start(*hw.solo, Gtk::PACK_SHRINK);
+            hw.mute = toggle("speaker", "Mute this track");
+            hw.solo = toggle("solo", "Solo: hear only the soloed tracks");
             hw.mute->signal_toggled().connect([this, tid, b = hw.mute] {
+                glyph::set_button_glyph(*b, b->get_active() ? "mute" : "speaker");
                 if (syncing_)
                     return;
                 editor_.edit(b->get_active() ? "Mute track" : "Unmute track", [&](Project &p) {
@@ -355,6 +445,38 @@ void TimelineView::rebuild_headers() {
                     return true;
                 });
             });
+        } else {
+            hw.eye = toggle("eye", "Show or hide this track");
+            hw.eye->signal_toggled().connect([this, tid, b = hw.eye] {
+                glyph::set_button_glyph(*b, b->get_active() ? "eye" : "eyeoff");
+                if (syncing_)
+                    return;
+                editor_.edit(b->get_active() ? "Show track" : "Hide track", [&](Project &p) {
+                    p.track(tid)->hidden = !b->get_active();
+                    return true;
+                });
+            });
+        }
+        hw.lock = toggle("unlock", "Lock: no edits on this track");
+        hw.lock->signal_toggled().connect([this, tid, b = hw.lock] {
+            glyph::set_button_glyph(*b, b->get_active() ? "lock" : "unlock");
+            if (syncing_)
+                return;
+            editor_.edit(b->get_active() ? "Lock track" : "Unlock track", [&](Project &p) {
+                p.track(tid)->locked = b->get_active();
+                return true;
+            });
+        });
+        if (t->kind == TrackKind::Audio) {
+            hw.volume = Gtk::manage(new Gtk::Scale(Gtk::ORIENTATION_HORIZONTAL));
+            hw.volume->set_range(0, 2);
+            hw.volume->set_increments(0.05, 0.1);
+            hw.volume->set_draw_value(false);
+            hw.volume->set_size_request(54, -1);
+            hw.volume->set_valign(Gtk::ALIGN_CENTER);
+            hw.volume->set_tooltip_text("Track volume");
+            hw.volume->get_style_context()->add_class("slim");
+            buttons->pack_start(*hw.volume, Gtk::PACK_EXPAND_WIDGET);
             hw.volume->signal_button_press_event().connect(
                 [this](GdkEventButton *) {
                     editor_.begin_drag("Track volume");
@@ -362,8 +484,12 @@ void TimelineView::rebuild_headers() {
                 },
                 false);
             hw.volume->signal_button_release_event().connect(
-                [this](GdkEventButton *) {
+                [this, tid, s = hw.volume](GdkEventButton *) {
+                    const bool cancelled = editor_.drag_cancelled();
                     editor_.end_drag();
+                    if (cancelled)
+                        if (const Track *t = editor_.project.track(tid))
+                            s->set_value(t->volume);
                     return false;
                 },
                 false);
@@ -377,30 +503,10 @@ void TimelineView::rebuild_headers() {
                 });
                 char tip[64];
                 std::snprintf(tip, sizeof tip, "Track volume %.0f %%", v * 100);
+                s->set_tooltip_text(tip);
                 signal_hint.emit(tip);
             });
-        } else {
-            hw.eye = toggle("view-reveal-symbolic", "\u25c9", "Show or hide this track");
-            row->pack_start(*hw.eye, Gtk::PACK_SHRINK);
-            hw.eye->signal_toggled().connect([this, tid, b = hw.eye] {
-                if (syncing_)
-                    return;
-                editor_.edit(b->get_active() ? "Show track" : "Hide track", [&](Project &p) {
-                    p.track(tid)->hidden = !b->get_active();
-                    return true;
-                });
-            });
         }
-        hw.lock = toggle("changes-prevent-symbolic", "L", "Lock: no edits on this track");
-        row->pack_start(*hw.lock, Gtk::PACK_SHRINK);
-        hw.lock->signal_toggled().connect([this, tid, b = hw.lock] {
-            if (syncing_)
-                return;
-            editor_.edit(b->get_active() ? "Lock track" : "Unlock track", [&](Project &p) {
-                p.track(tid)->locked = b->get_active();
-                return true;
-            });
-        });
         headers_.pack_start(*row, Gtk::PACK_SHRINK);
         header_widgets_.push_back(hw);
         header_owned_.push_back(std::move(row));
@@ -414,19 +520,23 @@ void TimelineView::sync_headers() {
         const Track *t = editor_.project.track(hw.track);
         if (!t)
             continue;
-        const Row *r = row_of(t->id);
-        const std::string name = Glib::Markup::escape_text(t->name);
-        hw.title->set_markup("<b>" + (r ? r->short_name : std::string()) + "</b> <small>" + name + "</small>");
-        hw.title->set_tooltip_text(t->name);
-        if (hw.eye)
+        hw.title->set_text(t->name);
+        hw.title->set_tooltip_text(t->name + " (" + (row_of(t->id) ? row_of(t->id)->short_name : std::string()) + ")");
+        if (hw.eye) {
             hw.eye->set_active(!t->hidden);
-        if (hw.lock)
+            glyph::set_button_glyph(*hw.eye, t->hidden ? "eyeoff" : "eye");
+        }
+        if (hw.lock) {
             hw.lock->set_active(t->locked);
-        if (hw.mute)
+            glyph::set_button_glyph(*hw.lock, t->locked ? "lock" : "unlock");
+        }
+        if (hw.mute) {
             hw.mute->set_active(t->muted);
+            glyph::set_button_glyph(*hw.mute, t->muted ? "mute" : "speaker");
+        }
         if (hw.solo)
             hw.solo->set_active(t->solo);
-        if (hw.volume && !editor_.dragging())
+        if (hw.volume && !editor_.dragging() && !editor_.drag_cancelled())
             hw.volume->set_value(t->volume);
     }
     syncing_ = false;
@@ -498,7 +608,20 @@ Glib::RefPtr<Gdk::Pixbuf> TimelineView::thumbs_for(const std::string &path, Thum
     }
     thumbs_[path] = {pb, strip};
     info = strip;
+    if (pb && !thumb_ready_.count(path)) {
+        thumb_ready_[path] = theme::animations() ? g_get_monotonic_time() : 0;
+        if (theme::animations())
+            start_tick(thumb_tick_, thumb_t0_, 180);
+    }
     return pb;
+}
+
+// Filmstrips fade in over about 180 ms the first time they are ready.
+double TimelineView::thumb_alpha(const std::string &path) const {
+    auto it = thumb_ready_.find(path);
+    if (it == thumb_ready_.end() || it->second == 0)
+        return 1.0;
+    return std::clamp((g_get_monotonic_time() - it->second) / 180000.0, 0.0, 1.0);
 }
 
 // ---------------------------------------------------------------- drawing
@@ -507,10 +630,11 @@ bool TimelineView::on_draw_canvas(const Cairo::RefPtr<Cairo::Context> &cr) {
     const int w = canvas_.get_allocated_width();
     const int h = canvas_.get_allocated_height();
     const Project &p = editor_.project;
-    cr->set_source_rgb(0.20, 0.22, 0.25);
+    const Rgb bg = theme::kTimelineBg;
+    cr->set_source_rgb(bg.r, bg.g, bg.b);
     cr->paint();
 
-    // Track backgrounds.
+    // Lanes.
     int audio_index = 0;
     std::map<int, int> audio_of;
     for (const auto &t : p.tracks)
@@ -519,17 +643,15 @@ bool TimelineView::on_draw_canvas(const Cairo::RefPtr<Cairo::Context> &cr) {
     for (std::size_t i = 0; i < rows_.size(); ++i) {
         const Row &r = rows_[i];
         const Track *t = p.track(r.track);
-        cr->set_source_rgb(i % 2 ? 0.235 : 0.215, i % 2 ? 0.255 : 0.235, i % 2 ? 0.285 : 0.265);
-        cr->rectangle(0, r.y, w, r.h);
-        cr->fill();
-        cr->set_source_rgb(0.15, 0.16, 0.18);
-        cr->rectangle(0, r.y + r.h - 1, w, 1);
+        const Rgb lane = mix(bg, {1, 1, 1}, i % 2 ? 0.025 : 0.045);
+        cr->set_source_rgb(lane.r, lane.g, lane.b);
+        cr->rectangle(0, r.y, w, r.h - 2);
         cr->fill();
         if (t && t->locked) {
             cr->save();
             cr->rectangle(0, r.y, w, r.h);
             cr->clip();
-            cr->set_source_rgba(1, 1, 1, 0.05);
+            cr->set_source_rgba(1, 1, 1, 0.04);
             cr->set_line_width(6);
             for (int x = -r.h; x < w; x += 18) {
                 cr->move_to(x, r.y + r.h);
@@ -540,44 +662,16 @@ bool TimelineView::on_draw_canvas(const Cairo::RefPtr<Cairo::Context> &cr) {
         }
     }
 
-    // Clips.
-    for (const auto &r : rows_) {
-        const Track *t = p.track(r.track);
-        if (!t)
-            continue;
-        cr->save();
-        cr->rectangle(0, r.y, w, r.h);
-        cr->clip();
-        for (const auto &c : t->clips) {
-            if (x_of(c.end()) < -2 || x_of(c.start) > w + 2)
-                continue;
-            draw_clip(cr, *t, c, r, audio_of.count(t->id) ? audio_of[t->id] : 0);
-        }
-        if (t->hidden || (t->kind == TrackKind::Audio && !p.audible(*t))) {
-            cr->set_source_rgba(0.1, 0.1, 0.12, 0.55);
-            cr->rectangle(0, r.y, w, r.h);
-            cr->fill();
-        }
-        cr->restore();
-    }
+    const bool empty = p.duration() == 0;
+    if (empty)
+        draw_empty(cr, w, h);
 
-    // Drop preview.
-    if (drop_time_ >= 0) {
-        const Row *r = row_of(drop_track_);
-        const double x = x_of(drop_time_);
-        cr->set_source_rgba(1, 1, 1, 0.8);
-        cr->set_line_width(2);
-        cr->move_to(x, r ? r->y : kRuler);
-        cr->line_to(x, r ? r->y + r->h : h);
-        cr->stroke();
-    }
-
-    // Markers.
+    // Markers: dashed amber lines (the flags are in the ruler).
     for (const auto &m : p.markers) {
         const double x = std::floor(x_of(m.time)) + 0.5;
         if (x < -10 || x > w + 10)
             continue;
-        cr->set_source_rgba(0.98, 0.78, 0.18, 0.45);
+        cr->set_source_rgba(theme::kMarker.r, theme::kMarker.g, theme::kMarker.b, 0.35);
         cr->set_line_width(1);
         std::vector<double> dash = {3, 3};
         cr->set_dash(dash, 0);
@@ -587,48 +681,157 @@ bool TimelineView::on_draw_canvas(const Cairo::RefPtr<Cairo::Context> &cr) {
         cr->unset_dash();
     }
 
+    // Ghost of where a dragged clip started.
+    if (drag_ == Drag::Move && drag_started_ && drag_orig_start_ >= 0) {
+        if (const Clip *c = p.clip(drag_clip_))
+            if (const Row *r = row_of(drag_orig_track_)) {
+                const double gx = x_of(drag_orig_start_), gw = std::max(2.0, c->duration() / double(kSecond) * pps_ - 1.5);
+                rounded_rect(cr, gx + 0.5, r->y + 2.5, gw, r->h - 7, 5);
+                cr->set_source_rgba(1, 1, 1, 0.05);
+                cr->fill_preserve();
+                std::vector<double> dash = {4, 3};
+                cr->set_dash(dash, 0);
+                cr->set_source_rgba(1, 1, 1, 0.35);
+                cr->set_line_width(1);
+                cr->stroke();
+                cr->unset_dash();
+            }
+    }
+
+    // Clips.
+    for (const auto &r : rows_) {
+        const Track *t = p.track(r.track);
+        if (!t)
+            continue;
+        cr->save();
+        cr->rectangle(0, r.y - 4, w, r.h + 6);
+        cr->clip();
+        for (const auto &c : t->clips) {
+            if (x_of(c.end()) < -8 || x_of(c.start) > w + 8)
+                continue;
+            draw_clip(cr, *t, c, r, audio_of.count(t->id) ? audio_of[t->id] : 0);
+        }
+        if (t->hidden || (t->kind == TrackKind::Audio && !p.audible(*t))) {
+            cr->set_source_rgba(bg.r, bg.g, bg.b, 0.6);
+            cr->rectangle(0, r.y, w, r.h);
+            cr->fill();
+        }
+        cr->restore();
+    }
+
+    // Drop preview.
+    if (drop_time_ >= 0) {
+        const Row *r = row_of(drop_track_);
+        const double x = std::floor(x_of(drop_time_)) + 0.5;
+        const auto a = theme::kAccentHi;
+        cr->set_source_rgba(a.r, a.g, a.b, 0.9);
+        cr->set_line_width(2);
+        cr->move_to(x, r ? r->y : kRuler);
+        cr->line_to(x, r ? r->y + r->h : h);
+        cr->stroke();
+        theme::pill(cr, canvas_, x + 6, (r ? r->y : kRuler) + 4, "Drop at " + format_time(drop_time_, p.fps()), a, 8);
+    }
+
     draw_ruler(cr, w);
 
-    // Snap guide.
+    // Snap guide: neon line with a soft glow and a pill.
     if (snap_guide_ >= 0) {
         const double x = std::floor(x_of(snap_guide_)) + 0.5;
-        cr->set_source_rgb(0.85, 0.35, 0.95);
-        cr->set_line_width(1);
-        std::vector<double> dash = {4, 3};
-        cr->set_dash(dash, 0);
+        const auto a = theme::kAccentHi;
+        for (auto [lw, al] : {std::pair<double, double>{10, 0.06}, {6, 0.10}}) {
+            cr->set_source_rgba(a.r, a.g, a.b, al);
+            cr->set_line_width(lw);
+            cr->move_to(x, kRuler);
+            cr->line_to(x, h);
+            cr->stroke();
+        }
+        cr->set_source_rgb(a.r, a.g, a.b);
+        cr->set_line_width(1.5);
         cr->move_to(x, kRuler);
         cr->line_to(x, h);
         cr->stroke();
-        cr->unset_dash();
-        if (!snap_label_.empty()) {
-            auto layout = canvas_.create_pango_layout(snap_label_);
-            Pango::FontDescription fd("Sans Bold 8");
-            layout->set_font_description(fd);
-            int tw, th;
-            layout->get_pixel_size(tw, th);
-            rounded_rect(cr, x + 4, kRuler + 3, tw + 10, th + 4, 3);
-            cr->set_source_rgba(0.12, 0.12, 0.14, 0.92);
-            cr->fill();
-            cr->set_source_rgb(1, 1, 1);
-            cr->move_to(x + 9, kRuler + 5);
-            layout->show_in_cairo_context(cr);
-        }
+        if (!snap_label_.empty())
+            theme::pill(cr, canvas_, x + 8, kRuler + 4, snap_label_, a, 8.5);
+    }
+    // Start / length bubble beside a dragged clip.
+    if (!drag_bubble_.empty() && drag_started_) {
+        if (const Clip *c = p.clip(drag_clip_))
+            if (const Track *t = p.track_of(drag_clip_))
+                if (const Row *r = row_of(t->id)) {
+                    const double bx = drag_ == Drag::TrimIn ? x_of(c->start) - 150 : x_of(c->end()) + 8;
+                    theme::pill(cr, canvas_, std::max(4.0, bx), r->y + r->h / 2.0 - 10, drag_bubble_,
+                                {0.9, 0.92, 0.95}, 8, false);
+                }
     }
 
-    // Playhead.
-    const double px = std::floor(x_of(editor_.playhead())) + 0.5;
-    cr->set_source_rgb(0.92, 0.26, 0.21);
-    cr->set_line_width(1.5);
-    cr->move_to(px, kRuler - 6);
+    // Playhead: coral line with a glow, timecode bubble in the ruler.
+    double ph_x = x_of(editor_.playhead());
+    if (glide_tick_ && glide_from_ >= 0) {
+        // Glide from where the playhead was to the clicked spot.
+        const double t = ease_out((g_get_monotonic_time() - glide_t0_) / 150000.0);
+        const double from = x_of(Micros(glide_from_ * kSecond));
+        ph_x = from + (ph_x - from) * t;
+    }
+    const double px = std::floor(ph_x) + 0.5;
+    const Rgb ph = theme::kPlayhead;
+    cr->set_source_rgba(ph.r, ph.g, ph.b, 0.22);
+    cr->set_line_width(5);
+    cr->move_to(px, kRuler);
     cr->line_to(px, h);
     cr->stroke();
-    cr->move_to(px - 6, 2);
-    cr->line_to(px + 6, 2);
-    cr->line_to(px + 6, kRuler - 10);
-    cr->line_to(px, kRuler - 4);
-    cr->line_to(px - 6, kRuler - 10);
-    cr->close_path();
-    cr->fill();
+    cr->set_source_rgb(ph.r, ph.g, ph.b);
+    cr->set_line_width(1.5);
+    cr->move_to(px, 4);
+    cr->line_to(px, h);
+    cr->stroke();
+    {
+        const std::string tc = format_time(editor_.playhead(), p.fps());
+        auto layout = canvas_.create_pango_layout(tc);
+        Pango::FontDescription fd("Monospace Bold 8");
+        layout->set_font_description(fd);
+        int tw, th;
+        layout->get_pixel_size(tw, th);
+        const double bw = tw + 12;
+        // Never cover a marker flag: sit beside the line, or under the ruler.
+        std::vector<ui::Span> flags;
+        for (const auto &f : marker_flags_)
+            flags.push_back({f.first, f.first + f.second});
+        const ui::BubblePlace bp = ui::place_playhead_bubble(px, bw, flags, canvas_.get_allocated_width());
+        const double bl = std::round(bp.left);
+        double top = 2;
+        if (bp.side == ui::BubbleSide::Below)
+            top = kRuler + 3;
+        rounded_rect(cr, bl, top, bw, 17, 4);
+        cr->set_source_rgb(ph.r, ph.g, ph.b);
+        cr->fill();
+        switch (bp.side) {
+        case ui::BubbleSide::Centre:
+            cr->move_to(px - 5, 18);
+            cr->line_to(px + 5, 18);
+            cr->line_to(px, 24);
+            break;
+        case ui::BubbleSide::Right:  // pointer on the left edge, toward the line
+            cr->move_to(bl + 1, top + 4);
+            cr->line_to(bl + 1, top + 13);
+            cr->line_to(bl - 5, top + 8.5);
+            break;
+        case ui::BubbleSide::Left:  // pointer on the right edge
+            cr->move_to(bl + bw - 1, top + 4);
+            cr->line_to(bl + bw - 1, top + 13);
+            cr->line_to(bl + bw + 5, top + 8.5);
+            break;
+        case ui::BubbleSide::Below:  // pointer on top, up to the ruler
+            cr->move_to(px - 5, top + 1);
+            cr->line_to(px + 5, top + 1);
+            cr->line_to(px, top - 5);
+            break;
+        }
+        cr->close_path();
+        cr->fill();
+        cr->set_source_rgb(1, 1, 1);
+        cr->move_to(std::round(bl + (bw - tw) / 2.0), top + (17 - th) / 2.0);
+        layout->show_in_cairo_context(cr);
+    }
 
     // Razor hint.
     if (tool_ == Tool::Razor && hover_clip_) {
@@ -637,24 +840,52 @@ bool TimelineView::on_draw_canvas(const Cairo::RefPtr<Cairo::Context> &cr) {
             if (const Row *r = row_of(t->id)) {
                 cr->set_source_rgb(1, 1, 1);
                 cr->set_line_width(1);
+                std::vector<double> dash = {3, 2};
+                cr->set_dash(dash, 0);
                 cr->move_to(x, r->y);
                 cr->line_to(x, r->y + r->h);
                 cr->stroke();
+                cr->unset_dash();
             }
     }
     return true;
 }
 
+void TimelineView::draw_empty(const Cairo::RefPtr<Cairo::Context> &cr, int w, int h) {
+    // A dashed drop zone with a short hint.
+    const double x0 = 14, y0 = kRuler + 10, bw = w - 28, bh = std::max(80.0, std::min(double(h), rows_.empty() ? 200.0 : double(rows_.back().y + rows_.back().h)) - y0 - 8);
+    const auto a = theme::kAccentHi;
+    rounded_rect(cr, x0, y0, bw, bh, 10);
+    cr->set_source_rgba(a.r, a.g, a.b, 0.05);
+    cr->fill_preserve();
+    std::vector<double> dash = {7, 6};
+    cr->set_dash(dash, 0);
+    cr->set_source_rgba(a.r, a.g, a.b, 0.5);
+    cr->set_line_width(1.5);
+    cr->stroke();
+    cr->unset_dash();
+    const double cx = x0 + bw / 2, cy = y0 + bh / 2;
+    cr->save();
+    cr->translate(cx - 16, cy - 46);
+    cr->set_source_rgb(a.r, a.g, a.b);
+    glyph::draw(cr, "import", 32);
+    cr->restore();
+    theme::text(cr, canvas_, cx, cy + 2, "Drop clips here to start your timeline", 12, true, 0.93, 0.95, 0.97, 1, 'c');
+    theme::text(cr, canvas_, cx, cy + 24, "or double-click a clip in the media bin to add it at the playhead", 9, false,
+                0.62, 0.67, 0.73, 1, 'c');
+}
+
 void TimelineView::draw_ruler(const Cairo::RefPtr<Cairo::Context> &cr, int w) {
     const Project &p = editor_.project;
-    cr->set_source_rgb(0.86, 0.87, 0.89);
+    const Rgb rb = mix(theme::kTimelineBg, {0, 0, 0}, 0.25);
+    cr->set_source_rgb(rb.r, rb.g, rb.b);
     cr->rectangle(0, 0, w, kRuler);
     cr->fill();
     // In/out range.
     if (p.in_point >= 0 || p.out_point >= 0) {
         const double a = x_of(std::max<Micros>(0, p.in_point));
         const double b = x_of(p.out_point >= 0 ? p.out_point : p.duration());
-        cr->set_source_rgba(0.24, 0.43, 0.65, 0.35);
+        cr->set_source_rgba(theme::kAccent.r, theme::kAccent.g, theme::kAccent.b, 0.25);
         cr->rectangle(a, 0, std::max(1.0, b - a), kRuler);
         cr->fill();
     }
@@ -667,14 +898,15 @@ void TimelineView::draw_ruler(const Cairo::RefPtr<Cairo::Context> &cr, int w) {
             break;
         }
     const double start = std::floor(hadj_->get_value() / step) * step;
-    Pango::FontDescription fd("Sans 8");
+    Pango::FontDescription fd("Monospace 7.5");
     for (double s = start; (s - hadj_->get_value()) * pps_ < w; s += step) {
         const double x = std::floor((s - hadj_->get_value()) * pps_) + 0.5;
-        cr->set_source_rgb(0.35, 0.37, 0.40);
+        cr->set_source_rgba(1, 1, 1, 0.45);
         cr->set_line_width(1);
-        cr->move_to(x, kRuler - 9);
+        cr->move_to(x, kRuler - 10);
         cr->line_to(x, kRuler);
         cr->stroke();
+        cr->set_source_rgba(1, 1, 1, 0.16);
         for (int k = 1; k < 5; ++k) {
             const double xm = std::floor(x + k * step * pps_ / 5) + 0.5;
             cr->move_to(xm, kRuler - 4);
@@ -683,22 +915,35 @@ void TimelineView::draw_ruler(const Cairo::RefPtr<Cairo::Context> &cr, int w) {
         cr->stroke();
         auto layout = canvas_.create_pango_layout(tick_label(s));
         layout->set_font_description(fd);
-        cr->move_to(x + 3, 2);
-        cr->set_source_rgb(0.25, 0.26, 0.28);
+        cr->move_to(x + 4, kRuler - 22);
+        cr->set_source_rgb(0.72, 0.76, 0.82);
         layout->show_in_cairo_context(cr);
     }
-    // Marker flags.
+    // Labelled marker flags (click one to rename it).
+    marker_flags_.clear();
+    Pango::FontDescription mf("Sans Bold 7.5");
     for (const auto &m : p.markers) {
-        const double x = std::floor(x_of(m.time)) + 0.5;
-        cr->set_source_rgb(0.95, 0.70, 0.10);
-        cr->move_to(x, kRuler);
-        cr->line_to(x, kRuler - 12);
-        cr->line_to(x + 8, kRuler - 9);
-        cr->line_to(x, kRuler - 6);
-        cr->close_path();
+        const double x = std::floor(x_of(m.time));
+        auto layout = canvas_.create_pango_layout(m.name);
+        layout->set_font_description(mf);
+        int tw, th;
+        layout->get_pixel_size(tw, th);
+        const double fw = std::min(140, tw + 12);
+        marker_flags_.push_back({x, fw});
+        if (x + fw < 0 || x > w)
+            continue;
+        rounded_rect(cr, x, 3, fw, 14, 3);
+        cr->set_source_rgb(theme::kMarker.r, theme::kMarker.g, theme::kMarker.b);
         cr->fill();
+        cr->rectangle(x, 3, 1.5, kRuler - 3);
+        cr->fill();
+        layout->set_width(int((fw - 10) * PANGO_SCALE));
+        layout->set_ellipsize(Pango::ELLIPSIZE_END);
+        cr->set_source_rgb(0.2, 0.13, 0);
+        cr->move_to(x + 6, 3 + (14 - th) / 2.0);
+        layout->show_in_cairo_context(cr);
     }
-    cr->set_source_rgb(0.6, 0.62, 0.65);
+    cr->set_source_rgba(0, 0, 0, 0.6);
     cr->rectangle(0, kRuler - 1, w, 1);
     cr->fill();
 }
@@ -707,201 +952,328 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
                              int audio_index) {
     const Project &p = editor_.project;
     const double x0 = x_of(c.start), x1 = x_of(c.end());
-    const double y = r.y + 2, h = r.h - 5;
-    const double cw = std::max(2.0, x1 - x0 - 1);
-    const Rgb col = clip_color(t, c, audio_index);
+    const double y = r.y + 2, h = r.h - 7;
+    const double cw = std::max(2.0, x1 - x0 - 1.5);
+    const Rgb base = clip_color(t, c, audio_index);
     const bool sel = editor_.selected() == c.id;
     const Clip *selc = p.clip(editor_.selected());
     const bool partner = selc && selc->link == c.id;
     const bool offline = !c.path.empty() && !p.media_item(c.path) && !Glib::file_test(c.path, Glib::FILE_TEST_EXISTS);
+    const bool text = c.kind == ClipKind::Text;
+    const bool audio = t.kind == TrackKind::Audio;
+    const double canvas_w = canvas_.get_allocated_width();
+    // Overlay pictures (picture-in-picture, logos) on upper tracks.
+    const bool overlay_pic = !text && !audio && (t.kind == TrackKind::Overlay || !c.fit);
 
+    // Soft drop shadow.
+    rounded_rect(cr, x0 + 0.5, y + 1.5, cw - 1, h - 1, 5);
+    cr->set_source_rgba(0, 0, 0, 0.35);
+    cr->fill();
     cr->save();
-    rounded_rect(cr, x0 + 0.5, y, cw, h, 3);
+    rounded_rect(cr, x0, y, cw, h, 5);
     cr->clip_preserve();
-    cr->set_source_rgb(col.r * 0.75, col.g * 0.75, col.b * 0.75);
+    auto grad = Cairo::LinearGradient::create(0, y, 0, y + h);
+    const Rgb top = mix(base, {1, 1, 1}, 0.10), bot = mix(base, {0, 0, 0}, 0.22);
+    grad->add_color_stop_rgb(0, top.r, top.g, top.b);
+    grad->add_color_stop_rgb(1, bot.r, bot.g, bot.b);
+    cr->set_source(grad);
     cr->fill();
 
-    const double header = t.kind == TrackKind::Overlay ? h : 14;
-    // Thumbnails (video and images).
-    if (t.kind == TrackKind::Video && c.kind != ClipKind::Text && h > 20) {
+    const double hh = text || h < 34 ? 0 : kLabel;  // label strip height
+    // Thumbnails.
+    if (!audio && !text && h > 20) {
         ThumbStrip info;
         auto pb = thumbs_for(c.path, info);
         if (pb && info.count > 0 && info.h > 0) {
-            const double th = h - header;
+            const double th = h - hh - 3;
             const double s = th / info.h;
             const double tw = info.w * s;
-            const double first = std::max(x0, 0.0);
-            const double last = std::min(x1, double(canvas_.get_allocated_width()));
-            // Tiles aligned to the clip start.
-            const double k0 = std::floor((first - x0) / tw);
-            for (double k = k0; x0 + k * tw < last; k += 1) {
-                const double tx = x0 + k * tw;
-                const Micros src = c.kind == ClipKind::Image ? 0 : c.in + Micros((k * tw + tw / 2) / pps_ * kSecond);
-                int idx = info.interval > 0 ? int(src / info.interval) : 0;
-                idx = std::clamp(idx, 0, info.count - 1);
+            if (overlay_pic) {
+                // One thumbnail and a size note.
+                cr->set_source_rgba(0, 0, 0, 0.22);
+                cr->rectangle(x0, y + hh, cw, h - hh);
+                cr->fill();
                 cr->save();
-                cr->rectangle(tx, y + header, tw, th);
+                cr->rectangle(x0 + 6, y + hh + 1.5, tw, th);
                 cr->clip();
-                cr->translate(tx - idx * tw, y + header);
+                cr->translate(x0 + 6, y + hh + 1.5);
                 cr->scale(s, s);
                 Gdk::Cairo::set_source_pixbuf(cr, pb, 0, 0);
-                cr->paint_with_alpha(0.92);
+                cr->paint_with_alpha(thumb_alpha(c.path));
                 cr->restore();
+                if (cw > tw + 60) {
+                    char note[48];
+                    if (c.fit)
+                        std::snprintf(note, sizeof note, "Full frame");
+                    else
+                        std::snprintf(note, sizeof note, "%d %% size", int(std::lround(c.xf.scale * 100)));
+                    theme::text(cr, canvas_, x0 + tw + 14, y + hh + (h - hh) / 2, note, 7.5, false, 1, 1, 1, 0.8, 'l',
+                                cw - tw - 20);
+                }
+            } else {
+                const double first = std::max(x0, 0.0);
+                const double last = std::min(x1, canvas_w);
+                const double k0 = std::max(0.0, std::floor((first - x0 - 1) / (tw + 1)));
+                for (double k = k0; x0 + 1 + k * (tw + 1) < last; k += 1) {
+                    const double tx = x0 + 1 + k * (tw + 1);
+                    const Micros src = c.kind == ClipKind::Image ? 0 : c.in + Micros((k * (tw + 1) + tw / 2) / pps_ * kSecond);
+                    int idx = info.interval > 0 ? int(src / info.interval) : 0;
+                    idx = std::clamp(idx, 0, info.count - 1);
+                    cr->save();
+                    cr->rectangle(tx, y + hh + 1.5, tw, th);
+                    cr->clip();
+                    cr->translate(tx - idx * tw, y + hh + 1.5);
+                    cr->scale(s, s);
+                    Gdk::Cairo::set_source_pixbuf(cr, pb, 0, 0);
+                    cr->paint_with_alpha(thumb_alpha(c.path));
+                    cr->restore();
+                }
+                cr->set_source_rgba(0, 0, 0, 0.10);
+                cr->rectangle(x0, y + hh, cw, h - hh);
+                cr->fill();
             }
+        } else if (h > 24) {
+            // Thumbnails not ready yet: a soft shimmer.
+            const double phase = std::fmod(g_get_monotonic_time() / 1e6, 1.6) / 1.6;
+            auto sh = Cairo::LinearGradient::create(x0 + (phase * 2 - 0.5) * cw, 0, x0 + (phase * 2 - 0.2) * cw, 0);
+            sh->add_color_stop_rgba(0, 1, 1, 1, 0);
+            sh->add_color_stop_rgba(0.5, 1, 1, 1, 0.10);
+            sh->add_color_stop_rgba(1, 1, 1, 1, 0);
+            cr->set_source(sh);
+            cr->rectangle(x0, y + hh, cw, h - hh);
+            cr->fill();
+            Glib::signal_timeout().connect_once([this] { canvas_.queue_draw(); }, 120);
         }
     }
-    // Waveform (audio).
-    if (t.kind == TrackKind::Audio) {
+    // Waveform: tinted, mirrored, rounded bars.
+    if (audio) {
         auto it = peaks_.find(c.path);
         if (it == peaks_.end())
             it = peaks_.emplace(c.path, editor_.analyzer.peaks(c.path)).first;
         const auto &pk = it->second;
-        const double top = y + header, wh = h - header;
-        const double mid = top + wh / 2;
+        const double wtop = y + hh, wh = h - hh;
+        const double mid = wtop + wh / 2 + 0.5;
+        cr->set_source_rgba(0, 0, 0, 0.16);
+        cr->rectangle(x0, wtop, cw, wh);
+        cr->fill();
         if (pk && !pk->empty()) {
             const double first = std::max(x0, 0.0);
-            const double last = std::min(x1, double(canvas_.get_allocated_width()));
+            const double last = std::min(x1, canvas_w);
             const double vol = std::min(1.5, c.volume) * std::pow(10.0, audio_gain_db(c) / 20.0);
-            cr->set_source_rgba(0.88, 0.97, 0.88, 0.85);
-            cr->set_line_width(1);
-            for (double x = std::floor(first); x < last; x += 1) {
+            const Rgb tint = mix(base, {1, 1, 1}, 0.72);
+            cr->set_source_rgba(tint.r, tint.g, tint.b, 0.95);
+            const double amp_max = wh / 2 - 3;
+            const double start = x0 + 2 + std::floor(std::max(0.0, first - x0 - 2) / 3) * 3;
+            for (double x = start; x < last - 1; x += 3) {
                 const Micros a = c.in + Micros((x - x0) / pps_ * kSecond);
-                const Micros b = c.in + Micros((x + 1 - x0) / pps_ * kSecond);
+                const Micros b = c.in + Micros((x + 3 - x0) / pps_ * kSecond);
                 std::size_t ia = std::size_t(std::max<Micros>(0, a) * Analyzer::kPeaksPerSecond / kSecond);
                 std::size_t ib = std::size_t(std::max<Micros>(0, b) * Analyzer::kPeaksPerSecond / kSecond) + 1;
                 ib = std::min(ib, pk->size());
                 int m = 0;
                 for (std::size_t i = ia; i < ib; ++i)
                     m = std::max<int>(m, (*pk)[i]);
-                const double amp = std::min(1.0, m / 255.0 * vol) * (wh / 2 - 1);
-                cr->move_to(x + 0.5, mid - amp);
-                cr->line_to(x + 0.5, mid + amp + 0.5);
+                const double bh = std::max(0.8, std::min(1.0, m / 255.0 * vol) * amp_max);
+                rounded_rect(cr, x, mid - bh, 2, bh * 2, 1);
+                cr->fill();
             }
-            cr->stroke();
         }
         // Volume line: centre of the clip is 100 %, top is 200 %.
-        const double vy = top + wh * (1 - std::clamp(c.volume, 0.0, 2.0) / 2);
-        cr->set_source_rgba(1, 0.85, 0.35, 0.9);
+        const double vy = wtop + wh * (1 - std::clamp(c.volume, 0.0, 2.0) / 2);
+        cr->set_source_rgba(1, 0.85, 0.35, 0.85);
         cr->set_line_width(1.2);
         double fin = 0, fout = 0;
         if (const Effect *f = c.effect("afade")) {
             fin = effect_value(*f, "in") * pps_;
             fout = effect_value(*f, "out") * pps_;
         }
-        cr->move_to(x0, fin > 0 ? top + wh : vy);
+        cr->move_to(x0, fin > 0 ? wtop + wh : vy);
         cr->line_to(x0 + fin, vy);
         cr->line_to(x1 - fout, vy);
-        cr->line_to(x1, fout > 0 ? top + wh : vy);
+        cr->line_to(x1, fout > 0 ? wtop + wh : vy);
         cr->stroke();
     }
-    // Header strip and name.
-    cr->set_source_rgba(col.r, col.g, col.b, t.kind == TrackKind::Overlay ? 1.0 : 0.95);
-    cr->rectangle(x0, y, cw + 1, header);
-    cr->fill();
-    // Crossfade in.
+    // Fade shapes for picture fades.
+    if (!audio)
+        if (const Effect *f = c.effect("fade")) {
+            const double fin = effect_value(*f, "in") * pps_, fout = effect_value(*f, "out") * pps_;
+            cr->set_source_rgba(0, 0, 0, 0.35);
+            if (fin > 1) {
+                cr->move_to(x0, y + hh);
+                cr->line_to(x0 + fin, y + hh);
+                cr->line_to(x0, y + h);
+                cr->close_path();
+                cr->fill();
+            }
+            if (fout > 1) {
+                cr->move_to(x1, y + hh);
+                cr->line_to(x1 - fout, y + hh);
+                cr->line_to(x1, y + h);
+                cr->close_path();
+                cr->fill();
+            }
+        }
+    // Transition in: a light wedge with its kind.
     if (c.transition > 0 && p.previous_adjacent(c.id)) {
         const double tw = c.transition / double(kSecond) * pps_;
-        cr->set_source_rgba(1, 1, 1, 0.22);
-        cr->move_to(x0, y + h);
-        cr->line_to(x0 + tw, y);
-        cr->line_to(x0, y);
+        cr->set_source_rgba(1, 1, 1, 0.20);
+        cr->move_to(x0, y + hh);
+        cr->line_to(x0 + tw, y + hh);
+        cr->line_to(x0, y + h);
         cr->close_path();
         cr->fill();
-        cr->set_source_rgba(1, 1, 1, 0.7);
-        cr->set_line_width(1);
-        cr->move_to(x0, y);
-        cr->line_to(x0 + tw, y + h);
-        cr->move_to(x0, y + h);
-        cr->line_to(x0 + tw, y);
-        cr->stroke();
+        if (tw > 34 && h > 30) {
+            static const char *kShort[] = {"Fade", "Dip", "Dip", "Wipe", "Slide"};
+            const int ti = std::clamp(int(c.transition_type), 0, kTransitionTypes - 1);
+            theme::text(cr, canvas_, x0 + 4, y + h - 9, kShort[ti], 7, true, 1, 1, 1, 0.9, 'l', tw - 6);
+        }
     }
     if (offline) {
         cr->set_source_rgba(0.75, 0.15, 0.15, 0.55);
         cr->rectangle(x0, y, cw + 1, h);
         cr->fill();
     }
-    std::string name = (c.kind == ClipKind::Text ? "T  " : "") + c.name;
+    // Name: label strip on media, the title's own text on text clips.
+    std::string name = c.name;
     if (offline)
         name += "  (media offline)";
-    if (c.xf.opacity < 0.999 && t.kind != TrackKind::Audio) {
+    if (c.xf.opacity < 0.999 && !audio) {
         char op[32];
         std::snprintf(op, sizeof op, "  \u00b7 %d %%", int(std::lround(c.xf.opacity * 100)));
         name += op;
     }
-    if (!c.effects.empty() && t.kind != TrackKind::Audio)
-        name += "  \u2726";
-    auto layout = canvas_.create_pango_layout(name);
-    Pango::FontDescription fd(t.kind == TrackKind::Overlay ? "Sans Bold 8.5" : "Sans Bold 8");
-    layout->set_font_description(fd);
-    layout->set_width(int(std::max(0.0, cw - 22) * PANGO_SCALE));
-    layout->set_ellipsize(Pango::ELLIPSIZE_END);
-    int tw, th;
-    layout->get_pixel_size(tw, th);
-    cr->set_source_rgb(c.kind == ClipKind::Text ? 0.15 : 1, c.kind == ClipKind::Text ? 0.10 : 1,
-                       c.kind == ClipKind::Text ? 0.05 : 1);
-    cr->move_to(std::max(x0, 0.0) + 4, y + (header - th) / 2);
-    layout->show_in_cairo_context(cr);
-    // Linked badge.
-    if (c.link && cw > 30) {
-        cr->set_source_rgb(1, 1, 1);
-        cr->set_line_width(1.3);
-        const double bx = x0 + cw - 12, by = y + 7;
-        cr->begin_new_path();
-        cr->arc(bx - 2.5, by, 3, 0, 2 * M_PI);
-        cr->stroke();
-        cr->begin_new_path();
-        cr->arc(bx + 2.5, by, 3, 0, 2 * M_PI);
-        cr->stroke();
+    const double lx0 = std::max(x0, 0.0);
+    if (hh > 0) {
+        cr->set_source_rgba(0, 0, 0, 0.34);
+        cr->rectangle(x0, y, cw, hh);
+        cr->fill();
+        double lx = lx0 + 7;
+        if (audio && cw > 30) {
+            cr->save();
+            cr->translate(lx - 1, y + 2.5);
+            cr->set_source_rgba(1, 1, 1, 0.85);
+            glyph::draw(cr, audio_index == 1 ? "music" : "speaker", 12);
+            cr->restore();
+            lx += 15;
+        }
+        double right = 8;
+        if (c.link && cw > 40) {
+            cr->save();
+            cr->translate(x0 + cw - 18, y + 2.5);
+            cr->set_source_rgba(1, 1, 1, 0.85);
+            glyph::draw(cr, "link", 13);
+            cr->restore();
+            right += 16;
+        }
+        if (!c.effects.empty() && !audio && cw > 60) {
+            cr->save();
+            cr->translate(x0 + cw - right - 12, y + 3);
+            cr->set_source_rgba(1, 1, 1, 0.85);
+            glyph::draw(cr, "sparkle", 11);
+            cr->restore();
+            right += 14;
+        }
+        const double avail = x0 + cw - right - lx;
+        if (avail > 8)
+            theme::text(cr, canvas_, lx, y + hh / 2 + 0.5, name, 8, true, 1, 1, 1, 0.98, 'l', avail);
+    } else if (text) {
+        // Title clips show their text.
+        std::string line = c.text.text.substr(0, c.text.text.find('\n'));
+        if (line.empty())
+            line = c.name;
+        if (cw > 26) {
+            cr->save();
+            cr->translate(lx0 + 6, y + h / 2 - 7);
+            cr->set_source_rgba(0.2, 0.13, 0, 0.9);
+            glyph::draw(cr, "title", 14);
+            cr->restore();
+            theme::text(cr, canvas_, lx0 + 24, y + h / 2 + 0.5, line, 8.5, true, 0.18, 0.11, 0, 1, 'l',
+                        std::max(4.0, x0 + cw - lx0 - 30));
+        }
+    } else if (cw > 16) {
+        theme::text(cr, canvas_, lx0 + 5, y + h / 2, name, 7.5, true, 1, 1, 1, 0.95, 'l', x0 + cw - lx0 - 8);
     }
     cr->restore();
+    // Rim.
+    rounded_rect(cr, x0 + 0.5, y + 0.5, cw - 1, h - 1, 5);
+    cr->set_line_width(1);
+    cr->set_source_rgba(1, 1, 1, 0.16);
+    cr->stroke();
 
     // Out-of-sync badge for a split pair (J and L cuts).
-    if (!c.link && c.pair && t.kind == TrackKind::Audio) {
+    if (!c.link && c.pair && audio) {
         if (const Clip *v = p.clip(c.pair)) {
             const Micros off = (c.start - c.in) - (v->start - v->in);
             if (std::llabs(off) >= p.frame_time(1)) {
                 char buf[32];
                 std::snprintf(buf, sizeof buf, "%+.1f s", double(off) / kSecond);
-                auto bl = canvas_.create_pango_layout(buf);
-                Pango::FontDescription bfd("Sans Bold 7.5");
-                bl->set_font_description(bfd);
-                int bw, bh;
-                bl->get_pixel_size(bw, bh);
-                const double bx = std::max(x0, 0.0) + 4, by = y + h - bh - 6;
-                rounded_rect(cr, bx, by, bw + 8, bh + 2, 3);
-                cr->set_source_rgb(0.75, 0.18, 0.15);
-                cr->fill();
-                cr->set_source_rgb(1, 1, 1);
-                cr->move_to(bx + 4, by + 1);
-                bl->show_in_cairo_context(cr);
+                theme::pill(cr, canvas_, std::max(x0, 0.0) + 4, y + h - 19, buf, {1.0, 0.62, 0.55}, 7.5);
             }
         }
     }
 
-    // Selection.
-    if (sel || partner) {
-        rounded_rect(cr, x0 + 1, y + 0.5, cw - 1, h - 1, 3);
-        cr->set_source_rgb(0.98, 0.66, 0.15);
-        cr->set_line_width(sel ? 2.2 : 1.4);
-        if (partner) {
-            std::vector<double> dash = {4, 3};
-            cr->set_dash(dash, 0);
+    const auto acc = theme::kAccentHi;
+    // Selection: neon ring with a soft glow and trim handles; the linked
+    // partner gets a dashed outline.
+    if (sel) {
+        // The ring fades in over about 140 ms after a new selection.
+        const double fa = sel_tick_ ? ease_out((g_get_monotonic_time() - sel_t0_) / 140000.0) : 1.0;
+        for (auto [i, a] : {std::pair<double, double>{4, 0.08}, {3, 0.12}, {2, 0.20}}) {
+            rounded_rect(cr, x0 - i + 0.5, y - i + 0.5, cw + 2 * i - 1, h + 2 * i - 1, 5 + i);
+            cr->set_source_rgba(acc.r, acc.g, acc.b, a * fa);
+            cr->set_line_width(1.5);
+            cr->stroke();
         }
+        rounded_rect(cr, x0 + 0.5, y + 0.5, cw - 1, h - 1, 5);
+        cr->set_source_rgba(acc.r, acc.g, acc.b, fa);
+        cr->set_line_width(2);
+        cr->stroke();
+        if (cw > 20)
+            for (double gx : {x0 + 1, x0 + cw - 6}) {
+                rounded_rect(cr, gx, y + h / 2 - 9, 5, 18, 2.5);
+                cr->set_source_rgba(acc.r, acc.g, acc.b, fa);
+                cr->fill();
+                cr->set_source_rgba(0, 0, 0, 0.55);
+                cr->rectangle(gx + 2, y + h / 2 - 4, 1, 8);
+                cr->fill();
+            }
+    } else if (partner) {
+        rounded_rect(cr, x0 + 1, y + 1, cw - 2, h - 2, 4);
+        cr->set_source_rgba(1, 1, 1, 0.75);
+        cr->set_line_width(1.2);
+        std::vector<double> dash = {4, 3};
+        cr->set_dash(dash, 0);
         cr->stroke();
         cr->unset_dash();
-        if (sel && cw > 16) {
-            // Trim handles.
-            cr->set_source_rgb(0.98, 0.66, 0.15);
-            cr->rectangle(x0 + 1, y + h / 2 - 8, 3, 16);
-            cr->rectangle(x0 + cw - 3, y + h / 2 - 8, 3, 16);
-            cr->fill();
-        }
     }
-    if (hover_clip_ == c.id && hover_edge_ != 0 && tool_ == Tool::Select) {
-        cr->set_source_rgba(1, 1, 1, 0.8);
-        const double ex = hover_edge_ < 0 ? x0 + 1 : x0 + cw - 2;
-        cr->rectangle(ex, y, 2, h);
+    // Edge hover glow (trim affordance).
+    if (hover_clip_ == c.id && hover_edge_ != 0 && tool_ == Tool::Select && drag_ == Drag::None) {
+        const double ex = hover_edge_ < 0 ? x0 : x0 + cw - 3;
+        auto g = Cairo::LinearGradient::create(hover_edge_ < 0 ? x0 : x0 + cw, 0, hover_edge_ < 0 ? x0 + 14 : x0 + cw - 14, 0);
+        g->add_color_stop_rgba(0, acc.r, acc.g, acc.b, 0.45);
+        g->add_color_stop_rgba(1, acc.r, acc.g, acc.b, 0);
+        cr->set_source(g);
+        cr->rectangle(hover_edge_ < 0 ? x0 : x0 + cw - 14, y, 14, h);
         cr->fill();
+        cr->set_source_rgb(acc.r, acc.g, acc.b);
+        cr->rectangle(ex, y + 2, 3, h - 4);
+        cr->fill();
+    } else if (hover_clip_ == c.id && !sel && tool_ == Tool::Select && drag_ == Drag::None) {
+        rounded_rect(cr, x0 + 0.5, y + 0.5, cw - 1, h - 1, 5);
+        cr->set_source_rgba(1, 1, 1, 0.45);
+        cr->set_line_width(1.5);
+        cr->stroke();
+    }
+    // Settle ring after a drop.
+    if (settle_clip_ == c.id) {
+        const double t = (g_get_monotonic_time() - settle_t0_) / 180000.0;
+        if (t < 1) {
+            const double grow = 2 + 6 * ease_out(t);
+            rounded_rect(cr, x0 - grow, y - grow, cw + 2 * grow, h + 2 * grow, 5 + grow);
+            cr->set_source_rgba(acc.r, acc.g, acc.b, 0.5 * (1 - t));
+            cr->set_line_width(2);
+            cr->stroke();
+        }
     }
 }
 
@@ -920,7 +1292,16 @@ bool TimelineView::on_press(GdkEventButton *e) {
         return true;
     if (e->y < kRuler) {
         if (e->button == 1) {
+            const int mi = marker_flag_at(e->x, e->y);
+            if (mi >= 0) {
+                rename_marker(std::size_t(mi), e->x);
+                return true;
+            }
             drag_ = Drag::Scrub;
+            if (theme::animations()) {
+                glide_from_ = double(editor_.playhead()) / kSecond;
+                start_tick(glide_tick_, glide_t0_, 150);
+            }
             Micros t = pointer_time_;
             if (snapping && !(e->state & GDK_SHIFT_MASK)) {
                 bool s;
@@ -968,6 +1349,9 @@ bool TimelineView::on_press(GdkEventButton *e) {
     drag_y0_ = int(e->y);
     drag_base_ = editor_.project;
     drag_started_ = false;
+    drag_orig_start_ = c->start;
+    drag_orig_track_ = t->id;
+    drag_bubble_.clear();
     if (edge < 0)
         drag_ = Drag::TrimIn;
     else if (edge > 0)
@@ -977,7 +1361,7 @@ bool TimelineView::on_press(GdkEventButton *e) {
     // Audio volume line.
     if (drag_ == Drag::Move && t->kind == TrackKind::Audio) {
         const Row *r = row_of(t->id);
-        const double top = r->y + 2 + 14, wh = r->h - 5 - 14;
+        const double top = r->y + 2 + kLabel, wh = r->h - 7 - kLabel;
         const double vy = top + wh * (1 - std::clamp(c->volume, 0.0, 2.0) / 2);
         if (std::fabs(e->y - vy) <= 4)
             drag_ = Drag::Volume;
@@ -1025,6 +1409,7 @@ void TimelineView::apply_drag(double x, int y, guint state) {
             ok = tmp.move_to(drag_clip_, tmp.track_of(drag_clip_)->id, start, with);
         std::snprintf(label, sizeof label, "Move to %s", format_time(start, tmp.fps()).c_str());
         signal_hint.emit(label);
+        drag_bubble_ = "Starts " + format_time(start, tmp.fps());
         break;
     }
     case Drag::TrimIn: {
@@ -1044,6 +1429,13 @@ void TimelineView::apply_drag(double x, int y, guint state) {
         std::snprintf(label, sizeof label, "Start %s, length %s", format_time(tmp.clip(drag_clip_)->start, tmp.fps()).c_str(),
                       format_time(tmp.clip(drag_clip_)->duration(), tmp.fps()).c_str());
         signal_hint.emit(label);
+        {
+            const double d = double(tmp.clip(drag_clip_)->start - base->start) / kSecond;
+            char b2[64];
+            std::snprintf(b2, sizeof b2, "%+.1f s \u00b7 length %s", d,
+                          format_time(tmp.clip(drag_clip_)->duration(), tmp.fps()).c_str());
+            drag_bubble_ = b2;
+        }
         break;
     }
     case Drag::TrimOut: {
@@ -1063,26 +1455,37 @@ void TimelineView::apply_drag(double x, int y, guint state) {
         std::snprintf(label, sizeof label, "%sLength %s", rip ? "Ripple trim \u00b7 " : "",
                       format_time(tmp.clip(drag_clip_)->duration(), tmp.fps()).c_str());
         signal_hint.emit(label);
+        {
+            const double d = double(tmp.clip(drag_clip_)->end() - base->end()) / kSecond;
+            char b2[64];
+            std::snprintf(b2, sizeof b2, "%+.1f s \u00b7 length %s", d,
+                          format_time(tmp.clip(drag_clip_)->duration(), tmp.fps()).c_str());
+            drag_bubble_ = b2;
+        }
         break;
     }
     case Drag::Volume: {
         const Track *t = drag_base_.track_of(drag_clip_);
         const Row *r = row_of(t->id);
-        const double wh = r->h - 5 - 14;
+        const double wh = r->h - 7 - kLabel;
         const double v = std::clamp(base->volume - (y - drag_y0_) / wh * 2.0, 0.0, 2.0);
         tmp.clip(drag_clip_)->volume = std::round(v * 100) / 100;
         ok = true;
         std::snprintf(label, sizeof label, "Clip volume %.0f %%", tmp.clip(drag_clip_)->volume * 100);
         signal_hint.emit(label);
+        drag_bubble_ = label;
         break;
     }
     default:
         break;
     }
     if (snap_guide_ >= 0) {
-        snap_label_ = "Snap to " + format_time(snap_guide_, tmp.fps());
+        snap_label_ = "Snaps to cut " + format_time(snap_guide_, tmp.fps());
         if (snap_guide_ == editor_.playhead())
-            snap_label_ = "Snap to playhead";
+            snap_label_ = "Snaps to playhead";
+        for (const auto &m : tmp.markers)
+            if (m.time == snap_guide_)
+                snap_label_ = "Snaps to marker \u201c" + m.name + "\u201d";
     }
     if (ok)
         editor_.drag([&](Project &p) {
@@ -1138,11 +1541,44 @@ bool TimelineView::on_motion(GdkEventMotion *e) {
 }
 
 bool TimelineView::on_release(GdkEventButton *) {
+    const bool moved = drag_ == Drag::Move && drag_started_;
     if (drag_ != Drag::None && drag_ != Drag::Scrub && drag_started_)
         editor_.end_drag();
+    if (moved && theme::animations()) {
+        settle_clip_ = drag_clip_;
+        settle_t0_ = g_get_monotonic_time();
+        if (!settle_tick_)
+            settle_tick_ = canvas_.add_tick_callback([this](const Glib::RefPtr<Gdk::FrameClock> &) {
+                canvas_.queue_draw();
+                if (g_get_monotonic_time() - settle_t0_ > 200000) {
+                    settle_clip_ = 0;
+                    settle_tick_ = 0;
+                    return false;
+                }
+                return true;
+            });
+    }
     drag_ = Drag::None;
     drag_started_ = false;
+    drag_orig_start_ = -1;
+    drag_bubble_.clear();
     snap_guide_ = -1;
+    // The pointer gesture is over, also after Esc cancelled it.
+    editor_.end_drag();
+    canvas_.queue_draw();
+    return true;
+}
+
+bool TimelineView::cancel_drag() {
+    if ((drag_ != Drag::Move && drag_ != Drag::TrimIn && drag_ != Drag::TrimOut && drag_ != Drag::Volume) ||
+        !drag_started_)
+        return false;
+    drag_ = Drag::None;
+    drag_started_ = false;
+    drag_orig_start_ = -1;
+    drag_bubble_.clear();
+    snap_guide_ = -1;
+    snap_label_.clear();
     canvas_.queue_draw();
     return true;
 }
@@ -1191,12 +1627,58 @@ bool TimelineView::on_drag_motion_canvas(const Glib::RefPtr<Gdk::DragContext> &,
     return false;
 }
 
+int TimelineView::cut_clip_near(double x, int y) const {
+    // The clip whose start (a cut with a clip just before it) is nearest to
+    // x, on the row under y if it has one, else on any picture track.
+    const Project &p = editor_.project;
+    const Row *r = row_at(y);
+    int best = 0;
+    double best_d = 30;
+    for (const auto &t : p.tracks) {
+        if (r && t.id != r->track && t.kind != TrackKind::Video)
+            continue;
+        for (const auto &c : t.clips) {
+            if (!p.previous_adjacent(c.id))
+                continue;
+            const double d = std::fabs(x_of(c.start) - x) - (r && t.id == r->track ? 4 : 0);
+            if (d < best_d) {
+                best_d = d;
+                best = c.id;
+            }
+        }
+    }
+    return best;
+}
+
+int TimelineView::marker_flag_at(double x, double y) const {
+    if (y < 2 || y > 18)
+        return -1;
+    for (std::size_t i = marker_flags_.size(); i-- > 0;)
+        if (x >= marker_flags_[i].first && x <= marker_flags_[i].first + marker_flags_[i].second)
+            return int(i);
+    return -1;
+}
+
+void TimelineView::rename_marker(std::size_t index, double x) {
+    if (index >= editor_.project.markers.size())
+        return;
+    marker_index_ = int(index);
+    marker_entry_.set_text(editor_.project.markers[index].name);
+    Gdk::Rectangle rect(int(x), 2, 1, 16);
+    marker_pop_.set_pointing_to(rect);
+    marker_pop_.popup();
+    marker_entry_.grab_focus();
+}
+
 void TimelineView::on_drop(const Glib::RefPtr<Gdk::DragContext> &ctx, int x, int y, const Gtk::SelectionData &data,
                            guint info, guint time) {
     std::vector<std::string> paths;
+    std::string item;
     if (info == 1) {
         const std::string p = data.get_data_as_string();
-        if (!p.empty())
+        if (p.rfind("title:", 0) == 0 || p.rfind("transition:", 0) == 0)
+            item = p;
+        else if (!p.empty())
             paths.push_back(p);
     } else {
         for (const auto &uri : data.get_uris()) {
@@ -1210,7 +1692,11 @@ void TimelineView::on_drop(const Glib::RefPtr<Gdk::DragContext> &ctx, int x, int
     const Micros t = editor_.project.frame_floor(std::max<Micros>(0, snap(time_at(x), {}, nullptr)));
     drop_time_ = -1;
     canvas_.queue_draw();
-    ctx->drag_finish(!paths.empty(), false, time);
-    if (!paths.empty())
+    ctx->drag_finish(!paths.empty() || !item.empty(), false, time);
+    if (!item.empty()) {
+        const int cut = item.rfind("transition:", 0) == 0 ? cut_clip_near(x, y) : 0;
+        signal_item_drop.emit(item, t, r ? r->track : 0, cut);
+    } else if (!paths.empty()) {
         signal_drop.emit(paths, t, r ? r->track : 0);
+    }
 }

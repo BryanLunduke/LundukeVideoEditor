@@ -1,3 +1,36 @@
+lunduke-video-editor (0.2.0~ui-1) UNRELEASED; urgency=medium
+
+  * UI polish round (dev/test build):
+    - A fully dark window for this app only (the rest of LCOS keeps its
+      theme): menus, dialogs, tooltips, file choosers and empty states.
+    - One flat icon set, LCOS green accent, a project name and saved chip
+      in the toolbar, a single accent Export button.
+    - Timeline: taller rounded clips with thumbnails and waveforms, neon
+      selection, coral playhead with a timecode bubble, labelled marker
+      flags you can rename, drag ghost and start/length bubbles, snap
+      labels, animated zoom, and a drop zone when empty.
+    - Track headers with clear show/lock/mute/solo icons.
+    - Preview: start screen, rounded picture, compare divider, alignment
+      guides, double-click a title to type on the preview.
+    - Inspector cards, an effects gallery with previews, title looks and
+      colour swatches, and "Starts with" transitions.
+    - Media bin tiles with hover scrub, Titles and Transitions galleries.
+    - New transitions: dip to black, dip to white, wipe and slide.
+    - Export as its own window with presets, progress and a done page;
+      the editor stays usable while it runs.
+    - Command search (Ctrl+K), keyboard shortcuts card (?), a short quick
+      tour, toasts, Focus Mode (Tab), remembered panel sizes and a sample
+      project.
+    - Subtle motion: the selection ring fades in, the playhead glides on a
+      ruler click and filmstrips fade in when ready (off with reduced
+      motion).
+    - Titles gallery: move the pointer across a tile to play the title's
+      animation in.
+    - Fixes: Undo is available as soon as a drag ends; readable Titles
+      gallery previews.
+
+ -- Bryan Lunduke <bryanlunduke@gmail.com>  Wed, 09 Dec 2026 00:27:17 -0600
+
 lunduke-video-editor (0.1.0-1) UNRELEASED; urgency=medium
 
   * v0.1 MVP on the spike engine, Layout A (Classic):

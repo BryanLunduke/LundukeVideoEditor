@@ -39,7 +39,13 @@ public:
     void begin_drag(const std::string &label);
     bool drag(const std::function<bool(lve::Project &)> &fn);
     void end_drag();
+    // Esc during a drag: put the project back exactly as it was when the
+    // drag began, with no undo step. Changes made while the button is still
+    // held are ignored until the pointer gesture ends (end_drag).
+    bool cancel_drag();
     bool dragging() const { return dragging_; }
+    // True from cancel_drag() until the pointer gesture ends.
+    bool drag_cancelled() const { return drag_cancelled_; }
     // A live change while a slider moves (one undo step per gesture is made
     // by begin_drag/end_drag around it).
     void undo();
@@ -92,6 +98,9 @@ public:
 
     void notify_changed();
 
+    // Tests only: treat the project as it is now as saved.
+    void mark_saved_for_test() { saved_revision_ = project.revision(); }
+
 private:
     void on_analyzed();
     std::string autosave_file() const;
@@ -110,5 +119,6 @@ private:
     lve::Project drag_before_;
     std::string drag_label_;
     bool drag_changed_ = false;
+    bool drag_cancelled_ = false;
     Glib::Dispatcher analyzed_;
 };

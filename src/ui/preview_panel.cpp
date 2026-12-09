@@ -4,6 +4,8 @@
 #include "../engine/compositor.hpp"
 #include "../engine/media.hpp"
 #include "../engine/overlay_render.hpp"
+#include "glyphs.hpp"
+#include "theme.hpp"
 #include "ui_util.hpp"
 
 #include <algorithm>
@@ -32,27 +34,134 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
     handles_.signal_button_press_event().connect(sigc::mem_fun(*this, &PreviewPanel::on_press));
     handles_.signal_motion_notify_event().connect(sigc::mem_fun(*this, &PreviewPanel::on_motion));
     handles_.signal_button_release_event().connect(sigc::mem_fun(*this, &PreviewPanel::on_release));
+    handles_.set_can_focus(true);
+    handles_.add_events(Gdk::KEY_PRESS_MASK);
     overlay_.add(area_);
     overlay_.add_overlay(handles_);
+    // A dark rounded monitor: the picture sits inset in the panel.
+    overlay_.set_margin_start(14);
+    overlay_.set_margin_top(12);
+    overlay_.set_margin_bottom(12);
     picture_row_.pack_start(overlay_, Gtk::PACK_EXPAND_WIDGET);
-    meters_.set_size_request(18, -1);
+    meters_.set_size_request(22, -1);
     meters_.set_tooltip_text("Output level (dBFS)");
     meters_.signal_draw().connect(sigc::mem_fun(*this, &PreviewPanel::on_meter_draw));
     picture_row_.pack_start(meters_, Gtk::PACK_SHRINK);
     pack_start(picture_row_, Gtk::PACK_EXPAND_WIDGET);
 
-    bar_.set_border_width(4);
-    bar_.get_style_context()->add_class("lve-transport");
-    time_.set_width_chars(22);
+    // Start screen for an empty project.
+    start_screen_.set_halign(Gtk::ALIGN_CENTER);
+    start_screen_.set_valign(Gtk::ALIGN_CENTER);
+    auto *mark = Gtk::manage(new Gtk::DrawingArea());
+    mark->set_size_request(56, 56);
+    mark->set_halign(Gtk::ALIGN_CENTER);
+    mark->signal_draw().connect([](const Cairo::RefPtr<Cairo::Context> &cr) {
+        theme::draw_mark(cr, 0, 0, 56);
+        return true;
+    });
+    start_screen_.pack_start(*mark, Gtk::PACK_SHRINK);
+    auto *st = Gtk::manage(new Gtk::Label("Start a new video"));
+    st->get_style_context()->add_class("big-title");
+    start_screen_.pack_start(*st, Gtk::PACK_SHRINK);
+    auto *ss = Gtk::manage(new Gtk::Label("Import clips, music and pictures, then drag them onto the timeline."));
+    ss->get_style_context()->add_class("dim");
+    ss->set_line_wrap(true);
+    ss->set_justify(Gtk::JUSTIFY_CENTER);
+    ss->set_max_width_chars(50);
+    start_screen_.pack_start(*ss, Gtk::PACK_SHRINK);
+    auto *sb = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 10));
+    sb->set_halign(Gtk::ALIGN_CENTER);
+    sb->set_margin_top(6);
+    auto *imp = glyph::button("import", "Import video, music and pictures (Ctrl+I)", "Import media\u2026", "accent");
+    if (auto *icon = dynamic_cast<glyph::Icon *>(static_cast<Gtk::Box *>(imp->get_child())->get_children()[0]))
+        icon->set_color(1, 1, 1);
+    auto *opn = glyph::button("open", "Open a saved project (Ctrl+O)", "Open project\u2026", "ghost");
+    auto *smp = glyph::button("sparkle", "Open a short demo project to play with", "Try a sample", "ghost");
+    imp->signal_clicked().connect([this] { signal_start.emit("import"); });
+    opn->signal_clicked().connect([this] { signal_start.emit("open"); });
+    smp->signal_clicked().connect([this] { signal_start.emit("sample"); });
+    sb->pack_start(*imp, Gtk::PACK_SHRINK);
+    sb->pack_start(*opn, Gtk::PACK_SHRINK);
+    sb->pack_start(*smp, Gtk::PACK_SHRINK);
+    start_screen_.pack_start(*sb, Gtk::PACK_SHRINK);
+    recent_box_.set_halign(Gtk::ALIGN_CENTER);
+    recent_box_.set_margin_top(4);
+    start_screen_.pack_start(recent_box_, Gtk::PACK_SHRINK);
+    start_screen_.set_no_show_all(true);
+    overlay_.add_overlay(start_screen_);
+    busy_.set_halign(Gtk::ALIGN_CENTER);
+    busy_.set_valign(Gtk::ALIGN_CENTER);
+    busy_.pack_start(busy_spin_, Gtk::PACK_SHRINK);
+    busy_label_.get_style_context()->add_class("h2");
+    busy_.pack_start(busy_label_, Gtk::PACK_SHRINK);
+    busy_.set_no_show_all(true);
+    overlay_.add_overlay(busy_);
+
+    // In-place title editing (double-click a title on the picture).
+    text_edit_.set_wrap_mode(Gtk::WRAP_WORD_CHAR);
+    text_edit_.set_size_request(260, 64);
+    text_edit_.set_border_width(6);
+    auto *tbox = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 4));
+    tbox->set_border_width(6);
+    tbox->pack_start(text_edit_, Gtk::PACK_EXPAND_WIDGET);
+    tbox->pack_start(*dim_text("Ctrl+Enter or click away to finish \u00b7 Esc to cancel"), Gtk::PACK_SHRINK);
+    text_pop_.add(*tbox);
+    text_pop_.set_relative_to(handles_);
+    text_pop_.set_position(Gtk::POS_BOTTOM);
+    text_pop_.signal_closed().connect([this] {
+        if (!text_clip_)
+            return;
+        const int id = text_clip_;
+        text_clip_ = 0;
+        const std::string t = text_edit_.get_buffer()->get_text();
+        editor_.edit("Edit text", [id, t](Project &p) {
+            Clip *c = p.clip(id);
+            if (!c || !p.editable(id) || c->text.text == t)
+                return false;
+            c->text.text = t;
+            const auto nl = t.find('\n');
+            c->name = nl == std::string::npos ? t : t.substr(0, nl);
+            if (c->name.empty())
+                c->name = "Text";
+            p.touch();
+            return true;
+        });
+    });
+    text_edit_.signal_key_press_event().connect(
+        [this](GdkEventKey *e) {
+            if (e->keyval == GDK_KEY_Escape) {
+                text_clip_ = 0;
+                text_pop_.popdown();
+                return true;
+            }
+            if ((e->keyval == GDK_KEY_Return || e->keyval == GDK_KEY_KP_Enter) && (e->state & GDK_CONTROL_MASK)) {
+                text_pop_.popdown();
+                return true;
+            }
+            return false;
+        },
+        false);
+    tbox->show_all();
+
+    // Transport: big timecode, round play button, quality, volume, fullscreen.
+    bar_.get_style_context()->add_class("transport");
+    bar_.set_spacing(6);
+    time_.get_style_context()->add_class("tcode");
     time_.set_xalign(0);
-    bar_.pack_start(time_, Gtk::PACK_SHRINK);
-    auto *mid = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 2));
-    start_ = icon_button("media-skip-backward", "|\u25c0", "Go to start (Home)");
-    back_ = icon_button("media-seek-backward", "\u25c0|", "Previous frame (Left)");
-    play_ = icon_button("media-playback-start", "\u25b6", "Play / pause (Space)");
-    fwd_ = icon_button("media-seek-forward", "|\u25b6", "Next frame (Right)");
-    end_ = icon_button("media-skip-forward", "\u25b6|", "Go to end (End)");
-    play_->get_style_context()->add_class("lve-play");
+    duration_.get_style_context()->add_class("tcode-dim");
+    duration_.set_valign(Gtk::ALIGN_CENTER);
+    auto *tc = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
+    tc->pack_start(time_, Gtk::PACK_SHRINK);
+    tc->pack_start(duration_, Gtk::PACK_SHRINK);
+    bar_.pack_start(*tc, Gtk::PACK_SHRINK);
+    auto *mid = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
+    start_ = glyph::button("prev", "Go to start (Home)");
+    back_ = glyph::button("stepb", "Previous frame (Left)");
+    play_ = glyph::button("play", "Play / pause (Space)", "", "playbtn");
+    if (auto *icon = dynamic_cast<glyph::Icon *>(static_cast<Gtk::Box *>(play_->get_child())->get_children()[0]))
+        icon->set_color(1, 1, 1);
+    fwd_ = glyph::button("stepf", "Next frame (Right)");
+    end_ = glyph::button("next", "Go to end (End)");
     for (auto *b : {start_, back_, play_, fwd_, end_})
         mid->pack_start(*b, Gtk::PACK_SHRINK);
     start_->signal_clicked().connect([this] { seek(0); });
@@ -60,37 +169,40 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
     back_->signal_clicked().connect([this] { step(-1); });
     fwd_->signal_clicked().connect([this] { step(1); });
     play_->signal_clicked().connect([this] { toggle_play(); });
-    bar_.set_center_widget(*mid);
-    speed_.get_style_context()->add_class("dim-label");
+    // Centred in the free space, without forcing equal sides (which made
+    // the panel's minimum width much larger than its contents).
+    mid->set_halign(Gtk::ALIGN_CENTER);
+    bar_.pack_start(*mid, Gtk::PACK_EXPAND_WIDGET);
+    speed_.get_style_context()->add_class("dim");
     mid->pack_start(speed_, Gtk::PACK_SHRINK);
 
-    full_ = icon_button("view-fullscreen", "\u26f6", "Fullscreen preview (F11)");
+    full_ = glyph::button("fullscreen", "Fullscreen preview (F11)");
     full_->signal_clicked().connect([this] { signal_fullscreen.emit(); });
     bar_.pack_end(*full_, Gtk::PACK_SHRINK);
-    quality_.append("full", "Full");
-    quality_.append("half", "Half");
-    quality_.append("quarter", "Quarter");
-    quality_.set_tooltip_text("Preview quality. Half and Quarter use proxies when they are ready. Export is always full quality.");
-    quality_.set_active_id("half");
-    quality_.signal_changed().connect([this] {
-        const std::string q = quality_.get_active_id();
+    quality_.add_item("full", "Full", "Full quality preview");
+    quality_.add_item("half", "Half", "Half size: smooth on most machines. Uses the smooth-preview files when ready.");
+    quality_.add_item("quarter", "Quarter", "Quarter size: smoothest. Export is always full quality.");
+    quality_.set_active("half");
+    quality_.signal_changed.connect([this](const std::string &q) {
         engine_->set_quality(q == "full" ? 1.0 : q == "quarter" ? 0.25 : 0.5);
     });
-    bar_.pack_end(quality_, Gtk::PACK_SHRINK);
+    bar_.pack_end(quality_, Gtk::PACK_SHRINK, 4);
     volume_.set_range(0, 100);
     volume_.set_value(100);
     volume_.set_draw_value(false);
-    volume_.set_size_request(80, -1);
+    volume_.set_size_request(56, -1);
+    volume_.get_style_context()->add_class("slim");
     volume_.set_tooltip_text("Monitor volume (not saved, not exported)");
     volume_.signal_value_changed().connect([this] { engine_->set_monitor_volume(volume_.get_value() / 100.0); });
     bar_.pack_end(volume_, Gtk::PACK_SHRINK);
-    auto *vol_icon = Gtk::manage(new Gtk::Image());
-    vol_icon->set_from_icon_name("audio-volume-high", Gtk::ICON_SIZE_SMALL_TOOLBAR);
+    auto *vol_icon = Gtk::manage(new glyph::Icon("speaker", 14));
+    vol_icon->set_color(0.85, 0.88, 0.91);
     bar_.pack_end(*vol_icon, Gtk::PACK_SHRINK);
     pack_start(bar_, Gtk::PACK_SHRINK);
 
     engine_->set_quality(0.5);
     editor_.signal_changed.connect([this] {
+        update_start();
         edit_time_ = Clock::now();
         edit_pending_ = true;
         engine_->refresh();
@@ -106,6 +218,89 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
     tick_ = Glib::signal_timeout().connect(sigc::mem_fun(*this, &PreviewPanel::tick), 33);
     update_time();
     engine_->seek(0);
+    update_start();
+}
+
+void PreviewPanel::set_recent(const std::vector<std::string> &paths) {
+    for (auto *w : recent_box_.get_children()) {
+        recent_box_.remove(*w);
+        delete w;
+    }
+    int n = 0;
+    for (const auto &p : paths) {
+        if (n == 3 || !Glib::file_test(p, Glib::FILE_TEST_EXISTS))
+            continue;
+        if (n == 0) {
+            auto *l = new Gtk::Label("Recent:");
+            l->get_style_context()->add_class("dim");
+            recent_box_.pack_start(*l, Gtk::PACK_SHRINK);
+        }
+        auto *b = new Gtk::Button(Glib::path_get_basename(p));
+        b->get_style_context()->add_class("link-like");
+        b->set_tooltip_text(p);
+        b->signal_clicked().connect([this, p] { signal_start.emit("recent:" + p); });
+        recent_box_.pack_start(*b, Gtk::PACK_SHRINK);
+        ++n;
+    }
+    recent_box_.show_all();
+}
+
+void PreviewPanel::set_busy(const std::string &text) {
+    is_busy_ = !text.empty();
+    busy_label_.set_text(text);
+    busy_.set_visible(is_busy_);
+    busy_spin_.set_visible(is_busy_);
+    busy_label_.set_visible(is_busy_);
+    if (is_busy_)
+        busy_spin_.start();
+    else
+        busy_spin_.stop();
+    update_start();
+}
+
+void PreviewPanel::update_start() {
+    const Project &p = editor_.project;
+    const bool empty = p.duration() == 0 && p.media.empty() && !is_busy_;
+    if (empty && !start_screen_.get_visible()) {
+        for (auto *c : start_screen_.get_children())
+            c->show_all();
+        start_screen_.show();
+    } else if (!empty && start_screen_.get_visible()) {
+        start_screen_.hide();
+    }
+}
+
+bool PreviewPanel::nudge(int dx, int dy) {
+    const int id = editor_.selected();
+    const Clip *c = editor_.project.clip(id);
+    if (!c || !editor_.project.editable(id) || (c->fit && c->kind != ClipKind::Text) ||
+        !c->covers(editor_.playhead()))
+        return false;
+    editor_.edit("Nudge on preview", [=](Project &p) {
+        Clip *cl = p.clip(id);
+        cl->xf.x += dx;
+        cl->xf.y += dy;
+        return true;
+    }, "nudge-preview#" + std::to_string(id));
+    return true;
+}
+
+void PreviewPanel::edit_text_in_place(int id) {
+    const Clip *c = editor_.project.clip(id);
+    double rx, ry, rw, rh;
+    Box b;
+    if (!c || c->kind != ClipKind::Text || !editor_.project.editable(id) || !picture_rect(rx, ry, rw, rh) ||
+        !clip_box(*c, b))
+        return;
+    const double s = rw / editor_.project.width;
+    Gdk::Rectangle r(int(rx + b.x * s), int(ry + b.y * s), std::max(1, int(b.w * s)), std::max(1, int(b.h * s)));
+    text_pop_.set_pointing_to(r);
+    text_edit_.get_buffer()->set_text(c->text.text);
+    text_clip_ = id;
+    text_pop_.popup();
+    text_edit_.grab_focus();
+    auto buf = text_edit_.get_buffer();
+    buf->select_range(buf->begin(), buf->end());
 }
 
 PreviewPanel::~PreviewPanel() {
@@ -164,7 +359,7 @@ void PreviewPanel::seek(Micros t) {
     update_time();
 }
 
-void PreviewPanel::set_quality(const std::string &id) { quality_.set_active_id(id); }
+void PreviewPanel::set_quality(const std::string &id) { quality_.set_active(id); }
 
 void PreviewPanel::set_compare(bool on) {
     compare_ = on;
@@ -206,13 +401,13 @@ void PreviewPanel::on_drawn() {
 void PreviewPanel::update_time() {
     const Project &p = editor_.project;
     const double fps = p.fps();
-    time_.set_markup("<tt><b>" + format_timecode(editor_.playhead(), fps) + "</b> / " +
-                     format_timecode(p.duration(), fps) + "</tt>");
+    time_.set_text(format_timecode(editor_.playhead(), fps));
+    duration_.set_text("/ " + format_timecode(p.duration(), fps));
 }
 
 void PreviewPanel::update_play_button() {
     const bool on = engine_->playing();
-    set_button_icon(*play_, on ? "media-playback-pause" : "media-playback-start", on ? "\u275a\u275a" : "\u25b6");
+    glyph::set_button_glyph(*play_, on ? "pause" : "play");
     const double s = engine_->speed();
     if (on && s != 1.0)
         speed_.set_text((s > 0 ? "\u25b6 " : "\u25c0 ") + std::to_string(int(std::fabs(s))) + "\u00d7");
@@ -237,31 +432,31 @@ bool PreviewPanel::tick() {
 }
 
 bool PreviewPanel::on_meter_draw(const Cairo::RefPtr<Cairo::Context> &cr) {
-    const int w = meters_.get_allocated_width(), h = meters_.get_allocated_height();
-    cr->set_source_rgb(0.08, 0.09, 0.11);
-    cr->paint();
-    const double bw = (w - 6) / 2.0;
+    // Slim segmented meters inside the monitor, beside the picture.
+    const int h = meters_.get_allocated_height();
+    double rx, ry, rw, rh;
+    double top = 16, height = h - 32;
+    if (picture_rect(rx, ry, rw, rh)) {
+        top = 12 + ry + rh * 0.1;
+        height = rh * 0.8;
+    }
+    const int n = 24;
     for (int ch = 0; ch < 2; ++ch) {
-        const double x = 2 + ch * (bw + 2);
+        const double x = 3 + ch * 8;
         const float v = peak_hold_[ch];
         const double db = v > 1e-6f ? 20 * std::log10(v) : -90;
         const double frac = std::clamp((db + 60) / 60, 0.0, 1.0);
-        const double top = 4 + (h - 8) * (1 - frac);
-        // Green to -12, yellow to -3, red above.
-        auto y_of = [&](double d) { return 4 + (h - 8) * (1 - (d + 60) / 60); };
-        cr->set_source_rgb(0.18, 0.2, 0.23);
-        cr->rectangle(x, 4, bw, h - 8);
+        theme::rounded_rect(cr, x, top, 5, height, 2.5);
+        cr->set_source_rgba(1, 1, 1, 0.07);
         cr->fill();
-        struct Zone {
-            double lo, hi, r, g, b;
-        } zones[] = {{-60, -12, 0.30, 0.69, 0.31}, {-12, -3, 0.95, 0.77, 0.2}, {-3, 0, 0.9, 0.25, 0.2}};
-        for (auto &z : zones) {
-            const double y0 = std::max(top, y_of(z.hi)), y1 = y_of(z.lo);
-            if (y1 > y0) {
-                cr->set_source_rgb(z.r, z.g, z.b);
-                cr->rectangle(x, y0, bw, y1 - y0);
-                cr->fill();
-            }
+        for (int k = 0; k < n; ++k) {
+            if (double(k) / n >= frac)
+                break;
+            const double kdb = -60 + 60.0 * k / n;
+            theme::Rgb c = kdb < -12 ? theme::kAccentHi : kdb < -3 ? theme::Rgb{0.98, 0.80, 0.2} : theme::Rgb{0.98, 0.3, 0.25};
+            cr->set_source_rgba(c.r, c.g, c.b, 0.92);
+            cr->rectangle(x, top + height - (k + 1) * height / n + 0.8, 5, height / n - 1.6);
+            cr->fill();
         }
     }
     return true;
@@ -359,55 +554,103 @@ bool PreviewPanel::on_overlay_draw(const Cairo::RefPtr<Cairo::Context> &cr) {
         return false;
     const Project &p = editor_.project;
     const double s = rw / p.width;
-    if (compare_) {
-        cr->set_source_rgba(1, 1, 1, 0.8);
+    // Round the picture's corners: paint the monitor colour outside a
+    // rounded rectangle, then a faint rim.
+    {
+        const auto bg = theme::kMonitorBg;
+        cr->save();
+        cr->set_fill_rule(Cairo::FILL_RULE_EVEN_ODD);
+        cr->rectangle(rx - 1, ry - 1, rw + 2, rh + 2);
+        theme::rounded_rect(cr, rx, ry, rw, rh, 8);
+        cr->set_source_rgb(bg.r, bg.g, bg.b);
+        cr->fill();
+        cr->restore();
+        theme::rounded_rect(cr, rx + 0.5, ry + 0.5, rw - 1, rh - 1, 8);
+        cr->set_source_rgba(1, 1, 1, 0.10);
         cr->set_line_width(1);
-        cr->move_to(rx + rw / 2 + 0.5, ry);
-        cr->line_to(rx + rw / 2 + 0.5, ry + rh);
         cr->stroke();
-        cr->select_font_face("Sans", Cairo::FONT_SLANT_NORMAL, Cairo::FONT_WEIGHT_BOLD);
-        cr->set_font_size(11);
-        cr->move_to(rx + 8, ry + 16);
-        cr->show_text("Before");
-        cr->move_to(rx + rw / 2 + 8, ry + 16);
-        cr->show_text("After");
+    }
+    if (compare_) {
+        // Draggable Before / After divider with a round grip.
+        const double x = std::floor(rx + rw * split_) + 0.5;
+        cr->set_source_rgba(1, 1, 1, 0.9);
+        cr->set_line_width(2);
+        cr->move_to(x, ry);
+        cr->line_to(x, ry + rh);
+        cr->stroke();
+        cr->arc(x, ry + rh / 2, 13, 0, 2 * M_PI);
+        cr->set_source_rgb(1, 1, 1);
+        cr->fill();
+        cr->set_source_rgb(0.15, 0.17, 0.2);
+        cr->set_line_width(1.6);
+        cr->move_to(x - 4, ry + rh / 2 - 4);
+        cr->line_to(x - 8, ry + rh / 2);
+        cr->line_to(x - 4, ry + rh / 2 + 4);
+        cr->move_to(x + 4, ry + rh / 2 - 4);
+        cr->line_to(x + 8, ry + rh / 2);
+        cr->line_to(x + 4, ry + rh / 2 + 4);
+        cr->stroke();
+        if (split_ > 0.08)
+            theme::pill(cr, handles_, rx + 10, ry + 10, "Before", {0.92, 0.94, 0.96}, 8);
+        if (split_ < 0.92)
+            theme::pill(cr, handles_, rx + rw - 62, ry + 10, "After", {0.92, 0.94, 0.96}, 8);
     }
     const Clip *c = p.clip(editor_.selected());
     if (!c || !c->covers(editor_.playhead()) || p.track_of(c->id)->kind == TrackKind::Audio)
         return false;
     const bool movable = !c->fit || c->kind == ClipKind::Text;
-    if (safe_area_ && (dragging_ || c->kind == ClipKind::Text)) {
-        // Title-safe (90%) guide.
+    if (safe_area_) {
+        // Title-safe (90%) guide, from the View menu.
         std::vector<double> dash = {4, 4};
         cr->set_dash(dash, 0);
-        cr->set_source_rgba(1, 1, 1, 0.25);
+        cr->set_source_rgba(1, 1, 1, 0.22);
         cr->set_line_width(1);
         cr->rectangle(rx + rw * 0.05 + 0.5, ry + rh * 0.05 + 0.5, rw * 0.9, rh * 0.9);
         cr->stroke();
         cr->unset_dash();
     }
+    const auto acc = theme::kAccentHi;
+    if (dragging_ && (guide_x_ || guide_y_)) {
+        // Centre guides while a drag snaps to them.
+        cr->set_source_rgba(acc.r, acc.g, acc.b, 0.8);
+        cr->set_line_width(1);
+        if (guide_x_) {
+            cr->move_to(std::floor(rx + rw / 2) + 0.5, ry);
+            cr->line_to(std::floor(rx + rw / 2) + 0.5, ry + rh);
+        }
+        if (guide_y_) {
+            cr->move_to(rx, std::floor(ry + rh / 2) + 0.5);
+            cr->line_to(rx + rw, std::floor(ry + rh / 2) + 0.5);
+        }
+        cr->stroke();
+    }
     Box b;
     if (!clip_box(*c, b))
         return false;
     const double x = rx + b.x * s, y = ry + b.y * s, w = b.w * s, h = b.h * s;
-    cr->set_source_rgba(0.30, 0.69, 0.31, 0.95);
+    cr->set_source_rgba(acc.r, acc.g, acc.b, 0.95);
     cr->set_line_width(1.5);
     if (!movable) {
         std::vector<double> dash = {6, 4};
         cr->set_dash(dash, 0);
     }
-    cr->rectangle(x + 0.5, y + 0.5, w, h);
+    cr->rectangle(std::floor(x) + 0.5, std::floor(y) + 0.5, std::round(w), std::round(h));
     cr->stroke();
     cr->unset_dash();
-    if (movable)
+    if (movable) {
         for (int i = 0; i < 4; ++i) {
             const double cx = i & 1 ? x + w : x, cy = i & 2 ? y + h : y;
-            cr->rectangle(cx - 4, cy - 4, 8, 8);
+            cr->arc(cx, cy, 5, 0, 2 * M_PI);
             cr->set_source_rgb(1, 1, 1);
             cr->fill_preserve();
-            cr->set_source_rgb(0.30, 0.69, 0.31);
+            cr->set_source_rgb(acc.r * 0.7, acc.g * 0.7, acc.b * 0.7);
+            cr->set_line_width(1.5);
             cr->stroke();
         }
+        if (c->kind == ClipKind::Text && !dragging_ && h > 10)
+            theme::pill(cr, handles_, x, std::max(ry + 2, y - 24), "Double-click to type", {0.92, 0.94, 0.96}, 7.5,
+                        false);
+    }
     return false;
 }
 
@@ -415,12 +658,24 @@ bool PreviewPanel::on_press(GdkEventButton *e) {
     if (e->button != 1)
         return false;
     handles_.grab_focus();
+    double rx, ry, rw, rh;
+    if (compare_ && e->type == GDK_BUTTON_PRESS && picture_rect(rx, ry, rw, rh) &&
+        std::fabs(e->x - (rx + rw * split_)) < 14) {
+        split_drag_ = true;
+        return true;
+    }
     int corner = -1;
     const int id = hit(e->x, e->y, &corner);
     if (e->type == GDK_2BUTTON_PRESS) {
         const Clip *c = editor_.project.clip(id);
-        if (c && c->kind == ClipKind::Text)
+        if (c && c->kind == ClipKind::Text) {
+            if (dragging_) {
+                dragging_ = false;
+                editor_.end_drag();
+            }
+            edit_text_in_place(id);
             signal_edit_text.emit();
+        }
         return true;
     }
     if (e->type != GDK_BUTTON_PRESS)
@@ -445,7 +700,18 @@ bool PreviewPanel::on_motion(GdkEventMotion *e) {
     double rx, ry, rw, rh;
     if (!picture_rect(rx, ry, rw, rh))
         return false;
+    if (split_drag_) {
+        split_ = std::clamp((e->x - rx) / rw, 0.0, 1.0);
+        engine_->set_compare_split(split_);
+        handles_.queue_draw();
+        return true;
+    }
     if (!dragging_) {
+        if (compare_ && std::fabs(e->x - (rx + rw * split_)) < 14) {
+            if (auto win = handles_.get_window())
+                win->set_cursor(Gdk::Cursor::create(get_display(), "col-resize"));
+            return false;
+        }
         int corner = -1;
         const int id = hit(e->x, e->y, &corner);
         const char *cursor = nullptr;
@@ -489,6 +755,8 @@ bool PreviewPanel::on_motion(GdkEventMotion *e) {
                 };
                 nx = snap_axis(nx, b.w, pw);
                 ny = snap_axis(ny, b.h, ph);
+                guide_x_ = std::fabs(nx - (pw / 2.0 - b.w / 2)) < 0.5;
+                guide_y_ = std::fabs(ny - (ph / 2.0 - b.h / 2)) < 0.5;
             }
             c->xf.x = std::round(nx);
             c->xf.y = std::round(ny);
@@ -509,10 +777,23 @@ bool PreviewPanel::on_motion(GdkEventMotion *e) {
 }
 
 bool PreviewPanel::on_release(GdkEventButton *) {
+    split_drag_ = false;
+    guide_x_ = guide_y_ = false;
     if (dragging_) {
         dragging_ = false;
         editor_.end_drag();
         handles_.queue_draw();
+    } else {
+        editor_.end_drag();  // after Esc cancelled it
     }
+    return true;
+}
+
+bool PreviewPanel::cancel_drag() {
+    if (!dragging_)
+        return false;
+    dragging_ = false;
+    guide_x_ = guide_y_ = false;
+    handles_.queue_draw();
     return true;
 }

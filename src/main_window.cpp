@@ -4,7 +4,12 @@
 #include "engine/effects.hpp"
 #include "engine/overlay_render.hpp"
 #include "engine/project_io.hpp"
+#include "engine/samples.hpp"
+#include "ui/glyphs.hpp"
+#include "ui/render_util.hpp"
+#include "ui/theme.hpp"
 #include "ui/ui_util.hpp"
+#include "ui/widgets.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -12,6 +17,8 @@
 #include <cstring>
 #include <fstream>
 #include <random>
+
+#include <glib/gstdio.h>
 
 #ifndef LVE_VERSION
 #define LVE_VERSION "0.1.0"
@@ -47,21 +54,6 @@ Summary summarize(std::vector<double> v) {
     return s;
 }
 
-const char *kCss = R"CSS(
-.lve-toolbar { padding: 4px 6px; border-bottom: 1px solid alpha(#000, 0.25); }
-.lve-toolbar button { padding: 2px 8px; }
-.lve-project-name { font-weight: bold; }
-.lve-timeline-bar { padding: 2px 6px; border-top: 1px solid alpha(#000, 0.25); border-bottom: 1px solid alpha(#000, 0.25); }
-.lve-preview { background-color: #101216; }
-.lve-transport { background-color: #1b1e24; color: #e6e6e6; }
-.lve-transport label { color: #e6e6e6; }
-.lve-play { min-width: 40px; }
-.lve-media-tile { padding: 4px; border-radius: 4px; }
-.lve-effect-card { border-radius: 4px; }
-.lve-status { padding: 2px 8px; border-top: 1px solid alpha(#000, 0.2); font-size: 90%; }
-button.suggested-action { background-image: none; background-color: #4caf50; color: white; }
-button.suggested-action:disabled { background-color: #a5c9a7; color: alpha(white, 0.7); }
-)CSS";
 
 bool is_text_widget(Gtk::Widget *w) {
     return w && (GTK_IS_EDITABLE(w->gobj()) || GTK_IS_TEXT_VIEW(w->gobj()));
@@ -73,14 +65,6 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     set_title("Lunduke Video Editor");
     set_default_size(1440, 900);
     set_icon_name("org.lunduke.LundukeVideoEditor");
-
-    auto css = Gtk::CssProvider::create();
-    try {
-        css->load_from_data(kCss);
-        Gtk::StyleContext::add_provider_for_screen(Gdk::Screen::get_default(), css,
-                                                   GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-    } catch (const Glib::Error &) {
-    }
 
     if (opt_.open.empty())
         editor_.reset();
@@ -97,7 +81,7 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
 
     root_.pack_start(menubar_, Gtk::PACK_SHRINK);
     root_.pack_start(toolbar_, Gtk::PACK_SHRINK);
-    bin_->set_size_request(260, -1);
+    bin_->set_size_request(220, -1);
     top_right_.pack1(*preview_, true, false);
     top_right_.pack2(*inspector_, false, false);
     top_left_.pack1(*bin_, false, false);
@@ -105,6 +89,8 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     timeline_box_.pack_start(timeline_bar_, Gtk::PACK_SHRINK);
     timeline_box_.pack_start(*timeline_, Gtk::PACK_EXPAND_WIDGET);
     timeline_box_.set_size_request(-1, 220);
+    for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{bin_.get(), preview_.get(), inspector_.get(), &timeline_box_})
+        w->get_style_context()->add_class("lve-panel");
     vertical_.pack1(top_left_, true, false);
     vertical_.pack2(timeline_box_, true, false);
     root_.pack_start(vertical_, Gtk::PACK_EXPAND_WIDGET);
@@ -114,11 +100,32 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     status_right_.set_xalign(1);
     status_.pack_start(status_left_, Gtk::PACK_EXPAND_WIDGET);
     status_.pack_end(status_right_, Gtk::PACK_SHRINK);
+    status_.pack_end(export_chip_, Gtk::PACK_SHRINK);
+    export_chip_.get_style_context()->add_class("link-like");
+    export_chip_.set_no_show_all(true);
+    export_chip_.signal_clicked().connect([this] {
+        if (export_)
+            export_->present();
+    });
     root_.pack_start(status_, Gtk::PACK_SHRINK);
-    add(root_);
+    window_overlay_.add(root_);
+    add(window_overlay_);
+    build_overlays();
+    sample_done_.connect([this] {
+        if (sample_thread_.joinable())
+            sample_thread_.join();
+        preview_->set_busy("");
+        if (sample_result_.empty())
+            hint("Could not make the sample project");
+        else if (open_project(sample_result_))
+            toast("Sample project ready. Press Space to play it.");
+    });
 
     // Wiring.
-    editor_.signal_file.connect([this] { update_title(); });
+    editor_.signal_file.connect([this] {
+        update_title();
+        update_actions();  // undo/redo after a drag ends
+    });
     editor_.signal_changed.connect([this] { update_actions(); });
     editor_.signal_selection.connect([this] { update_actions(); });
     editor_.signal_playhead.connect([this](bool) { timeline_->ensure_visible(editor_.playhead()); });
@@ -133,7 +140,7 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
         if (c && c->kind == ClipKind::Text)
             inspector_->show_text_tab();
         else
-            inspector_->set_current_page(0);
+            inspector_->show_clip_tab();
     });
     timeline_->signal_drop.connect([this](std::vector<std::string> files, Micros t, int track) {
         import_files(files, t, track, true);
@@ -144,6 +151,32 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
         syncing_zoom_ = false;
     });
     bin_->signal_import.connect([this] { cmd_import(); });
+    preview_->signal_start.connect([this](const std::string &what) {
+        if (what == "import")
+            cmd_import();
+        else if (what == "open")
+            cmd_open();
+        else if (what == "sample")
+            cmd_sample();
+        else if (what.rfind("recent:", 0) == 0 && confirm_discard())
+            open_project(what.substr(7));
+    });
+    preview_->set_recent(editor_.recent());
+    timeline_->signal_item_drop.connect([this](const std::string &id, Micros t, int track, int clip) {
+        if (id.rfind("title:", 0) == 0) {
+            preview_->seek(t);
+            cmd_add_text(id.substr(6));
+        } else if (id.rfind("transition:", 0) == 0) {
+            TransitionType type = TransitionType::Crossfade;
+            transition_from_key(id.substr(11), type);
+            if (clip)
+                cmd_transition(type, clip);
+            else
+                hint("Drop a transition onto a cut between two clips");
+        }
+        (void)track;
+    });
+    inspector_->signal_transition.connect([this](TransitionType type) { cmd_transition(type); });
     bin_->signal_activate.connect([this](const std::string &id) { place_from_bin(id); });
     inspector_->signal_compare.connect([this](bool on) { preview_->set_compare(on); });
     preview_->signal_fullscreen.connect([this] { cmd_fullscreen(); });
@@ -169,6 +202,9 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
         preview_->set_quality(opt_.quality);
 
     show_all_children();
+    hide_overlays();
+    if (!app_settings::get_bool("tour-seen", false) && opt_.bench_out.empty() && opt_.open.empty())
+        Glib::signal_timeout().connect_once([this] { show_tour(0); }, 600);
     update_title();
     update_actions();
     update_status();
@@ -177,10 +213,29 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
         if (panes_set_ || a.get_width() < 600)
             return;
         panes_set_ = true;
-        top_left_.set_position(260);
-        top_right_.set_position(std::max(300, a.get_width() - 260 - 410));
-        vertical_.set_position(int(a.get_height() * 0.50));
+        restore_layout();
     });
+    for (Gtk::Paned *pn : {&top_left_, &top_right_, &vertical_}) {
+        pn->property_position().signal_changed().connect([this] {
+            if (!panes_set_ || focus_mode_)
+                return;
+            layout_timer_.disconnect();
+            layout_timer_ = Glib::signal_timeout().connect([this] {
+                save_layout();
+                return false;
+            }, 500);
+        });
+        // Double-click a divider: back to the default size.
+        pn->signal_button_press_event().connect(
+            [this, pn](GdkEventButton *e) {
+                if (e->type == GDK_2BUTTON_PRESS && e->window == gtk_paned_get_handle_window(pn->gobj())) {
+                    reset_divider(*pn);
+                    return true;
+                }
+                return false;
+            },
+            false);
+    }
 
     autosave_ = Glib::signal_timeout().connect_seconds(sigc::mem_fun(*this, &MainWindow::autosave_tick), 60);
     status_timer_ = Glib::signal_timeout().connect_seconds(
@@ -220,6 +275,10 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
 
 MainWindow::~MainWindow() {
     autosave_.disconnect();
+    toast_timer_.disconnect();
+    layout_timer_.disconnect();
+    if (sample_thread_.joinable())
+        sample_thread_.join();
     status_timer_.disconnect();
     if (bench_file_)
         std::fclose(bench_file_);
@@ -265,6 +324,14 @@ void MainWindow::build_actions() {
     add_action("toggle-link", [this] { cmd_toggle_link(); });
     add_action("detach-audio", [this] { cmd_detach_audio(); });
     add_action("crossfade", [this] { cmd_crossfade(true); });
+    add_action("dip-black", [this] { cmd_transition(TransitionType::DipBlack); });
+    add_action("dip-white", [this] { cmd_transition(TransitionType::DipWhite); });
+    add_action("wipe", [this] { cmd_transition(TransitionType::Wipe); });
+    add_action("slide", [this] { cmd_transition(TransitionType::Slide); });
+    add_action("command-search", [this] { show_palette(); });
+    add_action("focus-mode", [this] { set_focus_mode(!focus_mode_); });
+    add_action("tour", [this] { show_tour(0); });
+    add_action("sample", [this] { cmd_sample(); });
     add_action("no-crossfade", [this] { cmd_crossfade(false); });
     add_action("add-text", [this] { cmd_add_text("Lower third"); });
     add_action("reset-placement", [this] {
@@ -316,7 +383,7 @@ void MainWindow::build_actions() {
         a->get_state(v);
         a->set_state(Glib::Variant<bool>::create(!v));
         preview_->set_safe_area(!v);
-    }, true);
+    }, false);
     (void)snap;
     (void)safe;
     insert_action_group("win", actions_);
@@ -373,6 +440,7 @@ Gtk::Menu *MainWindow::effects_menu() {
 void MainWindow::build_menu() {
     auto *file = top(menubar_, "_File");
     item(*file, "_New Project", "new", "<Primary>n");
+    item(*file, "Try a _Sample Project", "sample");
     item(*file, "_Open\u2026", "open", "<Primary>o");
     auto *recent = Gtk::manage(new Gtk::MenuItem("Open _Recent", true));
     recent->set_submenu(recent_menu_);
@@ -402,8 +470,16 @@ void MainWindow::build_menu() {
     item(*clip, "_Link / Unlink Audio", "toggle-link", "<Primary>l");
     item(*clip, "_Detach Audio", "detach-audio");
     sep(*clip);
-    item(*clip, "Add _Crossfade (1 s)", "crossfade");
-    item(*clip, "_Remove Crossfade", "no-crossfade");
+    auto *trans = Gtk::manage(new Gtk::MenuItem("_Transition In", true));
+    auto *tm = Gtk::manage(new Gtk::Menu());
+    trans->set_submenu(*tm);
+    item(*tm, "_Crossfade", "crossfade");
+    item(*tm, "Dip to _Black", "dip-black");
+    item(*tm, "Dip to _White", "dip-white");
+    item(*tm, "_Wipe", "wipe");
+    item(*tm, "_Slide", "slide");
+    clip->append(*trans);
+    item(*clip, "_Remove Transition", "no-crossfade");
     sep(*clip);
     item(*clip, "Add _Text", "add-text", "t");
     item(*clip, "Reset _Placement", "reset-placement");
@@ -436,43 +512,72 @@ void MainWindow::build_menu() {
     check(*view, "_Snapping", "snapping");
     check(*view, "Safe _Area Guide", "safe-area");
     sep(*view);
+    item(*view, "_Focus Mode (preview and timeline)", "focus-mode", "Tab");
     item(*view, "Full_screen Preview", "fullscreen", "F11");
 
     auto *help = top(menubar_, "_Help");
-    item(*help, "_Keyboard Shortcuts", "shortcuts");
+    item(*help, "_Search Commands…", "command-search", "<Primary>k");
+    item(*help, "_Keyboard Shortcuts", "shortcuts", "question");
+    item(*help, "Quick _Tour", "tour");
     item(*help, "_About", "about", "F1");
 }
 
 void MainWindow::build_toolbar() {
     toolbar_.get_style_context()->add_class("lve-toolbar");
-    auto add = [this](const std::string &icon, const std::string &fb, const std::string &tip, const std::string &action,
+    toolbar_.set_spacing(2);
+    auto add = [this](const std::string &g, const std::string &tip, const std::string &action,
                       const std::string &label = "") {
-        auto *b = icon_button(icon, fb, tip, label);
+        auto *b = glyph::button(g, tip, label);
         gtk_actionable_set_action_name(GTK_ACTIONABLE(b->gobj()), ("win." + action).c_str());
         toolbar_.pack_start(*b, Gtk::PACK_SHRINK);
         return b;
     };
-    add("document-new", "New", "New project (Ctrl+N)", "new");
-    add("document-open", "Open", "Open a project (Ctrl+O)", "open");
-    add("document-save", "Save", "Save (Ctrl+S)", "save");
-    toolbar_.pack_start(*Gtk::manage(new Gtk::Separator(Gtk::ORIENTATION_VERTICAL)), Gtk::PACK_SHRINK, 4);
-    add("edit-undo", "Undo", "Undo (Ctrl+Z)", "undo");
-    add("edit-redo", "Redo", "Redo (Shift+Ctrl+Z)", "redo");
-    toolbar_.pack_start(*Gtk::manage(new Gtk::Separator(Gtk::ORIENTATION_VERTICAL)), Gtk::PACK_SHRINK, 4);
-    add("list-add", "+", "Import media (Ctrl+I)", "import", "Import");
-    add("insert-text", "T", "Add a text title at the playhead (T)", "add-text", "Text");
+    auto gap = [this] {
+        auto *s = Gtk::manage(new Gtk::Separator(Gtk::ORIENTATION_VERTICAL));
+        s->set_margin_top(4);
+        s->set_margin_bottom(4);
+        toolbar_.pack_start(*s, Gtk::PACK_SHRINK, 6);
+    };
+    add("new", "New project (Ctrl+N)", "new");
+    add("open", "Open a project (Ctrl+O)", "open");
+    add("save", "Save (Ctrl+S)", "save");
+    gap();
+    add("undo", "Undo (Ctrl+Z)", "undo");
+    add("redo", "Redo (Shift+Ctrl+Z)", "redo");
+    gap();
+    add("import", "Import video, music and pictures (Ctrl+I)", "import", "Import");
+    add("title", "Add a title at the playhead (T)", "add-text", "Title");
+
+    // Centre: project name and the save state.
     project_label_.get_style_context()->add_class("lve-project-name");
-    toolbar_.set_center_widget(project_label_);
-    auto *exp = icon_button("document-send", "", "Export the video (Ctrl+E)", "Export");
+    project_label_.set_ellipsize(Pango::ELLIPSIZE_MIDDLE);
+    project_label_.set_max_width_chars(40);
+    saved_chip_.get_style_context()->add_class("chip");
+    saved_chip_.set_valign(Gtk::ALIGN_CENTER);
+    title_box_.pack_start(project_label_, Gtk::PACK_SHRINK);
+    title_box_.pack_start(saved_chip_, Gtk::PACK_SHRINK);
+    toolbar_.set_center_widget(title_box_);
+
+    auto *exp = glyph::button("export", "Export the video (Ctrl+E)", "Export", "accent");
     gtk_actionable_set_action_name(GTK_ACTIONABLE(exp->gobj()), "win.export");
-    exp->get_style_context()->add_class("suggested-action");
+    if (auto *icon = dynamic_cast<glyph::Icon *>(static_cast<Gtk::Box *>(exp->get_child())->get_children()[0]))
+        icon->set_color(1, 1, 1);
     toolbar_.pack_end(*exp, Gtk::PACK_SHRINK);
+    auto *help = glyph::button("help", "Keyboard shortcuts (?)", "");
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(help->gobj()), "win.shortcuts");
+    toolbar_.pack_end(*help, Gtk::PACK_SHRINK, 4);
+    auto *search = glyph::button("search", "Search every command (Ctrl+K)", "Search  Ctrl+K");
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(search->gobj()), "win.command-search");
+    search->get_style_context()->add_class("dim");
+    toolbar_.pack_end(*search, Gtk::PACK_SHRINK);
 }
 
 void MainWindow::build_timeline_bar() {
     timeline_bar_.get_style_context()->add_class("lve-timeline-bar");
-    tool_select_ = icon_toggle("edit-select", "\u2196", "Select and move (V)", "");
-    tool_razor_ = icon_toggle("edit-cut", "\u2702", "Razor: click a clip to split it (C)", "");
+    timeline_bar_.set_spacing(2);
+    // Tools: one is on, shown as a lit toggle.
+    tool_select_ = glyph::toggle("select", "Select and move (V)", "Select");
+    tool_razor_ = glyph::toggle("razor", "Razor: click a clip to split it (C)", "Razor");
     tool_select_->set_active(true);
     tool_select_->signal_toggled().connect([this] {
         if (tool_select_->get_active()) {
@@ -492,17 +597,24 @@ void MainWindow::build_timeline_bar() {
     });
     timeline_bar_.pack_start(*tool_select_, Gtk::PACK_SHRINK);
     timeline_bar_.pack_start(*tool_razor_, Gtk::PACK_SHRINK);
-    timeline_bar_.pack_start(*Gtk::manage(new Gtk::Separator(Gtk::ORIENTATION_VERTICAL)), Gtk::PACK_SHRINK, 4);
-    auto addb = [this](const std::string &icon, const std::string &fb, const std::string &tip, const std::string &action) {
-        auto *b = icon_button(icon, fb, tip);
+    auto sep = [this] {
+        auto *s = Gtk::manage(new Gtk::Separator(Gtk::ORIENTATION_VERTICAL));
+        s->set_margin_top(3);
+        s->set_margin_bottom(3);
+        timeline_bar_.pack_start(*s, Gtk::PACK_SHRINK, 6);
+    };
+    sep();
+    auto addb = [this](const std::string &g, const std::string &tip, const std::string &action,
+                       const std::string &label = "") {
+        auto *b = glyph::button(g, tip, label);
         gtk_actionable_set_action_name(GTK_ACTIONABLE(b->gobj()), ("win." + action).c_str());
         timeline_bar_.pack_start(*b, Gtk::PACK_SHRINK);
     };
-    addb("edit-cut", "Split", "Split at the playhead (S)", "split");
-    addb("edit-delete", "Delete", "Delete (Del). Shift+Del closes the gap", "delete");
-    addb("bookmark-new", "Marker", "Add a marker (M)", "marker");
-    timeline_bar_.pack_start(*Gtk::manage(new Gtk::Separator(Gtk::ORIENTATION_VERTICAL)), Gtk::PACK_SHRINK, 4);
-    snap_ = icon_toggle("", "Snap", "Snap edges to clips, markers and the playhead (N)", "");
+    addb("split", "Split at the playhead (S)", "split");
+    addb("trash", "Delete (Del). Shift+Del closes the gap", "delete");
+    addb("marker", "Add a marker (M)", "marker");
+    sep();
+    snap_ = glyph::toggle("magnet", "Snap edges to clips, markers and the playhead (N)", "Snap");
     snap_->set_active(true);
     snap_->signal_toggled().connect([this] {
         timeline_->snapping = snap_->get_active();
@@ -510,31 +622,33 @@ void MainWindow::build_timeline_bar() {
         if (a)
             a->set_state(Glib::Variant<bool>::create(timeline_->snapping));
     });
-    ripple_ = icon_toggle("", "Ripple", "Ripple: trims and deletes move later clips to close gaps", "");
+    ripple_ = glyph::toggle("ripple", "Trims and deletes move later clips so no gap is left", "Close gaps");
     ripple_->signal_toggled().connect([this] { timeline_->ripple = ripple_->get_active(); });
-    link_ = icon_toggle("", "Linked", "Move linked video and audio together (hold Alt to move one)", "");
+    link_ = glyph::toggle("link", "Move and trim a clip's sound with its picture (hold Alt to move one)",
+                          "Keep audio with video");
     link_->set_active(true);
     link_->signal_toggled().connect([this] { timeline_->linked = link_->get_active(); });
     timeline_bar_.pack_start(*snap_, Gtk::PACK_SHRINK);
     timeline_bar_.pack_start(*ripple_, Gtk::PACK_SHRINK);
     timeline_bar_.pack_start(*link_, Gtk::PACK_SHRINK);
 
-    auto *fit = icon_button("zoom-fit-best", "Fit", "Zoom to fit (\\)");
+    auto *fit = glyph::button("fit", "Zoom to fit (\\)", "Fit");
     gtk_actionable_set_action_name(GTK_ACTIONABLE(fit->gobj()), "win.zoom-fit");
     timeline_bar_.pack_end(*fit, Gtk::PACK_SHRINK);
-    auto *zin = icon_button("zoom-in", "+", "Zoom in (=)");
+    auto *zin = glyph::button("zoomin", "Zoom in (=)");
     gtk_actionable_set_action_name(GTK_ACTIONABLE(zin->gobj()), "win.zoom-in");
     timeline_bar_.pack_end(*zin, Gtk::PACK_SHRINK);
-    zoom_.set_range(std::log2(2.0), std::log2(800.0));
+    zoom_.set_range(std::log2(1.0), std::log2(600.0));
     zoom_.set_draw_value(false);
-    zoom_.set_size_request(140, -1);
+    zoom_.set_size_request(130, -1);
+    zoom_.get_style_context()->add_class("slim");
     zoom_.set_value(std::log2(timeline_->zoom()));
     zoom_.signal_value_changed().connect([this] {
         if (!syncing_zoom_)
-            timeline_->set_zoom(std::pow(2.0, zoom_.get_value()));
+            timeline_->set_zoom(std::pow(2.0, zoom_.get_value()), -1, false);
     });
     timeline_bar_.pack_end(zoom_, Gtk::PACK_SHRINK);
-    auto *zout = icon_button("zoom-out", "\u2212", "Zoom out (-)");
+    auto *zout = glyph::button("zoomout", "Zoom out (-)");
     gtk_actionable_set_action_name(GTK_ACTIONABLE(zout->gobj()), "win.zoom-out");
     timeline_bar_.pack_end(*zout, Gtk::PACK_SHRINK);
 }
@@ -544,7 +658,21 @@ void MainWindow::build_timeline_bar() {
 void MainWindow::update_title() {
     const std::string name = editor_.display_name();
     set_title((editor_.dirty() ? "\u2022 " : "") + name + " \u2014 Lunduke Video Editor");
-    project_label_.set_text(name + (editor_.dirty() ? "  (unsaved)" : ""));
+    project_label_.set_text(name);
+    auto sc = saved_chip_.get_style_context();
+    const bool empty = editor_.project.duration() == 0 && editor_.project.media.empty();
+    if (editor_.dirty() && !empty) {
+        saved_chip_.set_text("Unsaved changes");
+        sc->remove_class("chip-ok");
+        sc->add_class("chip-busy");
+    } else {
+        saved_chip_.set_text(editor_.path().empty() ? "New project" : "\u2713 Saved");
+        sc->remove_class("chip-busy");
+        if (editor_.path().empty())
+            sc->remove_class("chip-ok");
+        else
+            sc->add_class("chip-ok");
+    }
 }
 
 void MainWindow::update_actions() {
@@ -559,7 +687,9 @@ void MainWindow::update_actions() {
     enable("split", p.duration() > 0);
     enable("toggle-link", editable && (c->link || (c->pair && p.clip(c->pair))));
     enable("detach-audio", editable && c->link && p.track_of(id)->kind != TrackKind::Audio);
-    enable("crossfade", editable && p.previous_adjacent(id) && c->transition == 0);
+    const bool can_trans = editable && p.previous_adjacent(id);
+    for (const char *a : {"crossfade", "dip-black", "dip-white", "wipe", "slide"})
+        enable(a, can_trans);
     enable("no-crossfade", editable && c->transition > 0);
     enable("reset-placement", editable && c->kind != ClipKind::Text && p.track_of(id)->picture());
     enable("export", p.duration() > 0);
@@ -580,7 +710,9 @@ void MainWindow::update_status() {
                       a.queued > 1 ? (" + " + std::to_string(a.queued - 1) + " more").c_str() : "");
         right = buf;
     } else if (a.proxies_wanted > 0) {
-        right = "Proxies " + std::to_string(a.proxies_ready) + "/" + std::to_string(a.proxies_wanted);
+        right = a.proxies_ready >= a.proxies_wanted
+                    ? std::string("\u2713 Smooth preview ready")
+                    : "Making smooth preview " + std::to_string(a.proxies_ready) + "/" + std::to_string(a.proxies_wanted);
     }
     const std::string q = preview_->quality();
     right += (right.empty() ? "" : "   \u00b7   ") + std::string("Preview ") +
@@ -623,7 +755,7 @@ bool MainWindow::confirm_discard() {
     d.set_secondary_text("Your changes will be lost if you don't save them.");
     d.add_button("Do_n't Save", Gtk::RESPONSE_NO);
     d.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
-    d.add_button("_Save", Gtk::RESPONSE_YES);
+    d.add_button("_Save", Gtk::RESPONSE_YES)->get_style_context()->add_class("suggested-action");
     d.set_default_response(Gtk::RESPONSE_YES);
     const int r = d.run();
     d.hide();
@@ -665,6 +797,18 @@ void MainWindow::cmd_new() {
     hint("New project");
 }
 
+// Where Open and Import start: the project's folder, else Videos, else home
+// (GTK's default, Recent, is often empty on a fresh install).
+static std::string start_folder(const std::string &project_path) {
+    if (!project_path.empty()) {
+        const std::string dir = Glib::path_get_dirname(project_path);
+        if (Glib::file_test(dir, Glib::FILE_TEST_IS_DIR))
+            return dir;
+    }
+    const char *v = g_get_user_special_dir(G_USER_DIRECTORY_VIDEOS);
+    return v && Glib::file_test(v, Glib::FILE_TEST_IS_DIR) ? v : Glib::get_home_dir();
+}
+
 void MainWindow::cmd_open() {
     if (!confirm_discard())
         return;
@@ -675,6 +819,7 @@ void MainWindow::cmd_open() {
     f->set_name("Lunduke Video Editor projects");
     f->add_pattern("*.lve");
     d.add_filter(f);
+    d.set_current_folder(start_folder(editor_.path()));
     if (d.run() != Gtk::RESPONSE_ACCEPT)
         return;
     const std::string path = d.get_filename();
@@ -739,6 +884,7 @@ void MainWindow::cmd_import() {
     all->set_name("All files");
     all->add_pattern("*");
     d.add_filter(all);
+    d.set_current_folder(start_folder(editor_.path()));
     if (d.run() != Gtk::RESPONSE_ACCEPT)
         return;
     std::vector<std::string> files = d.get_filenames();
@@ -780,8 +926,10 @@ void MainWindow::place_from_bin(const std::string &id) {
         cmd_add_text(id.substr(6));
         return;
     }
-    if (id == "transition:crossfade") {
-        cmd_crossfade(true);
+    if (id.rfind("transition:", 0) == 0) {
+        TransitionType type = TransitionType::Crossfade;
+        transition_from_key(id.substr(11), type);
+        cmd_transition(type);
         return;
     }
     const int clip = editor_.place(id, editor_.playhead(), 0);
@@ -792,17 +940,45 @@ void MainWindow::place_from_bin(const std::string &id) {
 }
 
 void MainWindow::cmd_export() {
+    if (export_) {
+        export_->present();
+        return;
+    }
     if (editor_.project.duration() <= 0) {
         hint("Nothing to export: the timeline is empty");
         return;
     }
     preview_->pause();
     export_ = std::make_unique<ExportDialog>(*this, editor_);
+    // The editor stays usable while it renders: progress also shows in the
+    // status bar, and closing the dialog keeps the export going.
+    export_->signal_progress.connect([this](double f) {
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "Exporting %.0f%%  \u2197", f * 100);
+        export_chip_.set_label(buf);
+        export_chip_.show();
+    });
+    export_->signal_finished.connect([this](bool ok, std::string path) {
+        export_chip_.hide();
+        // Finished while hidden: nothing will show it again, so let it go.
+        Glib::signal_idle().connect_once([this] {
+            if (export_ && !export_->get_visible() && !export_->running())
+                export_.reset();
+        });
+        if (ok) {
+            toast("Exported " + Glib::path_get_basename(path), path);
+            auto app = get_application();
+            if (app && !is_active()) {
+                auto n = Gio::Notification::create("Your video is ready");
+                n->set_body(Glib::path_get_basename(path) + " finished exporting.");
+                app->send_notification("export-done", n);
+            }
+        }
+    });
     export_->signal_hide().connect([this] {
         Glib::signal_idle().connect_once([this] {
-            if (export_ && !export_->last_file().empty())
-                hint("Exported " + export_->last_file());
-            export_.reset();
+            if (export_ && !export_->running())
+                export_.reset();
         });
     });
     export_->show();
@@ -862,14 +1038,70 @@ void MainWindow::cmd_project_settings() {
 void MainWindow::check_recovery() {
     auto list = Editor::find_recoveries();
     for (const auto &r : list) {
-        const std::string name = r.original.empty() ? "an untitled project" : "\u201c" + Glib::path_get_basename(r.original) + "\u201d";
-        Gtk::MessageDialog d(*this, "Recover unsaved changes?", false, Gtk::MESSAGE_QUESTION, Gtk::BUTTONS_NONE, true);
-        d.set_secondary_text("Lunduke Video Editor did not close normally. An autosave of " + name + " from " + r.when +
-                             " was found.");
-        d.add_button("_Discard", Gtk::RESPONSE_NO);
-        d.add_button("_Later", Gtk::RESPONSE_CANCEL);
-        d.add_button("_Recover", Gtk::RESPONSE_YES);
+        const std::string name = r.original.empty() ? "Untitled project" : Glib::path_get_basename(r.original);
+        // What is in the autosave: counts and a picture from it.
+        Project saved;
+        std::string err;
+        const bool readable = load_project(r.autosave, saved, &err);
+        int clips = 0, tracks = 0;
+        for (const auto &t : saved.tracks) {
+            clips += int(t.clips.size());
+            tracks += t.clips.empty() ? 0 : 1;
+        }
+        Gtk::Dialog d("Recover your work", *this, true);
+        d.get_style_context()->add_class("lve-recovery");
+        d.set_resizable(false);
+        auto *body = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 16));
+        body->set_border_width(18);
+        auto *thumb = Gtk::manage(new Gtk::DrawingArea());
+        thumb->set_size_request(224, 126);
+        Glib::RefPtr<Gdk::Pixbuf> pb;
+        if (readable && saved.duration() > 0)
+            pb = ui::frame_pixbuf(saved, saved.duration() / 3, 224);
+        thumb->signal_draw().connect([pb](const Cairo::RefPtr<Cairo::Context> &cr) {
+            theme::rounded_rect(cr, 0, 0, 224, 126, 8);
+            cr->clip();
+            cr->set_source_rgb(0.10, 0.12, 0.15);
+            cr->paint();
+            if (pb) {
+                Gdk::Cairo::set_source_pixbuf(cr, pb, 0, (126 - pb->get_height()) / 2.0);
+                cr->paint();
+            } else {
+                theme::draw_mark(cr, 224 / 2.0 - 24, 126 / 2.0 - 24, 48);
+            }
+            return true;
+        });
+        thumb->set_valign(Gtk::ALIGN_START);
+        body->pack_start(*thumb, Gtk::PACK_SHRINK);
+        auto *col = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 6));
+        auto *title = Gtk::manage(new Gtk::Label("We saved your work"));
+        title->get_style_context()->add_class("big-title");
+        title->set_xalign(0);
+        col->pack_start(*title, Gtk::PACK_SHRINK);
+        auto *what = Gtk::manage(new Gtk::Label());
+        what->set_markup("<b>" + Glib::Markup::escape_text(name) + "</b>");
+        what->set_xalign(0);
+        col->pack_start(*what, Gtk::PACK_SHRINK);
+        std::string detail = "Autosaved " + r.when;
+        if (readable)
+            detail += "\n" + std::to_string(clips) + (clips == 1 ? " clip" : " clips") + " on " + std::to_string(tracks) +
+                      (tracks == 1 ? " track" : " tracks") + "  \u00b7  " +
+                      format_time(saved.duration(), saved.fps()) + " long";
+        col->pack_start(*dim_text(detail), Gtk::PACK_SHRINK);
+        col->pack_start(*dim_text("The editor closed before this was saved. Recover it to keep working, "
+                                  "then save it.", true),
+                        Gtk::PACK_SHRINK);
+        body->pack_start(*col, Gtk::PACK_EXPAND_WIDGET);
+        d.get_content_area()->pack_start(*body, Gtk::PACK_EXPAND_WIDGET);
+        auto *later = d.add_button("Ask me later", Gtk::RESPONSE_CANCEL);
+        auto *fresh = d.add_button("Start fresh", Gtk::RESPONSE_NO);
+        auto *recover = d.add_button("Recover", Gtk::RESPONSE_YES);
+        recover->get_style_context()->add_class("accent");
+        fresh->set_tooltip_text("Delete this autosave and start with an empty project");
+        later->set_tooltip_text("Keep the autosave; you'll be asked next time");
         d.set_default_response(Gtk::RESPONSE_YES);
+        d.show_all();
+        recover->grab_focus();
         const int res = d.run();
         d.hide();
         if (res == Gtk::RESPONSE_NO) {
@@ -889,7 +1121,7 @@ void MainWindow::check_recovery() {
             Editor::discard_recovery(r);
             timeline_->zoom_to_fit();
             preview_->seek(0);
-            hint("Recovered. Save to keep the changes.");
+            toast("Recovered. Save to keep the changes.");
             break;
         }
     }
@@ -976,59 +1208,40 @@ void MainWindow::cmd_crossfade(bool on) {
         return;
     }
     const Micros len = on ? kSecond : 0;
-    if (!editor_.edit(on ? "Crossfade" : "Remove crossfade",
+    if (!editor_.edit(on ? "Crossfade" : "Remove transition",
                       [=](Project &p) { return p.editable(id) && p.set_transition(id, len) >= 0; }))
         hint("A crossfade needs a clip right before this one on the same track");
+}
+
+void MainWindow::cmd_transition(TransitionType type, int clip) {
+    const int id = clip ? clip : editor_.selected();
+    if (!editor_.project.clip(id) || !editor_.project.previous_adjacent(id)) {
+        hint("Select the second of two touching clips, or drop the transition on the cut between them");
+        return;
+    }
+    const bool ok = editor_.edit(std::string(transition_name(type)), [=](Project &p) {
+        Clip *c = p.clip(id);
+        if (!c || !p.editable(id))
+            return false;
+        if (c->transition <= 0 && p.set_transition(id, kSecond) < 0)
+            return false;
+        c->transition_type = type;
+        p.touch();
+        return true;
+    });
+    if (ok) {
+        editor_.select(id);
+        hint(std::string(transition_name(type)) + " into \u201c" + editor_.project.clip(id)->name + "\u201d");
+    } else {
+        hint("A transition needs a clip right before this one on the same track");
+    }
 }
 
 void MainWindow::cmd_add_text(const std::string &preset) {
     const Micros t = editor_.project.frame_floor(editor_.playhead());
     int new_id = 0;
     editor_.edit("Add text", [&](Project &p) {
-        Clip c;
-        c.kind = ClipKind::Text;
-        c.fit = false;
-        c.start = t;
-        c.in = 0;
-        c.out = 5 * kSecond;
-        TextStyle &s = c.text;
-        if (preset == "Title card") {
-            s.text = "Big Title\nA subtitle";
-            s.size = 96;
-            s.align = 1;
-            s.box = false;
-            s.accent = 0;
-            s.outline_width = 3;
-            s.anim_in = s.anim_out = TextAnim::Fade;
-        } else if (preset == "Caption") {
-            s.text = "Caption text";
-            s.size = 36;
-            s.bold = false;
-            s.align = 1;
-            s.accent = 0;
-            s.anim_in = s.anim_out = TextAnim::None;
-        } else if (preset == "End slate") {
-            s.text = "Thanks for watching\nlunduke.com";
-            s.size = 72;
-            s.align = 1;
-            s.anim_in = TextAnim::SlideUp;
-        } else {  // Lower third
-            s.text = "Name Here\nTitle or topic";
-            s.anim_in = TextAnim::SlideUp;
-        }
-        c.name = s.text.substr(0, s.text.find('\n'));
-        int w = 0, h = 0;
-        text_size(s, 1.0, w, h);
-        if (preset == "Lower third") {
-            c.xf.x = std::round(p.width * 0.06);
-            c.xf.y = std::round(p.height * 0.72);
-        } else if (preset == "Caption") {
-            c.xf.x = std::round((p.width - w) / 2.0);
-            c.xf.y = std::round(p.height * 0.94 - h);
-        } else {
-            c.xf.x = std::round((p.width - w) / 2.0);
-            c.xf.y = std::round((p.height - h) / 2.0);
-        }
+        Clip c = ui::title_preset(preset, p, t);
         int track = 0;
         for (const auto &tr : p.tracks)
             if (tr.kind == TrackKind::Overlay && !tr.locked && p.is_free(tr.id, c.start, c.duration())) {
@@ -1153,8 +1366,17 @@ void MainWindow::clip_menu(int clip, GdkEventButton *e) {
     sep(context_menu_);
     item(context_menu_, "_Link / Unlink Audio", "toggle-link", "<Primary>l");
     item(context_menu_, "Detach _Audio", "detach-audio");
-    item(context_menu_, "Add _Crossfade (1 s)", "crossfade");
-    item(context_menu_, "_Remove Crossfade", "no-crossfade");
+    // Same wording as the Clip menu: five transition types, one Remove.
+    auto *trans = Gtk::manage(new Gtk::MenuItem("_Transition In", true));
+    auto *tm = Gtk::manage(new Gtk::Menu());
+    trans->set_submenu(*tm);
+    item(*tm, "_Crossfade", "crossfade");
+    item(*tm, "Dip to _Black", "dip-black");
+    item(*tm, "Dip to _White", "dip-white");
+    item(*tm, "_Wipe", "wipe");
+    item(*tm, "_Slide", "slide");
+    context_menu_.append(*trans);
+    item(context_menu_, "_Remove Transition", "no-crossfade");
     sep(context_menu_);
     auto *fx = Gtk::manage(new Gtk::MenuItem("_Effects", true));
     fx->set_submenu(*effects_menu());
@@ -1165,7 +1387,7 @@ void MainWindow::clip_menu(int clip, GdkEventButton *e) {
         if (c && c->kind == ClipKind::Text)
             inspector_->show_text_tab();
         else
-            inspector_->set_current_page(0);
+            inspector_->show_clip_tab();
     });
     context_menu_.append(*props);
     context_menu_.show_all();
@@ -1176,11 +1398,39 @@ void MainWindow::clip_menu(int clip, GdkEventButton *e) {
 
 bool MainWindow::on_key_press_event(GdkEventKey *e) {
     const guint mods = e->state & (GDK_CONTROL_MASK | GDK_SHIFT_MASK | GDK_MOD1_MASK);
+    // Esc during a drag puts everything back as it was before the drag.
+    // Otherwise Esc is Select None (below).
+    if (!mods && e->keyval == GDK_KEY_Escape && editor_.dragging()) {
+        timeline_->cancel_drag();
+        preview_->cancel_drag();
+        editor_.cancel_drag();
+        hint("Drag cancelled");
+        return true;
+    }
     // Typing in a text field gets every key that has no Ctrl.
     if (is_text_widget(get_focus()) && !(mods & GDK_CONTROL_MASK))
         return Gtk::ApplicationWindow::on_key_press_event(e);
+    if (palette_.get_visible()) {
+        if (e->keyval == GDK_KEY_Escape) {
+            hide_overlays();
+            return true;
+        }
+        return Gtk::ApplicationWindow::on_key_press_event(e);
+    }
+    if (e->keyval == GDK_KEY_Escape && (shortcuts_.get_visible() || tour_.get_visible())) {
+        hide_overlays();
+        return true;
+    }
     if (fullscreen_ && e->keyval == GDK_KEY_Escape) {
         cmd_fullscreen();
+        return true;
+    }
+    if (!(mods & GDK_CONTROL_MASK) && e->keyval == GDK_KEY_question) {
+        show_shortcuts(!shortcuts_.get_visible());
+        return true;
+    }
+    if (!mods && e->keyval == GDK_KEY_Tab) {
+        set_focus_mode(!focus_mode_);
         return true;
     }
     if (!(mods & GDK_CONTROL_MASK)) {
@@ -1192,14 +1442,19 @@ bool MainWindow::on_key_press_event(GdkEventKey *e) {
         case GDK_KEY_k: case GDK_KEY_K: preview_->shuttle(0); return true;
         case GDK_KEY_l: case GDK_KEY_L: preview_->shuttle(1); return true;
         case GDK_KEY_Left:
+            if (!alt && preview_->picture_focused() && preview_->nudge(shift ? -10 : -1, 0)) return true;
             if (alt) cmd_nudge(shift ? -10 : -1); else preview_->step(shift ? -10 : -1);
             return true;
         case GDK_KEY_Right:
+            if (!alt && preview_->picture_focused() && preview_->nudge(shift ? 10 : 1, 0)) return true;
             if (alt) cmd_nudge(shift ? 10 : 1); else preview_->step(shift ? 10 : 1);
             return true;
         case GDK_KEY_Home: preview_->seek(0); return true;
         case GDK_KEY_End: preview_->seek(dur); return true;
         case GDK_KEY_Up: case GDK_KEY_Down: {
+            if (preview_->picture_focused() &&
+                preview_->nudge(0, (e->keyval == GDK_KEY_Up ? -1 : 1) * (shift ? 10 : 1)))
+                return true;
             // Previous / next edit point.
             const Micros now = editor_.playhead();
             auto pts = editor_.project.snap_points({});
@@ -1235,18 +1490,419 @@ bool MainWindow::on_key_press_event(GdkEventKey *e) {
     return Gtk::ApplicationWindow::on_key_press_event(e);
 }
 
-void MainWindow::cmd_shortcuts() {
-    Gtk::MessageDialog d(*this, "Keyboard shortcuts", false, Gtk::MESSAGE_INFO, Gtk::BUTTONS_CLOSE, true);
-    d.set_secondary_text(
-        "Space\tPlay / pause\nJ  K  L\tShuttle back / pause / forward (press again for 2\u00d7, 4\u00d7)\n"
-        "Left / Right\tOne frame (Shift: 10)\nUp / Down\tPrevious / next edit point\nHome / End\tStart / end\n"
-        "Alt+Left / Right\tNudge the selected clip\nS\tSplit at the playhead\nDelete\tDelete clip\n"
-        "Shift+Delete\tRipple delete\nV / C\tSelect / razor tool\nN\tSnapping on/off\nM\tMarker\nI / O\tIn / out point\n"
-        "T\tAdd text\n= / -  /  \\\tZoom in / out / fit\nCtrl+L\tLink / unlink audio\nCtrl+Z / Shift+Ctrl+Z\tUndo / redo\n"
-        "Ctrl+S / O / N\tSave / open / new\nCtrl+I / E\tImport / export\nF11\tFullscreen preview\n\n"
-        "Timeline: drag a clip edge to trim (Shift: ripple), Alt+drag moves one half of a linked clip, "
-        "Ctrl+wheel zooms, drag the line in an audio clip to set its volume.");
-    d.run();
+void MainWindow::cmd_shortcuts() { show_shortcuts(!shortcuts_.get_visible()); }
+
+// ---------------------------------------------------------------- overlays
+
+namespace {
+Gtk::Box *kbd_row(const std::string &keys, const std::string &what) {
+    auto *row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8));
+    auto *kb = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 3));
+    kb->set_size_request(130, -1);
+    std::string k = keys;
+    std::size_t pos = 0;
+    while (pos <= k.size()) {
+        const std::size_t sp = k.find(' ', pos);
+        const std::string part = k.substr(pos, sp == std::string::npos ? std::string::npos : sp - pos);
+        if (!part.empty()) {
+            auto *l = Gtk::manage(new Gtk::Label(part));
+            l->get_style_context()->add_class("kbd");
+            kb->pack_start(*l, Gtk::PACK_SHRINK);
+        }
+        if (sp == std::string::npos)
+            break;
+        pos = sp + 1;
+    }
+    row->pack_start(*kb, Gtk::PACK_SHRINK);
+    auto *l = Gtk::manage(new Gtk::Label(what));
+    l->set_xalign(0);
+    row->pack_start(*l, Gtk::PACK_EXPAND_WIDGET);
+    return row;
+}
+}  // namespace
+
+void MainWindow::build_overlays() {
+    // Command search (Ctrl+K): every menu command by name.
+    palette_.get_style_context()->add_class("overlay-card");
+    palette_.set_halign(Gtk::ALIGN_CENTER);
+    palette_.set_valign(Gtk::ALIGN_START);
+    palette_.set_margin_top(70);
+    palette_.set_size_request(520, -1);
+    palette_entry_.set_placeholder_text("Type a command: split, crossfade, export\u2026");
+    palette_.pack_start(palette_entry_, Gtk::PACK_SHRINK);
+    auto *ps = Gtk::manage(new Gtk::ScrolledWindow());
+    ps->set_policy(Gtk::POLICY_NEVER, Gtk::POLICY_AUTOMATIC);
+    ps->set_min_content_height(300);
+    ps->set_max_content_height(300);
+    ps->add(palette_list_);
+    palette_list_.set_selection_mode(Gtk::SELECTION_BROWSE);
+    palette_.pack_start(*ps, Gtk::PACK_EXPAND_WIDGET);
+    palette_.pack_start(*dim_text("\u2191\u2193 to pick, Enter to run, Esc to close"), Gtk::PACK_SHRINK);
+    palette_entry_.signal_search_changed().connect([this] { filter_palette(); });
+    palette_entry_.signal_activate().connect([this] {
+        if (auto *row = palette_list_.get_selected_row())
+            row->activate();
+    });
+    palette_entry_.signal_key_press_event().connect(
+        [this](GdkEventKey *e) {
+            if (e->keyval == GDK_KEY_Escape) {
+                hide_overlays();
+                return true;
+            }
+            if (e->keyval != GDK_KEY_Down && e->keyval != GDK_KEY_Up)
+                return false;
+            auto *row = palette_list_.get_selected_row();
+            int i = row ? row->get_index() : -1;
+            for (int tries = 0; tries < 200; ++tries) {
+                i += e->keyval == GDK_KEY_Down ? 1 : -1;
+                auto *r = palette_list_.get_row_at_index(i);
+                if (!r)
+                    break;
+                if (r->get_child_visible() && r->get_visible()) {
+                    palette_list_.select_row(*r);
+                    break;
+                }
+            }
+            return true;
+        },
+        false);
+    palette_list_.signal_row_activated().connect([this](Gtk::ListBoxRow *row) {
+        const int i = std::atoi(row->get_name().c_str());
+        hide_overlays();
+        if (i >= 0 && i < int(commands_.size()) && commands_[i].item && commands_[i].item->get_sensitive())
+            commands_[i].item->activate();
+        else
+            hint("That command isn't available right now");
+    });
+    window_overlay_.add_overlay(palette_);
+
+    // Shortcuts (?).
+    shortcuts_.get_style_context()->add_class("overlay-card");
+    shortcuts_.set_halign(Gtk::ALIGN_CENTER);
+    shortcuts_.set_valign(Gtk::ALIGN_CENTER);
+    auto *sh = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8));
+    auto *sht = Gtk::manage(new Gtk::Label("Keyboard shortcuts"));
+    sht->get_style_context()->add_class("h1");
+    sht->set_xalign(0);
+    sh->pack_start(*sht, Gtk::PACK_EXPAND_WIDGET);
+    auto *shx = glyph::button("x", "Close (Esc)");
+    shx->signal_clicked().connect([this] { hide_overlays(); });
+    sh->pack_end(*shx, Gtk::PACK_SHRINK);
+    shortcuts_.pack_start(*sh, Gtk::PACK_SHRINK);
+    auto *cols = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 28));
+    const std::vector<std::vector<std::pair<const char *, const char *>>> groups = {
+        {{"Space", "Play / pause"}, {"J K L", "Shuttle back / stop / forward"}, {"\u2190 \u2192", "One frame (Shift: 10)"},
+         {"\u2191 \u2193", "Previous / next cut"}, {"Home End", "Start / end"}, {"I O", "In / out point"},
+         {"M", "Add a marker"}, {"F11", "Fullscreen preview"}, {"Tab", "Focus mode"}},
+        {{"S", "Split at the playhead"}, {"Del", "Delete clip"}, {"Shift Del", "Delete and close the gap"},
+         {"V C", "Select / razor tool"}, {"N", "Snapping on / off"}, {"Alt \u2190 \u2192", "Nudge the clip"},
+         {"T", "Add a title"}, {"= - \\", "Zoom in / out / fit"}, {"Ctrl L", "Link / unlink audio"}},
+        {{"Ctrl K", "Search commands"}, {"Ctrl Z", "Undo"}, {"Shift Ctrl Z", "Redo"}, {"Ctrl S", "Save"},
+         {"Ctrl I", "Import"}, {"Ctrl E", "Export"}, {"?", "This list"}}};
+    for (const auto &g : groups) {
+        auto *c = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 5));
+        for (const auto &[k, w] : g)
+            c->pack_start(*kbd_row(k, w), Gtk::PACK_SHRINK);
+        cols->pack_start(*c, Gtk::PACK_SHRINK);
+    }
+    shortcuts_.pack_start(*cols, Gtk::PACK_SHRINK);
+    shortcuts_.pack_start(*dim_text("On the timeline: drag a clip edge to trim (Shift closes the gap), Alt+drag moves "
+                                    "one half of a linked clip, Ctrl+wheel zooms, drag the line in a sound clip to set "
+                                    "its volume. Double-click a divider to reset it."),
+                          Gtk::PACK_SHRINK);
+    window_overlay_.add_overlay(shortcuts_);
+
+    // Quick tour: three short cards, bottom right.
+    tour_.get_style_context()->add_class("overlay-card");
+    tour_.set_halign(Gtk::ALIGN_END);
+    tour_.set_valign(Gtk::ALIGN_END);
+    tour_.set_margin_end(24);
+    tour_.set_margin_bottom(46);
+    tour_.set_size_request(330, -1);
+    tour_step_.get_style_context()->add_class("cap");
+    tour_step_.set_xalign(0);
+    tour_title_.get_style_context()->add_class("h1");
+    tour_title_.set_xalign(0);
+    tour_text_.set_xalign(0);
+    tour_text_.set_line_wrap(true);
+    tour_text_.set_max_width_chars(42);
+    tour_text_.get_style_context()->add_class("dim");
+    tour_.pack_start(tour_step_, Gtk::PACK_SHRINK);
+    tour_.pack_start(tour_title_, Gtk::PACK_SHRINK);
+    tour_.pack_start(tour_text_, Gtk::PACK_SHRINK);
+    auto *tb = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
+    auto *skip = Gtk::manage(new Gtk::Button("Skip tour"));
+    skip->get_style_context()->add_class("flat");
+    tour_next_ = Gtk::manage(new Gtk::Button("Next"));
+    tour_next_->get_style_context()->add_class("accent");
+    tb->pack_start(*skip, Gtk::PACK_SHRINK);
+    tb->pack_end(*tour_next_, Gtk::PACK_SHRINK);
+    tour_.pack_start(*tb, Gtk::PACK_SHRINK);
+    skip->signal_clicked().connect([this] {
+        app_settings::set_bool("tour-seen", true);
+        hide_overlays();
+    });
+    tour_next_->signal_clicked().connect([this] { show_tour(tour_index_ + 1); });
+    window_overlay_.add_overlay(tour_);
+
+    // Toasts: a short note at the top with an optional action.
+    auto *tbox = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 10));
+    tbox->get_style_context()->add_class("app-notification");
+    tbox->pack_start(toast_label_, Gtk::PACK_SHRINK);
+    tbox->pack_start(toast_actions_, Gtk::PACK_SHRINK);
+    toast_.add(*tbox);
+    toast_.set_halign(Gtk::ALIGN_CENTER);
+    toast_.set_valign(Gtk::ALIGN_START);
+    toast_.set_transition_type(Gtk::REVEALER_TRANSITION_TYPE_SLIDE_DOWN);
+    toast_.set_transition_duration(180);
+    window_overlay_.add_overlay(toast_);
+    for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{&palette_, &shortcuts_, &tour_})
+        w->set_no_show_all(true);
+    for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{&palette_, &shortcuts_, &tour_}) {
+        // show_all() on the card's contents once, then the card itself toggles.
+        if (auto *c = dynamic_cast<Gtk::Container *>(w))
+            for (auto *ch : c->get_children())
+                ch->show_all();
+    }
+}
+
+void MainWindow::collect_commands(Gtk::MenuShell &shell, const std::string &prefix) {
+    for (auto *w : shell.get_children()) {
+        auto *mi = dynamic_cast<Gtk::MenuItem *>(w);
+        if (!mi || dynamic_cast<Gtk::SeparatorMenuItem *>(w))
+            continue;
+        std::string label = mi->get_label();
+        label.erase(std::remove(label.begin(), label.end(), '_'), label.end());
+        if (auto *sub = mi->get_submenu()) {
+            if (sub != &recent_menu_)
+                collect_commands(*sub, prefix.empty() ? label : prefix + " \u203a " + label);
+            continue;
+        }
+        Command c;
+        c.label = label;
+        c.path = prefix;
+        c.item = mi;
+        if (auto *al = dynamic_cast<Gtk::AccelLabel *>(mi->get_child())) {
+            guint key = 0;
+            Gdk::ModifierType mods;
+            al->get_accel(key, mods);
+            if (key)
+                c.accel = gtk_accelerator_get_label(key, GdkModifierType(mods));
+        }
+        commands_.push_back(c);
+    }
+}
+
+void MainWindow::show_palette() {
+    hide_overlays();
+    if (commands_.empty()) {
+        collect_commands(menubar_, "");
+        for (std::size_t i = 0; i < commands_.size(); ++i) {
+            const auto &c = commands_[i];
+            auto *row = Gtk::manage(new Gtk::ListBoxRow());
+            row->set_name(std::to_string(i));
+            row->get_style_context()->add_class("cmd-row");
+            auto *b = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8));
+            auto *l = Gtk::manage(new Gtk::Label(c.label));
+            l->set_xalign(0);
+            b->pack_start(*l, Gtk::PACK_SHRINK);
+            auto *pth = Gtk::manage(new Gtk::Label(c.path));
+            pth->get_style_context()->add_class("cmd-path");
+            b->pack_start(*pth, Gtk::PACK_SHRINK);
+            if (!c.accel.empty()) {
+                auto *k = Gtk::manage(new Gtk::Label(c.accel));
+                k->get_style_context()->add_class("kbd");
+                b->pack_end(*k, Gtk::PACK_SHRINK);
+            }
+            row->add(*b);
+            palette_list_.append(*row);
+        }
+        palette_list_.show_all();
+    }
+    palette_entry_.set_text("");
+    filter_palette();
+    palette_.show();
+    palette_entry_.grab_focus();
+}
+
+void MainWindow::filter_palette() {
+    const Glib::ustring q = palette_entry_.get_text().lowercase();
+    Gtk::ListBoxRow *first = nullptr;
+    for (std::size_t i = 0; i < commands_.size(); ++i) {
+        auto *row = palette_list_.get_row_at_index(int(i));
+        if (!row)
+            continue;
+        const auto &c = commands_[i];
+        const Glib::ustring hay = Glib::ustring(c.label + " " + c.path).lowercase();
+        // Every word typed must appear.
+        bool match = true;
+        std::size_t pos = 0;
+        while (match && pos < q.size()) {
+            std::size_t sp = q.find(' ', pos);
+            const Glib::ustring word = q.substr(pos, sp == Glib::ustring::npos ? Glib::ustring::npos : sp - pos);
+            if (!word.empty() && hay.find(word) == Glib::ustring::npos)
+                match = false;
+            if (sp == Glib::ustring::npos)
+                break;
+            pos = sp + 1;
+        }
+        const bool on = match && c.item && c.item->get_sensitive();
+        row->set_visible(match);
+        row->set_sensitive(on || !c.item);
+        if (match && on && !first)
+            first = row;
+    }
+    if (first)
+        palette_list_.select_row(*first);
+    else
+        palette_list_.unselect_all();
+}
+
+void MainWindow::hide_overlays() {
+    palette_.hide();
+    shortcuts_.hide();
+    tour_.hide();
+}
+
+void MainWindow::show_shortcuts(bool on) {
+    hide_overlays();
+    shortcuts_.set_visible(on);
+}
+
+void MainWindow::show_tour(int step) {
+    struct Step {
+        const char *title, *text;
+    };
+    static const Step steps[] = {
+        {"Bring in your clips", "Click Import (or drop files on the media bin). Video, music and pictures all work."},
+        {"Put them on the timeline", "Drag clips from the bin onto the timeline, or double-click one to add it at "
+                                     "the playhead. Clips snap to cuts and markers."},
+        {"Trim and split", "Drag a clip's edge to trim it. Press S to split at the playhead. Drop a transition from "
+                           "the bin onto a cut between two clips."},
+        {"Share it", "When it looks right, press Export. Pick a preset; the editor stays usable while it renders. "
+                     "Press ? any time for shortcuts, or Ctrl+K to search commands."},
+    };
+    constexpr int n = int(sizeof steps / sizeof steps[0]);
+    if (step >= n) {
+        app_settings::set_bool("tour-seen", true);
+        hide_overlays();
+        return;
+    }
+    hide_overlays();
+    tour_index_ = step;
+    tour_step_.set_text("QUICK TOUR  \u00b7  " + std::to_string(step + 1) + " OF " + std::to_string(n));
+    tour_title_.set_text(steps[step].title);
+    tour_text_.set_text(steps[step].text);
+    tour_next_->set_label(step == n - 1 ? "Got it" : "Next");
+    tour_.show();
+}
+
+void MainWindow::toast(const std::string &text, const std::string &path) {
+    toast_label_.set_text(text);
+    toast_path_ = path;
+    for (auto *w : toast_actions_.get_children()) {
+        toast_actions_.remove(*w);
+        delete w;
+    }
+    if (!path.empty()) {
+        auto add = [this](const char *label, std::function<void()> fn) {
+            auto *b = new Gtk::Button(label);
+            b->get_style_context()->add_class("link-like");
+            b->signal_clicked().connect(fn);
+            toast_actions_.pack_start(*b, Gtk::PACK_SHRINK);
+        };
+        add("Show in folder", [this] {
+            try {
+                Gio::AppInfo::launch_default_for_uri(Glib::filename_to_uri(Glib::path_get_dirname(toast_path_)));
+            } catch (...) {
+                hint("No file manager to show the folder");
+            }
+        });
+        add("Open", [this] {
+            try {
+                Gio::AppInfo::launch_default_for_uri(Glib::filename_to_uri(toast_path_));
+            } catch (...) {
+                hint("No app to open that file");
+            }
+        });
+    }
+    toast_actions_.show_all();
+    toast_.show_all();
+    toast_.set_reveal_child(true);
+    hint(text);
+    toast_timer_.disconnect();
+    toast_timer_ = Glib::signal_timeout().connect_seconds(
+        [this] {
+            toast_.set_reveal_child(false);
+            return false;
+        },
+        path.empty() ? 4 : 10);
+}
+
+void MainWindow::set_focus_mode(bool on) {
+    if (fullscreen_)
+        return;
+    focus_mode_ = on;
+    bin_->set_visible(!on);
+    inspector_->set_visible(!on);
+    if (on)
+        get_style_context()->add_class("focus-mode");
+    else
+        get_style_context()->remove_class("focus-mode");
+    hint(on ? "Focus mode: just the preview and the timeline. Tab brings the panels back." : "");
+}
+
+void MainWindow::restore_layout() {
+    const int w = get_allocated_width(), h = get_allocated_height();
+    top_left_.set_position(app_settings::get_int("bin-width", 250));
+    top_right_.set_position(std::max(300, app_settings::get_int("preview-width", w - 250 - 380)));
+    vertical_.set_position(std::clamp(app_settings::get_int("top-height", int(h * 0.52)), 200, std::max(200, h - 180)));
+}
+
+void MainWindow::save_layout() {
+    app_settings::set_int("bin-width", top_left_.get_position());
+    app_settings::set_int("preview-width", top_right_.get_position());
+    app_settings::set_int("top-height", vertical_.get_position());
+}
+
+void MainWindow::reset_divider(Gtk::Paned &p) {
+    const int w = get_allocated_width(), h = get_allocated_height();
+    if (&p == &top_left_)
+        p.set_position(250);
+    else if (&p == &top_right_)
+        p.set_position(std::max(300, top_right_.get_allocated_width() - 380));
+    else
+        p.set_position(int(h * 0.52));
+    (void)w;
+    hint("Divider reset");
+}
+
+void MainWindow::cmd_sample() {
+    if (!confirm_discard())
+        return;
+    if (sample_thread_.joinable())
+        return;  // already making it
+    const char *v = g_get_user_special_dir(G_USER_DIRECTORY_VIDEOS);
+    const std::string base = v && Glib::file_test(v, Glib::FILE_TEST_IS_DIR) ? v : Glib::get_home_dir();
+    const std::string dir = Glib::build_filename(base, "Lunduke Video Editor Sample");
+    const std::string existing = Glib::build_filename(dir, "Desk Tour.lve");
+    if (Glib::file_test(existing, Glib::FILE_TEST_EXISTS)) {
+        open_project(existing);
+        return;
+    }
+    preview_->set_busy("Making the sample project\u2026");
+    sample_result_.clear();
+    sample_thread_ = std::thread([this, dir] {
+        std::string out;
+        try {
+            g_mkdir_with_parents(dir.c_str(), 0755);
+            out = make_demo(dir, false);
+        } catch (...) {
+            out.clear();
+        }
+        sample_result_ = out;
+        sample_done_.emit();
+    });
 }
 
 void MainWindow::cmd_about() {

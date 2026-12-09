@@ -90,6 +90,15 @@ void PreviewEngine::set_compare(bool on) {
     cv_.notify_all();
 }
 
+void PreviewEngine::set_compare_split(double f) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        compare_split_ = std::clamp(f, 0.0, 1.0);
+        dirty_ = true;
+    }
+    cv_.notify_all();
+}
+
 std::string PreviewEngine::sound_error() {
     std::lock_guard<std::mutex> lock(error_mutex_);
     return sound_error_;
@@ -289,6 +298,7 @@ void PreviewEngine::run() {
 
     for (;;) {
         bool do_seek = false, do_dirty = false, rebuild = false, compare;
+        double split = 0.5;
         Micros target = 0;
         std::uint64_t sid = 0;
         Clock::time_point stime{};
@@ -306,6 +316,7 @@ void PreviewEngine::run() {
             scale = scale_;
             proxy_for = proxy_for_;
             compare = compare_;
+            split = compare_split_;
             if (seek_pending_) {
                 do_seek = true;
                 seek_pending_ = false;
@@ -416,13 +427,12 @@ void PreviewEngine::run() {
                 if (b && b->width == out.frame->width && b->height == out.frame->height) {
                     // Left half: before the effects.
                     av_frame_make_writable(out.frame.get());
-                    const int half = out.frame->width / 2;
+                    const int half = std::clamp(int(out.frame->width * split), 0, out.frame->width);
                     for (int y = 0; y < out.frame->height; ++y) {
                         std::uint8_t *dst = out.frame->data[0] + std::ptrdiff_t(y) * out.frame->linesize[0];
                         const std::uint8_t *src = b->data[0] + std::ptrdiff_t(y) * b->linesize[0];
                         std::memcpy(dst, src, std::size_t(half) * 4);
-                        // A thin line down the middle.
-                        std::memset(dst + std::size_t(half) * 4, 255, 4 * std::min(2, out.frame->width - half));
+                        // The divider line is drawn by the panel.
                     }
                 }
             }

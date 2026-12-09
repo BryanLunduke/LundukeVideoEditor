@@ -664,8 +664,26 @@ LayerState Project::layer_state(const Layer &layer, Micros t) const {
         if (fout > 0 && until < fout)
             s.alpha *= std::clamp(until / fout, 0.0, 1.0);
     }
-    if (c.transition > 0 && t - c.start < c.transition && previous_adjacent(c.id))
-        s.alpha *= std::clamp(double(t - c.start) / double(c.transition), 0.0, 1.0);
+    const double r = transition_progress(c, t);
+    if (r >= 0) {
+        switch (c.transition_type) {
+        case TransitionType::Crossfade:
+            s.alpha *= r;
+            break;
+        case TransitionType::DipBlack:
+        case TransitionType::DipWhite:
+            // First half: the solid layer covers the outgoing clip. Second
+            // half: the incoming clip fades up over it.
+            s.alpha *= std::clamp((r - 0.5) * 2.0, 0.0, 1.0);
+            break;
+        case TransitionType::Wipe:
+            s.wipe = r;
+            break;
+        case TransitionType::Slide:
+            s.dx += (1.0 - ease(r)) * width;
+            break;
+        }
+    }
     if (c.kind == ClipKind::Text) {
         const double anim = std::min(0.5, double(c.duration()) / kSecond / 3.0);
         if (anim > 0) {
@@ -687,8 +705,54 @@ LayerState Project::layer_state(const Layer &layer, Micros t) const {
     return s;
 }
 
+double Project::transition_progress(const Clip &c, Micros t) const {
+    if (c.transition <= 0 || t < c.start || t - c.start >= c.transition || !previous_adjacent(c.id))
+        return -1;
+    return std::clamp(double(t - c.start) / double(c.transition), 0.0, 1.0);
+}
+
+double Project::dip_alpha(const Clip &incoming, Micros t) const {
+    if (incoming.transition_type != TransitionType::DipBlack && incoming.transition_type != TransitionType::DipWhite)
+        return 0;
+    const double r = transition_progress(incoming, t);
+    if (r < 0)
+        return 0;
+    return std::clamp(r * 2.0, 0.0, 1.0);
+}
+
+const char *transition_name(TransitionType t) {
+    switch (t) {
+    case TransitionType::Crossfade: return "Crossfade";
+    case TransitionType::DipBlack: return "Dip to black";
+    case TransitionType::DipWhite: return "Dip to white";
+    case TransitionType::Wipe: return "Wipe";
+    case TransitionType::Slide: return "Slide";
+    }
+    return "Crossfade";
+}
+
+const char *transition_key(TransitionType t) {
+    switch (t) {
+    case TransitionType::Crossfade: return "crossfade";
+    case TransitionType::DipBlack: return "dip-black";
+    case TransitionType::DipWhite: return "dip-white";
+    case TransitionType::Wipe: return "wipe";
+    case TransitionType::Slide: return "slide";
+    }
+    return "crossfade";
+}
+
+bool transition_from_key(const std::string &key, TransitionType &out) {
+    for (int i = 0; i < kTransitionTypes; ++i)
+        if (key == transition_key(TransitionType(i))) {
+            out = TransitionType(i);
+            return true;
+        }
+    return false;
+}
+
 bool Project::needs_alpha(const Clip &c) const {
-    if (c.xf.opacity < 0.999 || c.transition > 0)
+    if (c.xf.opacity < 0.999 || (c.transition > 0 && c.transition_type != TransitionType::Slide))
         return true;
     if (const Effect *f = c.effect("fade"))
         if (effect_param(*f, "in", 1.0) > 0 || effect_param(*f, "out", 1.0) > 0)

@@ -1,7 +1,7 @@
 project(
   'lunduke-video-editor',
   'cpp',
-  version: '0.1.0',
+  version: '0.2.0',
   license: 'GPL-3.0-or-later',
   meson_version: '>=0.56.0',
   default_options: [
@@ -87,6 +87,10 @@ lunduke_video_editor = executable(
     'src/ui/inspector.cpp',
     'src/ui/preview_panel.cpp',
     'src/ui/export_dialog.cpp',
+    'src/ui/theme.cpp',
+    'src/ui/glyphs.cpp',
+    'src/ui/widgets.cpp',
+    'src/ui/render_util.cpp',
   ),
   dependencies: [gtkmm_dep, gdk_x11_dep, engine_dep, avdevice_dep, epoxy_dep, thread_dep],
   cpp_args: app_cpp_args,
@@ -116,6 +120,24 @@ test_history = executable(
 )
 test('history', test_history)
 
+# Esc during a drag: back to the state before the drag, no undo step.
+test_drag_cancel = executable(
+  'test_drag_cancel',
+  files('tests/test_drag_cancel.cpp', 'src/editor.cpp'),
+  dependencies: [gtkmm_dep, engine_dep],
+  install: false,
+)
+test('drag_cancel', test_drag_cancel)
+
+# Playhead timecode bubble vs marker flags.
+test_bubble_place = executable(
+  'test_bubble_place',
+  files('tests/test_bubble_place.cpp'),
+  install: false,
+)
+test('bubble_place', test_bubble_place)
+
+
 test_project_io = executable(
   'test_project_io',
   files('tests/test_project_io.cpp'),
@@ -123,6 +145,15 @@ test_project_io = executable(
   install: false,
 )
 test('project_io', test_project_io)
+
+# Crossfade, dips, wipe and slide: the model and real pixels.
+test_transitions = executable(
+  'test_transitions',
+  files('tests/test_transitions.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('transitions', test_transitions, timeout: 300, is_parallel: false)
 
 # Headless export through the presets, cancel, audio only and WebM.
 test_export = executable(

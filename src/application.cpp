@@ -2,6 +2,8 @@
 
 #include "application.hpp"
 
+#include "ui/theme.hpp"
+
 #include <gdk/gdkx.h>
 #include <gdkmm/pixbuf.h>
 
@@ -32,6 +34,7 @@ void App::on_startup() {
         std::exit(1);
     }
 
+    theme::apply();
     install_icon();
     install_accels();
 }
@@ -84,4 +87,5 @@ void App::install_accels() {
     set_accels_for_action("win.undo", {"<Primary>z"});
     set_accels_for_action("win.redo", {"<Primary><Shift>z", "<Primary>y"});
     set_accels_for_action("win.toggle-link", {"<Primary>l"});
+    set_accels_for_action("win.command-search", {"<Primary>k"});
 }

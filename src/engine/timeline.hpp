@@ -34,6 +34,21 @@ struct Transform {
 
 enum class TextAnim { None = 0, Fade = 1, SlideUp = 2 };
 
+// How a clip starts when it has a transition from the clip before it on the
+// same track (Clip::transition > 0). The sound always crossfades.
+enum class TransitionType {
+    Crossfade = 0,  // dissolve: the incoming clip fades in over the outgoing one
+    DipBlack = 1,   // the outgoing clip fades to black, then the incoming fades up
+    DipWhite = 2,   // the same through white
+    Wipe = 3,       // a soft edge sweeps left to right, revealing the incoming clip
+    Slide = 4,      // the incoming clip slides in from the right over the outgoing one
+};
+constexpr int kTransitionTypes = 5;
+// "Crossfade", "Dip to black", ... (UI) and "crossfade", "dip-black", ... (files).
+const char *transition_name(TransitionType t);
+const char *transition_key(TransitionType t);
+bool transition_from_key(const std::string &key, TransitionType &out);
+
 struct TextStyle {
     // The first line is the title (bold); further lines are the subtitle,
     // drawn smaller.
@@ -80,8 +95,9 @@ struct Clip {
     double volume = 1.0;  // audio clips
     TextStyle text;       // text clips
     std::vector<Effect> effects;
-    // Crossfade from the clip before it on the same track (0 = a cut).
+    // Transition from the clip before it on the same track (0 = a cut).
     Micros transition = 0;
+    TransitionType transition_type = TransitionType::Crossfade;
 
     Micros duration() const { return out - in; }
     Micros end() const { return start + duration(); }
@@ -117,7 +133,10 @@ struct Layer {
 // Per-frame state of a layer that changes without a new filter graph.
 struct LayerState {
     double alpha = 1.0;  // opacity * fades * crossfade * text animation
-    double dx = 0, dy = 0;  // project pixels (text slide animation)
+    double dx = 0, dy = 0;  // project pixels (text slide animation, slide transition)
+    // Wipe transition: the fraction of the picture shown, from the left edge
+    // (1 = all of it). The edge is soft.
+    double wipe = 1.0;
 };
 
 struct Marker {
@@ -237,6 +256,13 @@ public:
     // Visible picture layers at t, bottom to top (Video and Overlay tracks).
     std::vector<Layer> layers_at(Micros t) const;
     LayerState layer_state(const Layer &layer, Micros t) const;
+    // Progress 0..1 through the transition into this clip at t, or -1 when t
+    // is not inside one (or the clip has no transition or nothing before it).
+    double transition_progress(const Clip &clip, Micros t) const;
+    // A dip transition draws a solid layer between the outgoing and incoming
+    // clips. Its opacity at t (0 outside a dip), and its colour (0xRRGGBB).
+    double dip_alpha(const Clip &incoming, Micros t) const;
+    static std::uint32_t dip_color(TransitionType t) { return t == TransitionType::DipWhite ? 0xffffffu : 0x000000u; }
     // Whether a clip's opacity can change over time or is below 1 (it then
     // needs an alpha channel in the filter graph).
     bool needs_alpha(const Clip &clip) const;

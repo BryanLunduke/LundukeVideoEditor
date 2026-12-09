@@ -52,6 +52,8 @@ void Editor::notify_changed() {
 }
 
 bool Editor::edit(const std::string &label, const std::function<bool(Project &)> &fn, const std::string &merge) {
+    if (drag_cancelled_)
+        return false;
     if (dragging_)
         return drag(fn);
     Project before = project;
@@ -87,13 +89,42 @@ bool Editor::edit(const std::string &label, const std::function<bool(Project &)>
 void Editor::begin_drag(const std::string &label) {
     if (dragging_)
         end_drag();
+    drag_cancelled_ = false;
     dragging_ = true;
     drag_before_ = project;
     drag_label_ = label;
     drag_changed_ = false;
 }
 
+bool Editor::cancel_drag() {
+    if (!dragging_)
+        return false;
+    dragging_ = false;
+    drag_cancelled_ = true;
+    if (drag_changed_) {
+        std::lock_guard<std::mutex> lock(mutex);
+        // The snapshot still has the revision from before the drag. Give it a
+        // new one so the preview and caches redraw, and keep the saved
+        // revision in step if the project was saved as it was then.
+        const std::uint64_t was = drag_before_.revision();
+        project = drag_before_;
+        project.touch();
+        if (saved_revision_ == was)
+            saved_revision_ = project.revision();
+        if (autosaved_revision_ == was)
+            autosaved_revision_ = project.revision();
+    }
+    drag_changed_ = false;
+    if (selected_ && !project.clip(selected_))
+        selected_ = 0;
+    signal_selection.emit();
+    notify_changed();
+    return true;
+}
+
 bool Editor::drag(const std::function<bool(Project &)> &fn) {
+    if (drag_cancelled_)
+        return false;
     bool ok;
     {
         std::lock_guard<std::mutex> lock(mutex);
@@ -109,12 +140,23 @@ bool Editor::drag(const std::function<bool(Project &)> &fn) {
 }
 
 void Editor::end_drag() {
+    if (drag_cancelled_) {
+        // The button release that ends a cancelled drag can still move a
+        // slider to the pointer. Keep ignoring changes until this event is
+        // fully handled.
+        Glib::signal_idle().connect_once([this] { drag_cancelled_ = false; });
+    }
     if (!dragging_)
         return;
     dragging_ = false;
-    if (drag_changed_)
+    const bool changed = drag_changed_;
+    if (changed)
         history.checkpoint(drag_before_, drag_label_);
     drag_changed_ = false;
+    // The undo step only exists now, after the last update of the drag:
+    // tell the window so Undo is enabled right away.
+    if (changed)
+        signal_file.emit();
 }
 
 void Editor::undo() {

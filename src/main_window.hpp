@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdio>
 #include <memory>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -43,6 +44,19 @@ private:
     void build_menu();
     void build_toolbar();
     void build_timeline_bar();
+    void build_overlays();
+    void collect_commands(Gtk::MenuShell &shell, const std::string &prefix);
+    void show_palette();
+    void filter_palette();
+    void hide_overlays();
+    void show_shortcuts(bool on);
+    void show_tour(int step);
+    void toast(const std::string &text, const std::string &path = "");
+    void set_focus_mode(bool on);
+    void restore_layout();
+    void save_layout();
+    void reset_divider(Gtk::Paned &p);
+    void cmd_sample();
     Gtk::Menu *effects_menu();
     void add_action(const std::string &name, const sigc::slot<void()> &fn);
     void enable(const std::string &name, bool on);
@@ -66,6 +80,7 @@ private:
     void cmd_toggle_link();
     void cmd_detach_audio();
     void cmd_crossfade(bool on);
+    void cmd_transition(lve::TransitionType type, int clip = 0);
     void cmd_add_text(const std::string &preset);
     void cmd_add_track(lve::TrackKind kind);
     void cmd_remove_empty_tracks();
@@ -88,10 +103,38 @@ private:
     WindowOptions opt_;
     Editor editor_;
     Glib::RefPtr<Gio::SimpleActionGroup> actions_;
+    Gtk::Overlay window_overlay_;
     Gtk::Box root_{Gtk::ORIENTATION_VERTICAL};
     Gtk::MenuBar menubar_;
     Gtk::Box toolbar_{Gtk::ORIENTATION_HORIZONTAL, 4};
     Gtk::Label project_label_;
+    Gtk::Label saved_chip_;
+    Gtk::Box title_box_{Gtk::ORIENTATION_HORIZONTAL, 8};
+
+    // Overlays: command search (Ctrl+K), shortcuts (?), the quick tour and toasts.
+    struct Command {
+        std::string label, path, accel;
+        Gtk::MenuItem *item = nullptr;
+    };
+    std::vector<Command> commands_;
+    Gtk::Box palette_{Gtk::ORIENTATION_VERTICAL, 6};
+    Gtk::SearchEntry palette_entry_;
+    Gtk::ListBox palette_list_;
+    Gtk::Box shortcuts_{Gtk::ORIENTATION_VERTICAL, 8};
+    Gtk::Box tour_{Gtk::ORIENTATION_VERTICAL, 8};
+    Gtk::Label tour_title_, tour_text_, tour_step_;
+    Gtk::Button *tour_next_ = nullptr;
+    int tour_index_ = 0;
+    Gtk::Revealer toast_;
+    Gtk::Label toast_label_;
+    Gtk::Box toast_actions_{Gtk::ORIENTATION_HORIZONTAL, 4};
+    std::string toast_path_;
+    sigc::connection toast_timer_, layout_timer_;
+    bool focus_mode_ = false;
+    Gtk::Button export_chip_;
+    std::thread sample_thread_;
+    std::string sample_result_;
+    Glib::Dispatcher sample_done_;
     Gtk::Paned vertical_{Gtk::ORIENTATION_VERTICAL};
     Gtk::Paned top_left_{Gtk::ORIENTATION_HORIZONTAL};
     Gtk::Paned top_right_{Gtk::ORIENTATION_HORIZONTAL};
