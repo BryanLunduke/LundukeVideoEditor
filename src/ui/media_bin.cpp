@@ -200,7 +200,17 @@ Glib::RefPtr<Gdk::Pixbuf> MediaBin::strip_for(const std::string &path, ThumbStri
 
 Gtk::Widget *MediaBin::make_tile(const MediaItem &m) {
     auto *ev = Gtk::manage(new Gtk::EventBox());
-    ev->set_tooltip_text(m.name + (m.codecs.empty() ? "" : "\n" + m.codecs) + "\nDouble-click to add at the playhead");
+    // Review-1 V5: an offline file says how to fix it here, not on the tile.
+    const std::string tip = m.name + (m.codecs.empty() ? "" : "\n" + m.codecs) + "\nDouble-click to add at the playhead";
+    ev->set_has_tooltip(true);
+    ev->signal_query_tooltip().connect(
+        [tip, path = m.path](int, int, bool, const Glib::RefPtr<Gtk::Tooltip> &t) {
+            if (Glib::file_test(path, Glib::FILE_TEST_EXISTS))
+                t->set_text(tip);
+            else
+                t->set_text("Offline: this file isn't on this computer.\nRight-click the tile and pick Locate File to find it.");
+            return true;
+        });
     auto *box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 3));
     auto *img = Gtk::manage(new Gtk::DrawingArea());
     img->set_size_request(kTileW, kTileH);
@@ -283,7 +293,7 @@ Gtk::Widget *MediaBin::make_tile(const MediaItem &m) {
             cr->select_font_face("Sans", Cairo::FONT_SLANT_NORMAL, Cairo::FONT_WEIGHT_BOLD);
             cr->set_font_size(10);
             Cairo::TextExtents te;
-            const std::string off = "Offline \u00b7 right-click to locate";
+            const std::string off = "Offline";
             cr->get_text_extents(off, te);
             cr->set_source_rgb(1, 1, 1);
             cr->move_to(std::max(4.0, (w - te.x_advance) / 2), h / 2 + 4);
