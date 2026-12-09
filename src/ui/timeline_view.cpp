@@ -1182,6 +1182,8 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
     cr->fill();
 
     const double hh = text || h < 34 ? 0 : kLabel;  // label strip height
+    // On a short overlay row the name sits beside the thumbnail, not on it.
+    double name_skip = 0;
     // Thumbnails.
     if (!audio && !text && h > 20) {
         ThumbStrip info;
@@ -1203,7 +1205,11 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
                 cr->set_source(pb, 0, 0);
                 cr->paint_with_alpha(thumb_alpha(c.path));
                 cr->restore();
-                if (cw > tw + 60) {
+                if (hh == 0)
+                    name_skip = tw + 8;
+                // Review-1 V2: the size note only when there's a row of its
+                // own for it; a short row shows just the (clipped) name.
+                if (hh > 0 && h - hh >= 18 && cw > tw + 60) {
                     char note[48];
                     if (c.fit)
                         std::snprintf(note, sizeof note, c.fill ? "Fills the frame" : "Fits the frame");
@@ -1475,7 +1481,10 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
                         std::max(4.0, x0 + cw - lx0 - 30));
         }
     } else if (cw > 16) {
-        theme::text(cr, canvas_, lx0 + 5, y + h / 2, name, 7.5, true, 1, 1, 1, 0.95, 'l', x0 + cw - lx0 - 8);
+        const double nx = std::max(lx0, x0 + name_skip) + 5;
+        const double avail = x0 + cw - nx - 3;
+        if (avail > 12)
+            theme::text(cr, canvas_, nx, y + h / 2, name, 7.5, true, 1, 1, 1, 0.95, 'l', avail);
     }
     cr->restore();
     // Rim.
