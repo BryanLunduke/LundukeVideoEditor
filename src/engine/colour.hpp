@@ -63,7 +63,7 @@ std::string range_args(const ColourTags &resolved);
 
 // Working space -> full-range RGB for the screen, scopes and image files:
 // "scale=in_color_matrix=bt709:in_range=tv:out_range=pc".
-std::string working_to_rgb();
+std::string working_to_rgb(bool fast = false);
 // Full-range RGB (stills, text, PNG titles) -> the working space.
 std::string rgb_to_working();
 

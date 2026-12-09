@@ -628,7 +628,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
     if (od && (od->flags & AV_PIX_FMT_FLAG_RGB))
         // Show the picture the way players will: BT.709 limited to full-range
         // RGB (preview, scopes, image sequences).
-        std::snprintf(buf, sizeof buf, "[b%d]%s,format=%s,buffersink@out", b, working_to_rgb().c_str(),
+        std::snprintf(buf, sizeof buf, "[b%d]%s,format=%s,buffersink@out", b, working_to_rgb(opt_.fast_scaling).c_str(),
                       av_get_pix_fmt_name(opt_.out_format));
     else
         std::snprintf(buf, sizeof buf, "[b%d]format=%s,buffersink@out", b, av_get_pix_fmt_name(opt_.out_format));

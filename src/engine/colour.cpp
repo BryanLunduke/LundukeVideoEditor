@@ -215,7 +215,12 @@ std::string to_working(const ColourTags &t, AVPixelFormat work) {
     return buf;
 }
 
-std::string working_to_rgb() { return "scale=in_color_matrix=bt709:in_range=tv:out_color_matrix=bt709:out_range=pc:flags=bilinear+accurate_rnd+full_chroma_int"; }
+std::string working_to_rgb(bool fast) {
+    // fast: the preview's display conversion (about 2 ms a 1080p frame
+    // cheaper; within one code value of the accurate one).
+    return fast ? "scale=in_color_matrix=bt709:in_range=tv:out_color_matrix=bt709:out_range=pc:flags=bilinear"
+                : "scale=in_color_matrix=bt709:in_range=tv:out_color_matrix=bt709:out_range=pc:flags=bilinear+accurate_rnd+full_chroma_int";
+}
 std::string rgb_to_working() {
     return "scale=in_color_matrix=bt709:in_range=pc:out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd";
 }
