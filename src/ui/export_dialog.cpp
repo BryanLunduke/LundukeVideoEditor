@@ -7,6 +7,7 @@
 #include <glib/gstdio.h>
 
 #include <cmath>
+#include <iomanip>
 
 using namespace lve;
 
@@ -179,13 +180,7 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
     for (auto *w : std::initializer_list<Gtk::ComboBoxText *>{&format_, &size_, &fps_, &quality_, &speed_, &audio_, &range_})
         w->signal_changed().connect([this] { update_estimate(); });
     loudnorm_.signal_toggled().connect([this] { update_estimate(); });
-    format_.signal_changed().connect([this] {
-        const Format *f = format_by_id(format_.get_active_id());
-        const bool video = *f->vcodec;
-        for (auto *w : std::initializer_list<Gtk::Widget *>{&size_, &fps_, &quality_, &speed_})
-            w->set_sensitive(video);
-        audio_.set_sensitive(std::string(f->acodec) != "flac" && std::string(f->acodec) != "pcm_s16le");
-    });
+    format_.signal_changed().connect([this] { on_format(); });
 
     close_ = add_button("Close", Gtk::RESPONSE_CLOSE);
     export_ = add_button("Export", Gtk::RESPONSE_OK);
@@ -201,6 +196,14 @@ ExportDialog::~ExportDialog() {
     cancel_ = true;
     if (thread_.joinable())
         thread_.join();
+}
+
+void ExportDialog::on_format() {
+    const Format *f = format_by_id(format_.get_active_id());
+    const bool video = *f->vcodec;
+    for (auto *w : std::initializer_list<Gtk::Widget *>{&size_, &fps_, &quality_, &speed_})
+        w->set_sensitive(video);
+    audio_.set_sensitive(std::string(f->acodec) != "flac" && std::string(f->acodec) != "pcm_s16le");
 }
 
 std::string ExportDialog::extension() const { return format_by_id(format_.get_active_id())->ext; }
@@ -287,7 +290,7 @@ void ExportDialog::set_running(bool on) {
                                                         &speed_, &audio_, &loudnorm_, &range_})
         w->set_sensitive(!on);
     if (!on)
-        format_.signal_changed().emit();
+        on_format();
     export_->set_sensitive(!on);
     close_->set_label(on ? "Cancel" : "Close");
     progress_.set_visible(true);

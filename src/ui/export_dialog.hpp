@@ -32,6 +32,7 @@ private:
     void finish();
     bool poll();
     void set_running(bool on);
+    void on_format();
     std::string extension() const;
 
     Editor &editor_;

@@ -37,18 +37,31 @@ int main() {
         CHECK(r.unknown.size() == 1);
     }
     {
-        char a0[] = "lve", a1[] = "--spike", a2[] = "/tmp/s", a3[] = "--quality", a4[] = "full", a5[] = "--start",
-             a6[] = "6.5", a7[] = "--play", a8[] = "--proxies";
-        char *argv[] = {a0, a1, a2, a3, a4, a5, a6, a7, a8, nullptr};
-        const auto r = parse_launch_args(9, argv);
-        CHECK(r.spike_dir == "/tmp/s" && r.spike_quality == "full" && r.spike_start == 6.5);
-        CHECK(r.spike_play && r.spike_proxies && r.unknown.empty() && r.error.empty());
+        char a0[] = "lve", a1[] = "--export", a2[] = "/tmp/o.mp4", a3[] = "--preset", a4[] = "archive", a5[] = "p.lve";
+        char *argv[] = {a0, a1, a2, a3, a4, a5, nullptr};
+        const auto r = parse_launch_args(6, argv);
+        CHECK(r.export_out == "/tmp/o.mp4" && r.preset == "archive" && r.items.size() == 1 && r.error.empty());
     }
     {
-        char a0[] = "lve", a1[] = "--spike";
+        char a0[] = "lve", a1[] = "--export", a2[] = "/tmp/o.mp4";
+        char *argv[] = {a0, a1, a2, nullptr};
+        CHECK(!parse_launch_args(3, argv).error.empty());  // no project
+    }
+    {
+        char a0[] = "lve", a1[] = "--quality", a2[] = "ultra";
+        char *argv[] = {a0, a1, a2, nullptr};
+        CHECK(!parse_launch_args(3, argv).error.empty());
+    }
+    {
+        char a0[] = "lve", a1[] = "--quality", a2[] = "quarter", a3[] = "--bench", a4[] = "b.txt", a5[] = "p.lve";
+        char *argv[] = {a0, a1, a2, a3, a4, a5, nullptr};
+        const auto r = parse_launch_args(6, argv);
+        CHECK(r.quality == "quarter" && r.bench == "b.txt" && r.items.size() == 1 && r.error.empty());
+    }
+    {
+        char a0[] = "lve", a1[] = "--preset";
         char *argv[] = {a0, a1, nullptr};
-        const auto r = parse_launch_args(2, argv);
-        CHECK(!r.error.empty());
+        CHECK(!parse_launch_args(2, argv).error.empty());
     }
     return failures == 0 ? 0 : 1;
 }

@@ -55,7 +55,11 @@ public:
     const std::string &path() const { return path_; }
     std::string display_name() const;
     bool dirty() const { return project.revision() != saved_revision_; }
-    bool load(const std::string &path, std::string *error, std::vector<std::string> *missing);
+    bool load(const std::string &path, std::string *error, std::vector<std::string> *missing,
+              bool remember = true);
+    // After loading an autosave: the work belongs to `original` ("" =
+    // untitled) and is unsaved.
+    void adopt_recovery(const std::string &original);
     bool save(const std::string &path, std::string *error);
     void reset();  // a new, empty project
     // Import a media file into the bin (and the analyzer). False with a reason.

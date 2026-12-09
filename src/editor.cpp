@@ -197,7 +197,7 @@ void Editor::reset() {
     notify_changed();
 }
 
-bool Editor::load(const std::string &path, std::string *error, std::vector<std::string> *missing) {
+bool Editor::load(const std::string &path, std::string *error, std::vector<std::string> *missing, bool remember) {
     Project p;
     if (!load_project(path, p, error, missing))
         return false;
@@ -216,11 +216,19 @@ bool Editor::load(const std::string &path, std::string *error, std::vector<std::
     for (const auto &m : project.media)
         if (g_file_test(m.path.c_str(), G_FILE_TEST_EXISTS))
             analyzer.add(m);
-    add_recent(path);
+    if (remember)
+        add_recent(path);
     signal_selection.emit();
     signal_playhead.emit(false);
     notify_changed();
     return true;
+}
+
+void Editor::adopt_recovery(const std::string &original) {
+    path_ = original;
+    saved_revision_ = 0;  // dirty
+    autosaved_revision_ = 0;
+    signal_file.emit();
 }
 
 bool Editor::save(const std::string &path, std::string *error) {
