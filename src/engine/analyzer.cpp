@@ -107,7 +107,76 @@ bool Analyzer::wants_proxy(const MediaItem &m) {
     return m.type == MediaType::Video && m.has_video && (m.width > 1280 || m.height > 720);
 }
 
-Analyzer::Analyzer() { thread_ = std::thread([this] { run(); }); }
+int Analyzer::proxy_width(int sw, int divisor) {
+    const int d = divisor == 4 ? 4 : 2;
+    return std::clamp(even(double(sw) / d), 480, 1920);
+}
+
+std::string Analyzer::proxy_file(const MediaItem &m, int divisor) const {
+    // 960 px wide keeps the name earlier versions used, so their proxies
+    // are reused.
+    const int w = proxy_width(m.width, divisor);
+    const std::string key = key_for(m.path);
+    return cache_dir("proxies") + "/" + key + (w == 960 ? std::string() : "-w" + std::to_string(w)) + ".mp4";
+}
+
+Analyzer::Analyzer() {
+    // Half the cores, at most three: the editor and the preview keep the rest.
+    const unsigned hc = std::max(1u, std::thread::hardware_concurrency());
+    int n = int(std::clamp(hc / 2, 1u, 3u));
+    if (const char *env = std::getenv("LVE_ANALYZER_THREADS"); env && std::atoi(env) > 0)
+        n = std::min(8, std::atoi(env));
+    for (int i = 0; i < n; ++i)
+        threads_.emplace_back([this] { run(); });
+}
+
+void Analyzer::set_paused(bool on) {
+    paused_ = on;
+    if (!on)
+        cv_.notify_all();
+}
+
+void Analyzer::wait_unpaused() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    cv_.wait(lock, [&] { return quit_ || !paused_; });
+}
+
+void Analyzer::prioritize(const std::set<std::string> &paths) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    priority_ = paths;
+    std::stable_partition(queue_.begin(), queue_.end(),
+                          [&](const MediaItem &m) { return priority_.count(m.path) != 0; });
+}
+
+void Analyzer::set_proxy_divisor(int d) {
+    d = d == 4 ? 4 : 2;
+    if (divisor_.exchange(d) == d)
+        return;
+    std::vector<std::string> ready;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto &[path, r] : results_) {
+            if (!r.want_proxy)
+                continue;
+            auto it = items_.find(path);
+            if (it == items_.end())
+                continue;
+            const std::string want = proxy_file(it->second, d);
+            if (exists(want)) {
+                r.proxy = want;
+                ready.push_back(path);
+            } else if (proxies_ && !working_.count(path) &&
+                       std::none_of(queue_.begin(), queue_.end(), [&](const MediaItem &q) { return q.path == path; })) {
+                queue_.push_back(it->second);
+            }
+        }
+        std::stable_partition(queue_.begin(), queue_.end(),
+                              [&](const MediaItem &m) { return priority_.count(m.path) != 0; });
+    }
+    cv_.notify_all();
+    for (const auto &p : ready)
+        notify(p);
+}
 
 Analyzer::~Analyzer() {
     {
@@ -116,7 +185,8 @@ Analyzer::~Analyzer() {
         queue_.clear();
     }
     cv_.notify_all();
-    thread_.join();
+    for (auto &t : threads_)
+        t.join();
 }
 
 void Analyzer::set_notify(std::function<void(const std::string &)> fn) {
@@ -143,9 +213,14 @@ void Analyzer::add(const MediaItem &item) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!known_.insert(item.path).second)
             return;
+        items_[item.path] = item;
         results_[item.path] = r;
-        if (!cached)
-            queue_.push_back(item);
+        if (!cached) {
+            if (priority_.count(item.path))
+                queue_.push_front(item);
+            else
+                queue_.push_back(item);
+        }
     }
     if (cached)
         notify(item.path);
@@ -182,11 +257,17 @@ bool Analyzer::load_cached(const MediaItem &m, Result &r) const {
         }
     }
     if (r.want_proxy) {
-        const std::string p = cache_dir("proxies") + "/" + key + ".mp4";
-        if (exists(p))
+        const int d = divisor_;
+        const std::string p = proxy_file(m, d), other = proxy_file(m, d == 2 ? 4 : 2);
+        if (exists(p)) {
             r.proxy = p;
-        else if (proxies_)
-            complete = false;
+        } else {
+            // The other size stands in until this one is made.
+            if (exists(other))
+                r.proxy = other;
+            if (proxies_)
+                complete = false;
+        }
     }
     return complete;
 }
@@ -215,7 +296,7 @@ std::shared_ptr<const std::vector<std::uint8_t>> Analyzer::peaks(const std::stri
 AnalyzerStatus Analyzer::status() const {
     std::lock_guard<std::mutex> lock(mutex_);
     AnalyzerStatus s;
-    s.queued = int(queue_.size()) + (busy_ ? 1 : 0);
+    s.queued = int(queue_.size()) + busy_;
     s.current = current_;
     s.progress = progress_;
     for (const auto &kv : results_) {
@@ -229,7 +310,7 @@ AnalyzerStatus Analyzer::status() const {
 
 bool Analyzer::wait_idle(int timeout_ms) {
     std::unique_lock<std::mutex> lock(mutex_);
-    return idle_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] { return queue_.empty() && !busy_; });
+    return idle_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] { return queue_.empty() && busy_ == 0; });
 }
 
 void Analyzer::run() {
@@ -239,16 +320,20 @@ void Analyzer::run() {
         MediaItem item;
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            busy_ = false;
-            current_.clear();
-            if (queue_.empty())
-                idle_cv_.notify_all();
-            cv_.wait(lock, [&] { return quit_ || !queue_.empty(); });
+            cv_.wait(lock, [&] { return quit_ || (!queue_.empty() && !paused_); });
             if (quit_)
                 return;
-            item = queue_.front();
-            queue_.pop_front();
-            busy_ = true;
+            // The first queued file nobody is working on.
+            auto it = std::find_if(queue_.begin(), queue_.end(), [&](const MediaItem &m) { return !working_.count(m.path); });
+            if (it == queue_.end()) {
+                lock.unlock();
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                continue;
+            }
+            item = *it;
+            queue_.erase(it);
+            working_.insert(item.path);
+            ++busy_;
             current_ = item.name;
             progress_ = 0;
         }
@@ -256,6 +341,15 @@ void Analyzer::run() {
             work(item);
         } catch (const std::exception &e) {
             std::fprintf(stderr, "lunduke-video-editor: analysing %s: %s\n", item.path.c_str(), e.what());
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            working_.erase(item.path);
+            --busy_;
+            if (busy_ == 0)
+                current_.clear();
+            if (queue_.empty() && busy_ == 0)
+                idle_cv_.notify_all();
         }
         notify(item.path);
     }
@@ -323,7 +417,9 @@ void Analyzer::work(const MediaItem &m) {
     if (!m.has_video || m.type != MediaType::Video)
         return;
 
-    const bool make_proxy = r.want_proxy && r.proxy.empty() && proxies_;
+    const int divisor = divisor_;
+    const std::string proxy_final = proxy_file(m, divisor);
+    const bool make_proxy = r.want_proxy && r.proxy != proxy_final && proxies_;
     const bool make_thumbs = r.thumbs.count == 0;
     if (!make_proxy && !make_thumbs)
         return;
@@ -342,8 +438,8 @@ void Analyzer::work(const MediaItem &m) {
     FramePtr pf;
     double fps = m.fps > 1 && m.fps <= 60 ? m.fps : 30.0;
     AVRational fr = av_d2q(fps, 1001000);
-    const std::string proxy_tmp = cache_dir("proxies") + "/" + key + ".part.mp4";
-    const int pw = 960, ph = even(960.0 * sh / std::max(1, sw));
+    const std::string proxy_tmp = proxy_final.substr(0, proxy_final.size() - 4) + ".part.mp4";
+    const int pw = proxy_width(m.width > 0 ? m.width : sw, divisor), ph = even(double(pw) * sh / std::max(1, sw));
     const ColourTags tags = resolve_colour(src.colour(), sw, sh, src.pix_fmt());
     if (make_proxy) {
         WriterOptions wo;
@@ -370,6 +466,8 @@ void Analyzer::work(const MediaItem &m) {
         const Micros t = make_proxy ? av_rescale(k, kSecond * fr.den, fr.num) : k * step;
         if (t >= dur)
             break;
+        if (paused_)
+            wait_unpaused();
         if (stopping()) {
             ok = false;
             break;
@@ -406,10 +504,11 @@ void Analyzer::work(const MediaItem &m) {
             ok = false;
         }
         writer.reset();
-        const std::string final_path = cache_dir("proxies") + "/" + key + ".mp4";
+        const std::string &final_path = proxy_final;
         if (ok && g_rename(proxy_tmp.c_str(), final_path.c_str()) == 0) {
             std::lock_guard<std::mutex> lock(mutex_);
-            results_[m.path].proxy = final_path;
+            if (divisor_ == divisor || results_[m.path].proxy.empty())
+                results_[m.path].proxy = final_path;
         } else {
             g_unlink(proxy_tmp.c_str());
         }

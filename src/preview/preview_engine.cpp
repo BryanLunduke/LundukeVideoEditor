@@ -65,6 +65,17 @@ void PreviewEngine::set_quality(double scale) {
     cv_.notify_all();
 }
 
+void PreviewEngine::set_use_proxies(bool on) {
+    if (use_proxies_.exchange(on) == on)
+        return;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        rebuild_ = true;
+        dirty_ = true;
+    }
+    cv_.notify_all();
+}
+
 void PreviewEngine::set_proxy_lookup(std::function<std::string(const std::string &)> fn) {
     std::lock_guard<std::mutex> lock(mutex_);
     proxy_for_ = std::move(fn);
@@ -350,7 +361,9 @@ void PreviewEngine::run() {
             co.output_lut = snapshot_.output_lut;
             co.out_format = AV_PIX_FMT_RGBA;
             co.fast_scaling = true;
-            if (scale < 0.99)
+            // Proxies at any quality when switched on (PF1); export never
+            // uses them.
+            if (use_proxies_)
                 co.proxy_for = proxy_for;
             comp_ = std::make_unique<Compositor>(snapshot_, co);
             co.effects = false;

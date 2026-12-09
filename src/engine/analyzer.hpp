@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// Background work on imported media, one file at a time on a low-priority
-// thread: waveform peaks for the timeline, a thumbnail strip, and (for
-// anything bigger than 720p) a 960x540 all-intra proxy for smooth Half and
-// Quarter preview. Results are cached under ~/.cache/lunduke-video-editor,
+// Background work on imported media on low-priority threads (several files
+// at once on idle cores, clips on the timeline first, paused while the
+// preview plays): waveform peaks for the timeline, a thumbnail strip, and
+// (for anything bigger than 720p) an all-intra proxy at half or a quarter
+// of the source width (PF1) for smooth preview at any quality. Results are cached under ~/.cache/lunduke-video-editor,
 // keyed by path, size and modification time, so a reopened project is ready
 // at once. Export always reads the original files.
 
@@ -52,6 +53,16 @@ public:
 
     void add(const MediaItem &item);
     void set_proxies(bool on);  // off: no new proxies are made
+    // PF1: proxy size, 2 = Half or 4 = Quarter of the source width (kept
+    // within 480..1920 px). Missing ones are queued.
+    void set_proxy_divisor(int d);
+    int proxy_divisor() const { return divisor_; }
+    // Work on these files first (the clips on the timeline).
+    void prioritize(const std::set<std::string> &paths);
+    // Hold all work (while the preview plays).
+    void set_paused(bool on);
+    // The proxy width for a source width at a divisor.
+    static int proxy_width(int source_width, int divisor);
     // Worker thread: something finished for `path` (use a Dispatcher).
     void set_notify(std::function<void(const std::string &path)> fn);
 
@@ -69,7 +80,7 @@ public:
 
 private:
     struct Result {
-        std::string proxy;
+        std::string proxy;  // at the chosen size, else the other one
         ThumbStrip thumbs;
         std::shared_ptr<const std::vector<std::uint8_t>> peaks;
         bool want_proxy = false;
@@ -82,16 +93,24 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::condition_variable idle_cv_;
+    std::string proxy_file(const MediaItem &m, int divisor) const;
+    void wait_unpaused();
+
     std::deque<MediaItem> queue_;
     std::set<std::string> known_;
+    std::set<std::string> working_;  // being worked on now
+    std::map<std::string, MediaItem> items_;
     std::map<std::string, Result> results_;
+    std::set<std::string> priority_;
     std::string current_;
     std::atomic<double> progress_{0};
-    bool busy_ = false;
+    int busy_ = 0;  // workers busy
     bool quit_ = false;
     std::atomic<bool> proxies_{true};
+    std::atomic<bool> paused_{false};
+    std::atomic<int> divisor_{2};
     std::function<void(const std::string &)> notify_;
-    std::thread thread_;
+    std::vector<std::thread> threads_;
 };
 
 }  // namespace lve

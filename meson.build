@@ -316,6 +316,15 @@ test_scopes = executable(
 )
 test('scopes', test_scopes, timeout: 60)
 
+# PF1: proxies.
+test_proxies = executable(
+  'test_proxies',
+  files('tests/test_proxies.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('proxies', test_proxies, timeout: 300)
+
 test_export = executable(
   'test_export',
   files('tests/test_export.cpp'),

@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstdio>
 #include <memory>
+#include <set>
 #include <thread>
 #include <string>
 #include <vector>
@@ -175,6 +176,8 @@ private:
     std::unique_ptr<ExportDialog> export_;
     std::unique_ptr<ScopesWindow> scopes_;
     void cmd_scopes();
+    void set_proxy_size(int divisor);
+    std::set<std::string> prioritized_;
     std::unique_ptr<Gtk::Window> fullscreen_;
     sigc::connection autosave_, status_timer_;
     bool syncing_zoom_ = false;

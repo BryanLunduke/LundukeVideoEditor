@@ -73,6 +73,10 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
 
     bin_ = std::make_unique<MediaBin>(editor_);
     preview_ = std::make_unique<PreviewPanel>(editor_);
+    // PF1: the remembered proxy choices.
+    preview_->engine().set_use_proxies(app_settings::get_int("use_proxies", 1) != 0);
+    editor_.analyzer.set_proxies(app_settings::get_int("use_proxies", 1) != 0);
+    editor_.analyzer.set_proxy_divisor(app_settings::get_int("proxy_divisor", 2));
     inspector_ = std::make_unique<Inspector>(editor_);
     timeline_ = std::make_unique<TimelineView>(editor_);
 
@@ -128,7 +132,19 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
         update_title();
         update_actions();  // undo/redo after a drag ends
     });
-    editor_.signal_changed.connect([this] { update_actions(); });
+    editor_.signal_changed.connect([this] {
+        update_actions();
+        // PF1: the clips on the timeline get their proxies first.
+        std::set<std::string> used;
+        for (const auto &t : editor_.project.tracks)
+            for (const auto &c : t.clips)
+                if (c.kind == ClipKind::Media && !c.path.empty())
+                    used.insert(c.path);
+        if (used != prioritized_) {
+            prioritized_ = used;
+            editor_.analyzer.prioritize(used);
+        }
+    });
     editor_.signal_selection.connect([this] { update_actions(); });
     editor_.signal_playhead.connect([this](bool) { timeline_->ensure_visible(editor_.playhead()); });
     editor_.signal_media.connect([this] { update_status(); });
@@ -414,6 +430,18 @@ void MainWindow::build_actions() {
     add_action("quality-quarter", [this] { preview_->set_quality("quarter"); });
     add_action("fullscreen", [this] { cmd_fullscreen(); });
     add_action("scopes", [this] { cmd_scopes(); });
+    actions_->add_action_bool("use-proxies", [this] {
+        auto a = Glib::RefPtr<Gio::SimpleAction>::cast_dynamic(actions_->lookup_action("use-proxies"));
+        bool v = false;
+        a->get_state(v);
+        a->set_state(Glib::Variant<bool>::create(!v));
+        preview_->engine().set_use_proxies(!v);
+        editor_.analyzer.set_proxies(!v);
+        app_settings::set_int("use_proxies", !v ? 1 : 0);
+        update_status();
+    }, app_settings::get_int("use_proxies", 1) != 0);
+    add_action("proxy-half", [this] { set_proxy_size(2); });
+    add_action("proxy-quarter", [this] { set_proxy_size(4); });
     add_action("zebras", [this] {
         preview_->set_exposure_overlay(preview_->exposure_overlay() == "zebra" ? "off" : "zebra");
     });
@@ -611,6 +639,14 @@ void MainWindow::build_menu() {
     item(*help, "_Keyboard Shortcuts", "shortcuts", "question");
     item(*help, "Quick _Tour", "tour");
     item(*help, "_About", "about", "F1");
+}
+
+void MainWindow::set_proxy_size(int divisor) {
+    editor_.analyzer.set_proxy_divisor(divisor);
+    app_settings::set_int("proxy_divisor", divisor);
+    hint(divisor == 4 ? "Proxies: a quarter of the source width. Missing ones are being made."
+                      : "Proxies: half the source width. Missing ones are being made.");
+    update_status();
 }
 
 void MainWindow::cmd_scopes() {
@@ -822,6 +858,8 @@ void MainWindow::update_actions() {
 void MainWindow::hint(const std::string &text) { status_left_.set_text(text); }
 
 void MainWindow::update_status() {
+    // PF1: proxy making waits while the preview plays.
+    editor_.analyzer.set_paused(preview_->engine().playing());
     const AnalyzerStatus a = editor_.analyzer.status();
     std::string right;
     if (a.queued > 0) {
@@ -836,7 +874,8 @@ void MainWindow::update_status() {
     }
     const std::string q = preview_->quality();
     right += (right.empty() ? "" : "   \u00b7   ") + std::string("Preview ") +
-             (q == "full" ? "Full" : q == "quarter" ? "Quarter" : "Half");
+             (q == "full" ? "Full" : q == "quarter" ? "Quarter" : "Half") +
+             (preview_->engine().use_proxies() && a.proxies_wanted > 0 ? " (proxies)" : "");
     if (!preview_->engine().sound_ok())
         right += "   \u00b7   no sound device";
     if (!editor_.autosave_time().empty())

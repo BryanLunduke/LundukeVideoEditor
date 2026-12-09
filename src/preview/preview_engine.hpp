@@ -50,6 +50,9 @@ public:
     // the lookup has one.
     void set_quality(double scale);
     void set_proxy_lookup(std::function<std::string(const std::string &)> fn);
+    // PF1: use proxies at every quality (Full included), or never.
+    void set_use_proxies(bool on);
+    bool use_proxies() const { return use_proxies_; }
     // New proxies are ready: reopen the decoders.
     void media_changed();
     // speed 1 plays with sound; 2, 4 and -1, -2, -4 (J/K/L) play silent.
@@ -113,6 +116,7 @@ private:
     std::atomic<bool> playing_{false};
     std::atomic<double> speed_{1.0};
     std::atomic<bool> uncapped_{false};
+    std::atomic<bool> use_proxies_{true};
     std::atomic<bool> ended_{false};
     bool seek_pending_ = false;
     Micros seek_target_ = 0;
