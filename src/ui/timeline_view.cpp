@@ -1118,12 +1118,13 @@ void TimelineView::draw_ruler(const Cairo::RefPtr<Cairo::Context> &cr, int w) {
     Pango::FontDescription fd("Monospace 7.5");
     for (double s = start; (s - hadj_->get_value()) * pps_ < w; s += step) {
         const double x = std::floor((s - hadj_->get_value()) * pps_) + 0.5;
-        cr->set_source_rgba(1, 1, 1, 0.45);
+        // Review-1 V4: ticks bright enough to read against the ruler.
+        cr->set_source_rgba(1, 1, 1, 0.6);
         cr->set_line_width(1);
         cr->move_to(x, kRuler - 10);
         cr->line_to(x, kRuler);
         cr->stroke();
-        cr->set_source_rgba(1, 1, 1, 0.16);
+        cr->set_source_rgba(1, 1, 1, 0.32);
         for (int k = 1; k < 5; ++k) {
             const double xm = std::floor(x + k * step * pps_ / 5) + 0.5;
             cr->move_to(xm, kRuler - 4);

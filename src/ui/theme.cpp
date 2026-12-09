@@ -10,14 +10,14 @@ namespace {
 
 // Dark palette (board 11). Window, panels, cards, borders, text.
 //   win #1c2025  panel #23282e  card #2b3138  border #12151a
-//   text #e7ebf0  dim #98a3b0  field #1b1f24  hover #343b43
+//   text #e7ebf0  dim #a3adb8  field #1b1f24  hover #343b43
 const char *kCss = R"CSS(
 @define-color lve_win #1c2025;
 @define-color lve_panel #23282e;
 @define-color lve_card #2b3138;
 @define-color lve_border #12151a;
 @define-color lve_text #e7ebf0;
-@define-color lve_dim #98a3b0;
+@define-color lve_dim #a3adb8;  /* review-1 V4: clear of the AA limit at 7.5 pt */
 @define-color lve_field #1b1f24;
 @define-color lve_hover #343b43;
 @define-color lve_accent #2fb344;
@@ -173,7 +173,7 @@ button.lve-track-button:checked { background-color: alpha(#39ff14, 0.14); color:
 .transport .seg button { color: #aab3bd; padding: 2px 7px; }
 .transport .seg button:checked { background-color: #3b434c; color: #fff; }
 .tcode { font-family: Monospace; font-size: 14pt; font-weight: bold; color: #f1f4f7; }
-.tcode-dim { font-family: Monospace; font-size: 9pt; color: #7d8894; }
+.tcode-dim { font-family: Monospace; font-size: 9pt; color: #9aa4ae; }
 button.playbtn { background-color: @lve_accent; background-image: none; border: 1px solid #1f8a33; border-radius: 22px; padding: 6px;
   min-width: 30px; min-height: 30px; box-shadow: 0 2px 6px rgba(0,0,0,0.45); color: #ffffff; }
 button.playbtn:hover { background-color: #36c24e; }
