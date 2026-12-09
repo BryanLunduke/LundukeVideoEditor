@@ -9,7 +9,16 @@ Build-Depends: debhelper-compat (= 13),
  meson,
  ninja-build,
  pkgconf,
- libgtkmm-3.0-dev
+ libgtkmm-3.0-dev,
+ libavformat-dev,
+ libavcodec-dev,
+ libavfilter-dev,
+ libavutil-dev,
+ libswscale-dev,
+ libswresample-dev,
+ libepoxy-dev,
+ libpango1.0-dev,
+ libcairo2-dev
 
 Package: lunduke-video-editor
 Architecture: amd64
