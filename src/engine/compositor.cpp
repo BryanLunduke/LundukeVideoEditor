@@ -9,6 +9,9 @@
 #include "overlay_render.hpp"
 
 #include <glib.h>
+#include <glib/gstdio.h>
+#include <map>
+#include <mutex>
 
 #include <algorithm>
 #include <chrono>
@@ -160,6 +163,44 @@ ColourTags Compositor::layer_colour(const Clip &c, FrameSource &src) const {
                             c.interp.range);
 }
 
+namespace {
+
+// Scan type and frame rate per file (path, size and modification time), for
+// the whole process: every compositor (preview, before/after, export) shares
+// it, so a file is probed once.
+std::mutex probe_mutex;
+std::map<std::string, std::pair<int, double>> probe_cache;
+
+std::string probe_key(const std::string &path) {
+    GStatBuf st;
+    if (path.empty() || g_stat(path.c_str(), &st) != 0)
+        return {};
+    return path + "|" + std::to_string(std::int64_t(st.st_size)) + "|" + std::to_string(std::int64_t(st.st_mtime));
+}
+
+bool lookup_probe(const std::string &key, int &field_order, double &fps) {
+    if (key.empty())
+        return false;
+    std::lock_guard<std::mutex> lock(probe_mutex);
+    auto it = probe_cache.find(key);
+    if (it == probe_cache.end())
+        return false;
+    field_order = it->second.first;
+    fps = it->second.second;
+    return true;
+}
+
+void store_probe(const std::string &key, int field_order, double fps) {
+    if (key.empty())
+        return;
+    std::lock_guard<std::mutex> lock(probe_mutex);
+    if (probe_cache.size() > 4096)
+        probe_cache.clear();
+    probe_cache[key] = {field_order, fps};
+}
+
+}  // namespace
+
 FrameSource &Compositor::source(const Clip &clip) {
     // FW8: a nested sequence renders itself.
     if (const int seq = sequence_of(clip.path)) {
@@ -194,10 +235,24 @@ FrameSource &Compositor::source(const Clip &clip) {
     if (const char *env = std::getenv("LVE_DECODER_THREADS"))
         threads = std::atoi(env);
     // The original's scan type and rate decide the plan (a proxy is
-    // progressive and may be at another size).
+    // progressive and may be at another size). They come from a probe cache
+    // when this file was opened before: opening and probing the full-size
+    // original on every seek and cut, only to then read the proxy, was most
+    // of a proxy seek (review-1 P3).
     std::unique_ptr<VideoSource> original;
-    try {
-        original = std::make_unique<VideoSource>(clip.path, threads);
+    auto open_original = [&] {
+        if (!original)
+            original = std::make_unique<VideoSource>(clip.path, threads);
+    };
+    int field_order = 0;
+    double fps = 0;
+    const std::string pkey = probe_key(clip.path);
+    if (!lookup_probe(pkey, field_order, fps)) try {
+        open_original();
+        field_order = original->field_order();
+        const AVRational fr = original->frame_rate();
+        fps = fr.num > 0 ? av_q2d(fr) : 0;
+        store_probe(pkey, field_order, fps);
     } catch (const std::exception &) {
         // The original is offline: a proxy still plays, as it is.
         const std::string proxy = opt_.proxy_for ? opt_.proxy_for(clip.path) : std::string();
@@ -210,9 +265,6 @@ FrameSource &Compositor::source(const Clip &clip) {
         plans_.erase(clip.id);
         return ref;
     }
-    const int field_order = original->field_order();
-    const AVRational fr = original->frame_rate();
-    const double fps = fr.num > 0 ? av_q2d(fr) : 0;
     const ConformPlan plan = conform_plan(clip, field_order, fps, project_.fps());
     PlanInfo info{plan, field_order, fps, false};
     std::unique_ptr<FrameSource> src;
@@ -236,6 +288,7 @@ FrameSource &Compositor::source(const Clip &clip) {
     }
     if (!src && !plan.filters.empty()) {
         // Conformed clips read the original: a proxy has lost the fields.
+        open_original();
         src = std::make_unique<ConformSource>(std::move(original), plan.filters);
     }
     if (!src) {
@@ -246,11 +299,13 @@ FrameSource &Compositor::source(const Clip &clip) {
                 path = proxy;
         }
         if (path == clip.path) {
+            open_original();
             src = std::move(original);
         } else {
             try {
                 src = std::make_unique<VideoSource>(path, threads);
             } catch (const std::exception &) {
+                open_original();
                 src = std::move(original);  // broken proxy: use the original
             }
         }
