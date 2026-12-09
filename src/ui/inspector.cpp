@@ -921,7 +921,10 @@ void Inspector::sync() {
         if (name_.get_text() != c->name && !name_.has_focus())
             name_.set_text(c->name);
         std::string info;
-        if (const MediaItem *m = p.media_item(c->path)) {
+        if (lve::is_sequence_path(c->path)) {
+            info = "Nested sequence \u201c" + p.sequence_title(lve::sequence_of(c->path)) +
+                   "\u201d: pick it in the sequence list to edit it";
+        } else if (const MediaItem *m = p.media_item(c->path)) {
             if (m->width)
                 info += std::to_string(m->width) + "\u00d7" + std::to_string(m->height);
             if (m->fps > 0)

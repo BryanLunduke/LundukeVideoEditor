@@ -104,6 +104,19 @@ private:
     void cmd_source_edit(bool overwrite);
     void cmd_match_frame();
     void cmd_replace_clip();
+    // FW8
+    void refresh_sequences();
+    void open_sequence_ui(int id);
+    void cmd_new_sequence(bool duplicate);
+    void cmd_rename_sequence();
+    void cmd_delete_sequence();
+    void cmd_nest_selected();
+    void rebuild_nest_menu();
+    void cmd_insert_sequence(int id);
+    Gtk::ComboBoxText seq_combo_;
+    bool seq_updating_ = false;
+    std::string seq_key_;
+    Gtk::Menu *nest_menu_ = nullptr;
     void cmd_add_track(lve::TrackKind kind);
     void cmd_remove_empty_tracks();
     void cmd_marker();

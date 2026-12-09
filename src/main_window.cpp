@@ -408,6 +408,11 @@ void MainWindow::build_actions() {
     add_action("export-fcpxml", [this] { cmd_export_edit(1); });
     add_action("export-otio", [this] { cmd_export_edit(2); });
     add_action("import-edl", [this] { cmd_import_edl(); });
+    add_action("seq-new", [this] { cmd_new_sequence(false); });
+    add_action("seq-duplicate", [this] { cmd_new_sequence(true); });
+    add_action("seq-rename", [this] { cmd_rename_sequence(); });
+    add_action("seq-delete", [this] { cmd_delete_sequence(); });
+    add_action("seq-nest", [this] { cmd_nest_selected(); });
     add_action("source-insert", [this] { cmd_source_edit(false); });
     add_action("source-overwrite", [this] { cmd_source_edit(true); });
     add_action("match-frame", [this] { cmd_match_frame(); });
@@ -669,6 +674,22 @@ void MainWindow::build_menu() {
     fx->set_submenu(*effects_menu());
     menubar_.append(*fx);
 
+    // FW8: sequences.
+    auto *seqm = top(menubar_, "_Sequence");
+    item(*seqm, "_New Sequence", "seq-new");
+    item(*seqm, "_Duplicate Sequence", "seq-duplicate");
+    item(*seqm, "_Rename Sequence\u2026", "seq-rename");
+    item(*seqm, "De_lete Sequence", "seq-delete");
+    sep(*seqm);
+    item(*seqm, "_Nest Selected Clips", "seq-nest");
+    {
+        auto *ins = Gtk::manage(new Gtk::MenuItem("_Insert a Sequence at the Playhead", true));
+        nest_menu_ = Gtk::manage(new Gtk::Menu());
+        ins->set_submenu(*nest_menu_);
+        seqm->append(*ins);
+        seqm->signal_show().connect([this] { rebuild_nest_menu(); });
+    }
+
     auto *view = top(menubar_, "_View");
     item(*view, "Preview _Full Quality", "quality-full");
     item(*view, "Preview _Half Quality", "quality-half");
@@ -790,6 +811,16 @@ void MainWindow::build_timeline_bar() {
             }
         });
     }
+    // FW8: which sequence the timeline shows.
+    seq_combo_.set_tooltip_text("The sequence on the timeline (Sequence menu: new, duplicate, nest)");
+    seq_combo_.signal_changed().connect([this] {
+        if (seq_updating_)
+            return;
+        const int id = std::atoi(seq_combo_.get_active_id().c_str());
+        if (id && id != editor_.project.sequence_id)
+            open_sequence_ui(id);
+    });
+    timeline_bar_.pack_start(seq_combo_, Gtk::PACK_SHRINK);
     timeline_bar_.pack_start(*tool_select_, Gtk::PACK_SHRINK);
     timeline_bar_.pack_start(*tool_razor_, Gtk::PACK_SHRINK);
     timeline_bar_.pack_start(*tool_trim_, Gtk::PACK_SHRINK);
@@ -930,6 +961,9 @@ void MainWindow::update_actions() {
         enable("speed-" + std::to_string(pc), timed && c->hold == 0);
     enable("toggle-link", editable && (c->link || (c->pair && p.clip(c->pair))));
     enable("detach-audio", editable && c->link && p.track_of(id)->kind != TrackKind::Audio);
+    enable("seq-delete", !p.sequences.empty());
+    enable("seq-nest", any);
+    refresh_sequences();
     const bool src = source_ && source_->loaded();
     if (src)
         source_->set_tracks(p);
@@ -1621,6 +1655,157 @@ void MainWindow::cmd_captions_export() {
         return;
     }
     hint("Saved " + std::to_string(cues.size()) + " caption(s) to " + Glib::path_get_basename(path));
+}
+
+// FW8: sequences.
+void MainWindow::refresh_sequences() {
+    const Project &p = editor_.project;
+    std::string key = std::to_string(p.sequence_id) + ":";
+    for (int id : p.sequence_ids())
+        key += std::to_string(id) + "=" + p.sequence_title(id) + "|";
+    if (key == seq_key_)
+        return;
+    seq_key_ = key;
+    seq_updating_ = true;
+    seq_combo_.remove_all();
+    for (int id : p.sequence_ids())
+        seq_combo_.append(std::to_string(id), p.sequence_title(id));
+    seq_combo_.set_active_id(std::to_string(p.sequence_id));
+    seq_combo_.set_visible(p.sequence_ids().size() > 1);
+    seq_updating_ = false;
+}
+
+void MainWindow::open_sequence_ui(int id) {
+    preview_->pause();
+    editor_.select(0);
+    const std::string name = editor_.project.sequence_title(id);
+    if (editor_.edit("Open " + name, [&](Project &p) { return p.open_sequence(id); })) {
+        preview_->seek(0);
+        hint("Editing \u201c" + name + "\u201d");
+    }
+}
+
+void MainWindow::cmd_new_sequence(bool duplicate) {
+    int id = 0;
+    const int cur = editor_.project.sequence_id;
+    editor_.edit(duplicate ? "Duplicate sequence" : "New sequence", [&](Project &p) {
+        id = duplicate ? p.duplicate_sequence(cur, "") : p.new_sequence("");
+        return id != 0;
+    });
+    if (id)
+        open_sequence_ui(id);
+}
+
+void MainWindow::cmd_rename_sequence() {
+    Gtk::Dialog d("Rename Sequence", *this, true);
+    d.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
+    d.add_button("_Rename", Gtk::RESPONSE_OK);
+    d.set_default_response(Gtk::RESPONSE_OK);
+    Gtk::Entry e;
+    e.set_text(editor_.project.sequence_name);
+    e.set_activates_default(true);
+    e.set_width_chars(28);
+    auto *box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8));
+    box->set_border_width(14);
+    box->pack_start(e, Gtk::PACK_SHRINK);
+    d.get_content_area()->pack_start(*box, Gtk::PACK_EXPAND_WIDGET);
+    d.show_all();
+    if (d.run() != Gtk::RESPONSE_OK)
+        return;
+    const std::string name = e.get_text();
+    const int id = editor_.project.sequence_id;
+    if (!name.empty())
+        editor_.edit("Rename sequence", [&](Project &p) { return p.rename_sequence(id, name); });
+}
+
+void MainWindow::cmd_delete_sequence() {
+    const Project &p0 = editor_.project;
+    const int id = p0.sequence_id;
+    if (p0.sequences.empty())
+        return;
+    if (p0.sequence_used(id)) {
+        message(*this, "\u201c" + p0.sequence_name + "\u201d is used in another sequence",
+                "Delete the nested clips that play it first.");
+        return;
+    }
+    const std::string name = p0.sequence_name;
+    int other = 0;
+    for (int s : p0.sequence_ids())
+        if (s != id && !other)
+            other = s;
+    editor_.select(0);
+    if (editor_.edit("Delete sequence", [&](Project &p) { return p.open_sequence(other) && p.delete_sequence(id); }))
+        hint("Deleted \u201c" + name + "\u201d (Undo brings it back)");
+}
+
+void MainWindow::cmd_nest_selected() {
+    const auto ids = editor_.selection();
+    int sid = 0;
+    editor_.edit("Nest clips", [&](Project &p) {
+        sid = p.nest_clips(ids, "");
+        return sid != 0;
+    });
+    if (sid) {
+        hint("Nested into \u201c" + editor_.project.sequence_title(sid) + "\u201d: pick it in the Sequence list to edit it");
+        editor_.select(0);
+    } else {
+        hint("Couldn't nest those clips (locked tracks?)");
+    }
+}
+
+void MainWindow::rebuild_nest_menu() {
+    for (auto *w : nest_menu_->get_children())
+        nest_menu_->remove(*w);
+    const Project &p = editor_.project;
+    bool any = false;
+    for (int id : p.sequence_ids()) {
+        if (id == p.sequence_id || p.sequence_contains(id, p.sequence_id) || p.sequence_duration(id) <= 0)
+            continue;
+        auto *mi = Gtk::manage(new Gtk::MenuItem(p.sequence_title(id)));
+        mi->signal_activate().connect([this, id] { cmd_insert_sequence(id); });
+        nest_menu_->append(*mi);
+        any = true;
+    }
+    if (!any) {
+        auto *mi = Gtk::manage(new Gtk::MenuItem("(no other sequence with clips)"));
+        mi->set_sensitive(false);
+        nest_menu_->append(*mi);
+    }
+    nest_menu_->show_all();
+}
+
+void MainWindow::cmd_insert_sequence(int id) {
+    const Project &p0 = editor_.project;
+    int vt = 0, at = 0;
+    for (const Track &t : p0.tracks) {
+        if (t.locked || t.captions)
+            continue;
+        if (t.kind == TrackKind::Video && !vt)
+            vt = t.id;
+        if (t.kind == TrackKind::Audio && !at)
+            at = t.id;
+    }
+    // Sound only when the sequence has some.
+    bool sound = false;
+    {
+        const Project q = p0.with_sequence_open(id);
+        for (const Track &t : q.tracks)
+            sound |= t.kind == TrackKind::Audio && !t.clips.empty();
+    }
+    if (!sound)
+        at = 0;
+    const Micros t = p0.frame_floor(editor_.playhead());
+    int nid = 0;
+    editor_.edit("Insert sequence", [&](Project &p) {
+        nid = p.nest_sequence(id, vt, at, t);
+        return nid != 0;
+    });
+    if (nid) {
+        editor_.select(nid);
+        hint("Inserted \u201c" + p0.sequence_title(id) + "\u201d as one clip");
+    } else {
+        hint("Couldn't insert that sequence here");
+    }
 }
 
 // FW6: open a bin file in the source monitor.

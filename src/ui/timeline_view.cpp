@@ -1079,7 +1079,8 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
     const Rgb base = clip_color(t, c, audio_index);
     const bool sel = editor_.is_selected(c.id);
     const bool partner = !sel && c.link && editor_.is_selected(c.link);
-    const bool offline = !c.path.empty() && !p.media_item(c.path) && !Glib::file_test(c.path, Glib::FILE_TEST_EXISTS);
+    const bool offline = !c.path.empty() && !lve::is_sequence_path(c.path) && !p.media_item(c.path) &&
+                         !Glib::file_test(c.path, Glib::FILE_TEST_EXISTS);
     const bool text = c.kind == ClipKind::Text;
     const bool audio = t.kind == TrackKind::Audio;
     const double canvas_w = canvas_.get_allocated_width();
