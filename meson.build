@@ -49,6 +49,7 @@ engine_lib = static_library(
     'src/engine/writer.cpp',
     'src/engine/exporter.cpp',
     'src/engine/samples.cpp',
+    'src/engine/colour.cpp',
   ),
   dependencies: [av_deps, pangocairo_dep, glib_dep, thread_dep],
 )
@@ -248,6 +249,15 @@ test_transitions = executable(
 test('transitions', test_transitions, timeout: 300, is_parallel: false)
 
 # Headless export through the presets, cancel, audio only and WebM.
+# FW1: colour ramps and tags through the compositor and export.
+test_colour = executable(
+  'test_colour',
+  files('tests/test_colour.cpp'),
+  dependencies: [engine_dep, dependency('cairo')],
+  install: false,
+)
+test('colour', test_colour, timeout: 300)
+
 test_export = executable(
   'test_export',
   files('tests/test_export.cpp'),

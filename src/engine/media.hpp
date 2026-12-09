@@ -6,6 +6,7 @@
 // source time. Both read forward when they can and seek when they must.
 
 #include "av.hpp"
+#include "colour.hpp"
 #include "timeline.hpp"
 
 #include <deque>
@@ -14,10 +15,24 @@
 
 namespace lve {
 
-class VideoSource {
+// Anything the compositor can take pictures from: a media file
+// (VideoSource) or another sequence (a nested sequence, FW8).
+class FrameSource {
+public:
+    virtual ~FrameSource() = default;
+    virtual const AVFrame *frame_at(Micros t) = 0;
+    virtual int width() const = 0;
+    virtual int height() const = 0;
+    virtual AVPixelFormat pix_fmt() const = 0;
+    virtual AVRational sar() const = 0;
+    // The file's colour tags as stored (unspecified where it says nothing).
+    virtual ColourTags colour() const = 0;
+};
+
+class VideoSource : public FrameSource {
 public:
     explicit VideoSource(const std::string &path, int threads = 0);
-    ~VideoSource();
+    ~VideoSource() override;
     VideoSource(const VideoSource &) = delete;
     VideoSource &operator=(const VideoSource &) = delete;
 
@@ -25,13 +40,18 @@ public:
     // The returned frame is owned by the source and valid until the next call.
     // Frames come upright: a camera's rotation flag (portrait phone video)
     // is applied here, so thumbnails, proxies, preview and export agree.
-    const AVFrame *frame_at(Micros t);
+    const AVFrame *frame_at(Micros t) override;
 
     // Upright size (width and height swap for a 90 or 270 degree turn).
-    int width() const { return quarter_turn() ? dec_->height : dec_->width; }
-    int height() const { return quarter_turn() ? dec_->width : dec_->height; }
-    AVPixelFormat pix_fmt() const { return dec_->pix_fmt; }
-    AVRational sar() const;
+    int width() const override { return quarter_turn() ? dec_->height : dec_->width; }
+    int height() const override { return quarter_turn() ? dec_->width : dec_->height; }
+    AVPixelFormat pix_fmt() const override { return dec_->pix_fmt; }
+    AVRational sar() const override;
+    ColourTags colour() const override;
+    // Field order as stored: AV_FIELD_PROGRESSIVE, _TT, _BB, ... or UNKNOWN.
+    AVFieldOrder field_order() const;
+    // Average frame rate of the stream (0/1 if unknown).
+    AVRational frame_rate() const;
     // Clockwise turn applied to the decoded frames: 0, 90, 180 or 270.
     int rotation() const { return rotation_; }
     Micros duration() const;

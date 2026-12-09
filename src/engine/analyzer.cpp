@@ -34,11 +34,33 @@ bool write_file(const std::string &path, const void *data, std::size_t len) {
 }
 
 // Copy a BGRA (or any) frame into a cairo surface cell.
-void blit(cairo_surface_t *s, int x0, const AVFrame *f, int w, int h) {
+int sws_matrix(AVColorSpace m) {
+    switch (m) {
+    case AVCOL_SPC_BT470BG:
+    case AVCOL_SPC_SMPTE170M:
+        return SWS_CS_ITU601;
+    case AVCOL_SPC_SMPTE240M:
+        return SWS_CS_SMPTE240M;
+    case AVCOL_SPC_FCC:
+        return SWS_CS_FCC;
+    case AVCOL_SPC_BT2020_NCL:
+    case AVCOL_SPC_BT2020_CL:
+        return SWS_CS_BT2020;
+    default:
+        return SWS_CS_ITU709;
+    }
+}
+
+void blit(cairo_surface_t *s, int x0, const AVFrame *f, int w, int h, const ColourTags *tags = nullptr) {
     SwsContext *sws = sws_getContext(f->width, f->height, AVPixelFormat(f->format), w, h, AV_PIX_FMT_BGRA, SWS_AREA,
                                      nullptr, nullptr, nullptr);
     if (!sws)
         return;
+    if (tags) {
+        // Thumbnails use the file's own matrix and range (FW1).
+        sws_setColorspaceDetails(sws, sws_getCoefficients(sws_matrix(tags->matrix)), is_full_range(*tags) ? 1 : 0,
+                                 sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
+    }
     cairo_surface_flush(s);
     unsigned char *data = cairo_image_surface_get_data(s);
     const int stride = cairo_image_surface_get_stride(s);
@@ -70,7 +92,9 @@ std::string Analyzer::key_for(const std::string &path) {
     struct stat st {};
     // "r1": thumbnails and proxies are upright (camera rotation applied),
     // so caches made before that are not reused.
-    std::string id = path + "|r1";
+    // "r2": proxies keep the source's own range and matrix values and carry
+    // its (resolved) colour tags, so they convert exactly like the original.
+    std::string id = path + "|r2";
     if (::stat(path.c_str(), &st) == 0)
         id += "|" + std::to_string((long long)st.st_size) + "|" + std::to_string((long long)st.st_mtime);
     gchar *sum = g_compute_checksum_for_string(G_CHECKSUM_SHA1, id.c_str(), -1);
@@ -320,8 +344,10 @@ void Analyzer::work(const MediaItem &m) {
     AVRational fr = av_d2q(fps, 1001000);
     const std::string proxy_tmp = cache_dir("proxies") + "/" + key + ".part.mp4";
     const int pw = 960, ph = even(960.0 * sh / std::max(1, sw));
+    const ColourTags tags = resolve_colour(src.colour(), sw, sh, src.pix_fmt());
     if (make_proxy) {
         WriterOptions wo;
+        wo.colour = tags;
         wo.width = pw;
         wo.height = ph;
         wo.fps = fr;
@@ -354,13 +380,20 @@ void Analyzer::work(const MediaItem &m) {
         if (writer) {
             sws = sws_getCachedContext(sws, f->width, f->height, AVPixelFormat(f->format), pw, ph, AV_PIX_FMT_YUV420P,
                                        SWS_BILINEAR, nullptr, nullptr, nullptr);
+            if (sws) {
+                // Keep the values as they are (no range or matrix change):
+                // the proxy is tagged like the source.
+                const int full = is_full_range(tags) ? 1 : 0;
+                const int *k = sws_getCoefficients(SWS_CS_DEFAULT);
+                sws_setColorspaceDetails(sws, k, full, k, full, 0, 1 << 16, 1 << 16);
+            }
             check(av_frame_make_writable(pf.get()), "proxy writable");
             sws_scale(sws, f->data, f->linesize, 0, f->height, pf->data, pf->linesize);
             pf->pts = k;
             writer->video(pf.get());
         }
         while (strip && next_thumb < count && Micros(next_thumb) * interval <= t) {
-            blit(strip, next_thumb * tw, f, tw, th);
+            blit(strip, next_thumb * tw, f, tw, th, &tags);
             ++next_thumb;
         }
         progress_ = 0.1 + 0.9 * double(t) / double(dur);

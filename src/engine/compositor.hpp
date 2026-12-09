@@ -18,6 +18,7 @@
 // and a dip adds one solid-colour layer between the two clips.
 
 #include "av.hpp"
+#include "colour.hpp"
 #include "effects.hpp"
 #include "media.hpp"
 #include "timeline.hpp"
@@ -43,7 +44,15 @@ struct CompositorOptions {
     Micros keep_window = 3 * kSecond;
     bool effects = true;  // false: the "before" side of Before / After
     bool fast_scaling = false;  // bilinear instead of bicubic (preview)
+    // Working space precision: 8 or 10 bits, chroma 420, 422 or 444 (FW4).
+    // Every layer is converted to BT.709 limited range in this format
+    // before compositing (FW1).
+    int depth = 8;
+    int chroma = 420;
 };
+
+// A solid colour frame (0xRRGGBB) in a working format (BT.709 limited).
+FramePtr solid_frame(int w, int h, AVPixelFormat fmt, std::uint32_t rgb);
 
 struct RenderTimes {
     double decode_ms = 0;
@@ -86,6 +95,7 @@ private:
         int clip = 0;  // 0 = black background
         bool outgoing = false;
         bool still = false;
+        ColourTags tags;  // media layers: what the source is converted from
         AVFilterContext *src = nullptr;
         AVFilterContext *alpha = nullptr;  // gray plane input, media layers with changing opacity
         int w = 0, h = 0;                  // declared input size
@@ -117,7 +127,9 @@ private:
 
     Graph *graph_for(const std::vector<Layer> &layers);
     std::unique_ptr<Graph> build(const std::vector<Layer> &layers, const std::string &key);
-    VideoSource &source(const Clip &clip);
+    FrameSource &source(const Clip &clip);
+    // The colour tags a layer is converted from (file tags, guesses).
+    ColourTags layer_colour(const Clip &clip, FrameSource &src) const;
     const AVFrame *still(const Clip &clip);
     std::vector<Layer> usable(const std::vector<Layer> &layers);
     void evict(Micros t);
@@ -126,7 +138,9 @@ private:
     const Project &project_;
     CompositorOptions opt_;
     int cw_ = 0, ch_ = 0;
-    std::map<int, std::unique_ptr<VideoSource>> sources_;
+    std::map<int, std::unique_ptr<FrameSource>> sources_;
+    AVPixelFormat work_ = AV_PIX_FMT_YUV420P;       // the working format
+    AVPixelFormat work_alpha_ = AV_PIX_FMT_YUVA420P;
     std::map<int, std::string> source_paths_;  // the clip path each source was opened for
     std::map<int, std::pair<std::string, FramePtr>> stills_;  // clip -> (content key, frame)
     std::map<std::string, std::pair<int, int>> image_sizes_;

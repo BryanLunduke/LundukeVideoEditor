@@ -6,6 +6,7 @@
 // .opus, .wav); the codecs are chosen by name.
 
 #include "av.hpp"
+#include "colour.hpp"
 
 #include <string>
 
@@ -29,6 +30,10 @@ struct WriterOptions {
     // Tag the video as needing this clockwise turn on playback (0, 90, 180,
     // 270), the way phones store portrait video. Tests use it.
     int rotation = 0;
+    // Pixel format given to the encoder (frames must match) and the colour
+    // tags written to the file. The default is the working space.
+    AVPixelFormat pix_fmt = AV_PIX_FMT_YUV420P;
+    ColourTags colour{AVCOL_SPC_BT709, AVCOL_RANGE_MPEG, AVCOL_PRI_BT709, AVCOL_TRC_BT709};
 };
 
 class Writer {
