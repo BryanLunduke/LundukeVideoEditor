@@ -4,6 +4,7 @@
 #include "engine/captions.hpp"
 
 #include "engine/effects.hpp"
+#include "engine/grade.hpp"
 #include "engine/overlay_render.hpp"
 #include "engine/project_io.hpp"
 #include "engine/samples.hpp"
@@ -395,6 +396,11 @@ void MainWindow::build_actions() {
     add_action("sample", [this] { cmd_sample(); });
     add_action("no-crossfade", [this] { cmd_crossfade(false); });
     add_action("add-text", [this] { cmd_add_text("Lower third"); });
+    add_action("add-adjustment", [this] { cmd_add_adjustment(); });
+    add_action("copy-grade", [this] { inspector_->colour().copy_grade(); });
+    add_action("paste-grade", [this] { inspector_->colour().paste_grade(); });
+    add_action("reset-grade", [this] { inspector_->colour().reset_grade(); });
+    add_action("colour-tab", [this] { inspector_->show_colour_tab(); });
     add_action("reset-placement", [this] {
         const int id = editor_.selected();
         editor_.edit("Reset placement", [id](Project &p) {
@@ -588,6 +594,12 @@ void MainWindow::build_menu() {
     sep(*clip);
     item(*clip, "Add _Text", "add-text", "t");
     item(*clip, "Reset _Placement", "reset-placement");
+    item(*clip, "Add Ad_justment Layer", "add-adjustment");
+    sep(*clip);
+    item(*clip, "Colou_r…", "colour-tab");
+    item(*clip, "Cop_y Grade", "copy-grade", "<Primary><Alt>c");
+    item(*clip, "Paste _Grade", "paste-grade", "<Primary><Alt>v");
+    item(*clip, "Reset Gr_ade", "reset-grade");
 
     auto *caps = top(menubar_, "C_aptions");
     item(*caps, "_Import Captions (SRT)\u2026", "captions-import");
@@ -1199,6 +1211,34 @@ void MainWindow::cmd_project_settings() {
     g->attach(*l3, 0, 2);
     g->attach(precision, 1, 2);
     g->attach(*note, 1, 3);
+    // PW1: a LUT on the whole film (preview and export).
+    Gtk::FileChooserButton lut_btn("Output LUT", Gtk::FILE_CHOOSER_ACTION_OPEN);
+    {
+        auto f = Gtk::FileFilter::create();
+        f->set_name("LUTs (.cube)");
+        f->add_pattern("*.cube");
+        f->add_pattern("*.CUBE");
+        lut_btn.add_filter(f);
+    }
+    if (!p.output_lut.empty())
+        lut_btn.set_filename(p.output_lut);
+    auto *lut_row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
+    auto *lut_clear = Gtk::manage(new Gtk::Button("None"));
+    lut_clear->set_tooltip_text("No output LUT");
+    lut_clear->signal_clicked().connect([&lut_btn] { lut_btn.unselect_all(); });
+    lut_row->pack_start(lut_btn, Gtk::PACK_EXPAND_WIDGET);
+    lut_row->pack_start(*lut_clear, Gtk::PACK_SHRINK);
+    auto *l4 = Gtk::manage(new Gtk::Label("Output LUT"));
+    l4->set_xalign(1);
+    auto *note4 = Gtk::manage(new Gtk::Label("A .cube LUT on the whole film, after every clip and track grade. "
+                                             "The preview and the export both use it."));
+    note4->get_style_context()->add_class("dim-label");
+    note4->set_line_wrap(true);
+    note4->set_max_width_chars(48);
+    note4->set_xalign(0);
+    g->attach(*l4, 0, 4);
+    g->attach(*lut_row, 1, 4);
+    g->attach(*note4, 1, 5);
     d.get_content_area()->pack_start(*g);
     d.show_all();
     if (d.run() != Gtk::RESPONSE_OK)
@@ -1207,11 +1247,23 @@ void MainWindow::cmd_project_settings() {
     std::sscanf(size.get_active_id().c_str(), "%dx%d", &w, &h);
     std::sscanf(fps.get_active_id().c_str(), "%d/%d", &fn, &fd);
     const int prec = precision.get_active_id() == "10" ? 10 : 8;
+    const std::string lut = lut_btn.get_filename();
     if (w < 16 || h < 16 || fn <= 0 || fd <= 0)
         return;
+    if (!lut.empty() && lut != p.output_lut) {
+        std::string err;
+        if (!cached_cube(lut, &err)) {
+            Gtk::MessageDialog m(*this, "This LUT can't be read", false, Gtk::MESSAGE_WARNING);
+            m.set_secondary_text(err);
+            m.run();
+            return;
+        }
+    }
     editor_.edit("Project settings", [=](Project &pr) {
-        if (pr.width == w && pr.height == h && pr.fps_num == fn && pr.fps_den == fd && pr.precision == prec)
+        if (pr.width == w && pr.height == h && pr.fps_num == fn && pr.fps_den == fd && pr.precision == prec &&
+            pr.output_lut == lut)
             return false;
+        pr.output_lut = lut;
         pr.width = w & ~1;
         pr.height = h & ~1;
         pr.fps_num = fn;
@@ -2010,6 +2062,57 @@ void MainWindow::cmd_add_text(const std::string &preset) {
         inspector_->show_text_tab();
     } else {
         hint("No room for a title at the playhead");
+    }
+}
+
+void MainWindow::cmd_add_adjustment() {
+    const Micros t = editor_.project.frame_floor(editor_.playhead());
+    int new_id = 0;
+    editor_.edit("Add adjustment layer", [&](Project &p) {
+        Clip c;
+        c.kind = ClipKind::Adjust;
+        c.name = "Adjustment layer";
+        c.start = t;
+        c.in = 0;
+        c.out = 5 * kSecond;
+        // Over the selected clip by default: same start and length.
+        if (const Clip *sel = p.clip(editor_.selected()); sel && p.track_of(sel->id)->picture()) {
+            c.start = sel->start;
+            c.out = sel->duration();
+        }
+        // An overlay track holding only adjustment layers, else a new one
+        // just above the video tracks: titles and logos above it stay as
+        // they are.
+        int track = 0;
+        for (const auto &tr : p.tracks) {
+            const bool only_adjust = std::all_of(tr.clips.begin(), tr.clips.end(),
+                                                 [](const Clip &x) { return x.kind == ClipKind::Adjust; });
+            if (tr.kind == TrackKind::Overlay && !tr.locked && !tr.captions && only_adjust &&
+                p.is_free(tr.id, c.start, c.duration())) {
+                track = tr.id;
+                break;
+            }
+        }
+        if (!track) {
+            if (p.count_tracks(TrackKind::Overlay) >= Project::kMaxOverlayTracks)
+                return false;
+            track = p.add_track(TrackKind::Overlay, "Adjustments");
+            Track tr = *p.track(track);
+            p.tracks.pop_back();
+            std::size_t pos = 0;
+            for (std::size_t i = 0; i < p.tracks.size(); ++i)
+                if (p.tracks[i].kind == TrackKind::Video)
+                    pos = i + 1;
+            p.tracks.insert(p.tracks.begin() + std::ptrdiff_t(pos), tr);
+        }
+        new_id = p.add_clip(track, c);
+        return new_id != 0;
+    });
+    if (new_id) {
+        editor_.select(new_id);
+        inspector_->show_colour_tab();
+    } else {
+        hint("No room for an adjustment layer here");
     }
 }
 

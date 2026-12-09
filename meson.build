@@ -91,6 +91,7 @@ lunduke_video_editor = executable(
     'src/ui/timeline_view.cpp',
     'src/ui/media_bin.cpp',
     'src/ui/inspector.cpp',
+    'src/ui/colour_panel.cpp',
     'src/ui/preview_panel.cpp',
     'src/ui/export_dialog.cpp',
     'src/ui/scopes_window.cpp',

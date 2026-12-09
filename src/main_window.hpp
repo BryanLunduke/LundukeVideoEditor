@@ -94,6 +94,7 @@ private:
     void cmd_crossfade(bool on);
     void cmd_transition(lve::TransitionType type, int clip = 0);
     void cmd_add_text(const std::string &preset);
+    void cmd_add_adjustment();
     void cmd_add_track(lve::TrackKind kind);
     void cmd_remove_empty_tracks();
     void cmd_marker();

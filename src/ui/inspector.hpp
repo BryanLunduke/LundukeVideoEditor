@@ -6,6 +6,7 @@
 // Effects (a gallery of previews, then the clip's effects as cards).
 
 #include "../editor.hpp"
+#include "colour_panel.hpp"
 #include "widgets.hpp"
 
 #include <gtkmm.h>
@@ -20,6 +21,8 @@ public:
     void show_clip_tab() { show_page("clip"); }
     void show_text_tab() { show_page("text"); }
     void show_effects_tab() { show_page("effects"); }
+    void show_colour_tab() { show_page("colour"); }
+    ColourPanel &colour() { return *colour_; }
     sigc::signal<void(bool)> signal_compare;  // Before / After
     sigc::signal<void(lve::TransitionType)> signal_transition;  // "Starts with" picked
     sigc::signal<void()> signal_freeze;                         // "Freeze Frame" pressed
@@ -51,6 +54,7 @@ private:
     Segmented tabs_;
     Gtk::ToggleButton *text_tab_ = nullptr;
     Gtk::Stack stack_;
+    ColourPanel *colour_ = nullptr;
 
     // Clip tab.
     Gtk::Box clip_box_{Gtk::ORIENTATION_VERTICAL, 10};

@@ -43,6 +43,8 @@ Rgb clip_color(const Track &t, const Clip &c, int audio_index) {
         return theme::kTitle;
     if (c.kind == ClipKind::Image)
         return theme::kPicture;
+    if (c.kind == ClipKind::Adjust)
+        return theme::Rgb{0.56, 0.42, 0.82};
     if (t.kind == TrackKind::Audio)
         return theme::audio_color(audio_index);
     return theme::kVideo;
