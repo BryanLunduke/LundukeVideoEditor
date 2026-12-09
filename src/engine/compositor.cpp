@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "compositor.hpp"
+#include "nested.hpp"
 
+#include "conform.hpp"
+
+#include "grade.hpp"
 #include "overlay_render.hpp"
+
+#include <glib.h>
 
 #include <algorithm>
 #include <chrono>
@@ -90,19 +96,45 @@ Placement place_picture(const Project &p, const Clip &c, int sw, int sh, AVRatio
     return pl;
 }
 
+FramePtr solid_frame(int w, int h, AVPixelFormat fmt, std::uint32_t rgb) {
+    // BT.709 limited range, the working space.
+    const double r = ((rgb >> 16) & 255) / 255.0, g = ((rgb >> 8) & 255) / 255.0, b = (rgb & 255) / 255.0;
+    const double yy = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    const double Y = 16 + 219 * yy, U = 128 + 224 * (b - yy) / 1.8556, V = 128 + 224 * (r - yy) / 1.5748;
+    FramePtr f = make_frame();
+    f->width = w;
+    f->height = h;
+    f->format = fmt;
+    check(av_frame_get_buffer(f.get(), 0), "solid frame");
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(fmt);
+    const int depth = d->comp[0].depth;
+    const double k = depth > 8 ? double(1 << (depth - 8)) : 1.0;
+    const double vals[4] = {Y * k, U * k, V * k, double((1 << depth) - 1)};
+    const int planes = av_pix_fmt_count_planes(fmt);
+    for (int pl = 0; pl < planes; ++pl) {
+        const int pw = (pl == 1 || pl == 2) ? AV_CEIL_RSHIFT(w, d->log2_chroma_w) : w;
+        const int ph = (pl == 1 || pl == 2) ? AV_CEIL_RSHIFT(h, d->log2_chroma_h) : h;
+        const unsigned v = unsigned(std::lround(vals[pl]));
+        for (int y = 0; y < ph; ++y) {
+            std::uint8_t *row = f->data[pl] + std::ptrdiff_t(y) * f->linesize[pl];
+            if (depth > 8) {
+                auto *r16 = reinterpret_cast<std::uint16_t *>(row);
+                for (int x = 0; x < pw; ++x)
+                    r16[x] = std::uint16_t(v);
+            } else {
+                std::memset(row, int(v), std::size_t(pw));
+            }
+        }
+    }
+    return f;
+}
+
 Compositor::Compositor(const Project &project, CompositorOptions options) : project_(project), opt_(std::move(options)) {
     cw_ = even(project_.width * opt_.scale);
     ch_ = even(project_.height * opt_.scale);
-    black_ = make_frame();
-    black_->width = cw_;
-    black_->height = ch_;
-    black_->format = AV_PIX_FMT_YUV420P;
-    check(av_frame_get_buffer(black_.get(), 0), "black frame");
-    for (int y = 0; y < ch_; ++y)
-        std::memset(black_->data[0] + std::ptrdiff_t(y) * black_->linesize[0], 16, std::size_t(cw_));
-    for (int p = 1; p < 3; ++p)
-        for (int y = 0; y < ch_ / 2; ++y)
-            std::memset(black_->data[p] + std::ptrdiff_t(y) * black_->linesize[p], 128, std::size_t(cw_ / 2));
+    work_ = working_format(opt_.depth, opt_.chroma);
+    work_alpha_ = working_alpha_format(opt_.depth, opt_.chroma);
+    black_ = solid_frame(cw_, ch_, work_, 0x000000);
 }
 
 Compositor::~Compositor() {
@@ -110,32 +142,123 @@ Compositor::~Compositor() {
     sws_freeContext(conform_sws_);
 }
 
-VideoSource &Compositor::source(const Clip &clip) {
+AVPixelFormat Compositor::alpha_fmt() const { return opt_.depth > 8 ? AV_PIX_FMT_GRAY10LE : AV_PIX_FMT_GRAY8; }
+
+std::string Compositor::alpha_join(const std::string &pic, const std::string &alpha, const std::string &out,
+                                   const std::string &si) const {
+    if (opt_.depth <= 8)
+        return pic + alpha + "alphamerge" + out + ";";
+    // alphamerge is 8-bit only; mergeplanes keeps 10 bits: Y U V from the
+    // picture, A from the gray plane.
+    return pic + "format=" + av_get_pix_fmt_name(work_) + "[mf" + si + "];[mf" + si + "]" + alpha +
+           "mergeplanes=map0s=0:map0p=0:map1s=0:map1p=1:map2s=0:map2p=2:map3s=1:map3p=0:format=" +
+           av_get_pix_fmt_name(work_alpha_) + out + ";";
+}
+
+ColourTags Compositor::layer_colour(const Clip &c, FrameSource &src) const {
+    return interpret_colour(resolve_colour(src.colour(), src.width(), src.height(), src.pix_fmt()), c.interp.space,
+                            c.interp.range);
+}
+
+FrameSource &Compositor::source(const Clip &clip) {
+    // FW8: a nested sequence renders itself.
+    if (const int seq = sequence_of(clip.path)) {
+        // Kept while what the sequence shows is the same (see nested_signature).
+        const std::string key = clip.path + "|" + nested_sigs_.get(project_, seq);
+        auto it = sources_.find(clip.id);
+        if (it != sources_.end() && source_paths_[clip.id] == key)
+            return *it->second;
+        // (A sequence can't contain itself: Project::nest_sequence refuses.)
+        auto src = std::make_unique<NestedSource>(project_, seq, opt_);
+        FrameSource &ref = *src;
+        sources_[clip.id] = std::move(src);
+        source_paths_[clip.id] = key;
+        plans_.erase(clip.id);
+        return ref;
+    }
+    // FW11: what the clip's frames need (deinterlace, inverse telecine,
+    // frame blending, an optical-flow render). Part of the key, so a change
+    // of settings opens the source again.
+    auto plan_key = [&](const ConformPlan &pl) { return clip.path + "|" + pl.filters + "|" + pl.cache; };
     auto it = sources_.find(clip.id);
-    if (it != sources_.end() && source_paths_[clip.id] == clip.path)
-        return *it->second;
-    if (it != sources_.end())
-        sources_.erase(it);  // relinked to another file
-    std::string path = clip.path;
-    if (opt_.proxy_for) {
-        const std::string proxy = opt_.proxy_for(clip.path);
-        if (!proxy.empty())
-            path = proxy;
+    if (it != sources_.end()) {
+        auto pi = plans_.find(clip.id);
+        if (pi != plans_.end() && conform_plan(clip, pi->second.field_order, pi->second.fps, project_.fps()).filters ==
+                                      pi->second.plan.filters &&
+            source_paths_[clip.id] == plan_key(pi->second.plan) &&
+            (pi->second.plan.cache.empty() || pi->second.cache_used == bool(g_file_test(pi->second.plan.cache.c_str(), G_FILE_TEST_EXISTS))))
+            return *it->second;
+        sources_.erase(it);  // relinked to another file, or new conform settings
     }
     int threads = opt_.decoder_threads;
     if (const char *env = std::getenv("LVE_DECODER_THREADS"))
         threads = std::atoi(env);
-    std::unique_ptr<VideoSource> src;
+    // The original's scan type and rate decide the plan (a proxy is
+    // progressive and may be at another size).
+    std::unique_ptr<VideoSource> original;
     try {
-        src = std::make_unique<VideoSource>(path, threads);
+        original = std::make_unique<VideoSource>(clip.path, threads);
     } catch (const std::exception &) {
-        if (path == clip.path)
+        // The original is offline: a proxy still plays, as it is.
+        const std::string proxy = opt_.proxy_for ? opt_.proxy_for(clip.path) : std::string();
+        if (proxy.empty())
             throw;
-        src = std::make_unique<VideoSource>(clip.path, threads);  // broken proxy: use the original
+        auto src = std::make_unique<VideoSource>(proxy, threads);
+        FrameSource &ref = *src;
+        sources_[clip.id] = std::move(src);
+        source_paths_[clip.id] = clip.path + "|offline";
+        plans_.erase(clip.id);
+        return ref;
     }
-    VideoSource &ref = *src;
+    const int field_order = original->field_order();
+    const AVRational fr = original->frame_rate();
+    const double fps = fr.num > 0 ? av_q2d(fr) : 0;
+    const ConformPlan plan = conform_plan(clip, field_order, fps, project_.fps());
+    PlanInfo info{plan, field_order, fps, false};
+    std::unique_ptr<FrameSource> src;
+    // Fix 6: a conformed clip's own proxy (made from the conformed frames).
+    if (opt_.conform_proxy_for && conform_proxy_wanted(plan)) {
+        const std::string px = opt_.conform_proxy_for(clip.path, plan);
+        if (!px.empty()) {
+            try {
+                src = std::make_unique<VideoSource>(px, threads);
+                info.cache_used = !plan.cache.empty() && g_file_test(plan.cache.c_str(), G_FILE_TEST_EXISTS);
+            } catch (const std::exception &) {
+            }
+        }
+    }
+    if (!src && !plan.cache.empty() && g_file_test(plan.cache.c_str(), G_FILE_TEST_EXISTS)) {
+        try {
+            src = std::make_unique<VideoSource>(plan.cache, threads);
+            info.cache_used = true;
+        } catch (const std::exception &) {
+        }
+    }
+    if (!src && !plan.filters.empty()) {
+        // Conformed clips read the original: a proxy has lost the fields.
+        src = std::make_unique<ConformSource>(std::move(original), plan.filters);
+    }
+    if (!src) {
+        std::string path = clip.path;
+        if (opt_.proxy_for) {
+            const std::string proxy = opt_.proxy_for(clip.path);
+            if (!proxy.empty())
+                path = proxy;
+        }
+        if (path == clip.path) {
+            src = std::move(original);
+        } else {
+            try {
+                src = std::make_unique<VideoSource>(path, threads);
+            } catch (const std::exception &) {
+                src = std::move(original);  // broken proxy: use the original
+            }
+        }
+    }
+    FrameSource &ref = *src;
     sources_[clip.id] = std::move(src);
-    source_paths_[clip.id] = clip.path;
+    source_paths_[clip.id] = plan_key(plan);
+    plans_[clip.id] = info;
     return ref;
 }
 
@@ -184,10 +307,15 @@ std::vector<Layer> Compositor::usable(const std::vector<Layer> &layers) {
             offline_clips_.erase(off);
         }
         try {
-            if (c.kind == ClipKind::Media)
+            if (c.kind == ClipKind::Adjust) {
+                // No picture of its own; nothing to grade under nothing.
+                if (!opt_.effects || c.grade.identity())
+                    continue;
+            } else if (c.kind == ClipKind::Media) {
                 source(c);
-            else
+            } else {
                 still(c);
+            }
             out.push_back(l);
         } catch (const std::exception &e) {
             offline_clips_[c.id] = c.path;
@@ -229,21 +357,22 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
         LayerInput bg;
         bg.w = cw_;
         bg.h = ch_;
-        bg.fmt = AV_PIX_FMT_YUV420P;
+        bg.fmt = work_;
         g->inputs.push_back(std::move(bg));
     }
     for (std::size_t li = 0; li < layers.size(); ++li) {
         const Layer &l = layers[li];
         const Clip &c = *l.clip;
-        if (!l.outgoing && li > 0 && layers[li - 1].outgoing && layers[li - 1].track == l.track && c.transition > 0 &&
+        if (c.kind != ClipKind::Adjust && !l.outgoing && li > 0 && layers[li - 1].outgoing &&
+            layers[li - 1].track == l.track && c.transition > 0 &&
             is_dip(c.transition_type)) {
             // The dip's solid layer covers the incoming clip's box.
             LayerInput d;
             d.dip_for = c.id;
             d.dip_rgb = Project::dip_color(c.transition_type);
-            d.fmt = AV_PIX_FMT_YUV420P;
+            d.fmt = work_;
             if (c.kind == ClipKind::Media) {
-                VideoSource &src = source(c);
+                FrameSource &src = source(c);
                 const Placement pl = place_picture(project_, c, src.width(), src.height(), src.sar(), opt_.scale, true);
                 d.w = even(pl.w);
                 d.h = even(pl.h);
@@ -266,13 +395,19 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
         LayerInput in;
         in.clip = c.id;
         in.outgoing = l.outgoing;
+        if (c.kind == ClipKind::Adjust) {
+            in.adjust = true;
+            g->inputs.push_back(std::move(in));
+            continue;
+        }
         AVRational sar{1, 1};
         if (c.kind == ClipKind::Media) {
-            VideoSource &src = source(c);
+            FrameSource &src = source(c);
             in.w = src.width();
             in.h = src.height();
             in.fmt = src.pix_fmt();
             sar = src.sar();
+            in.tags = layer_colour(c, src);
         } else {
             const AVFrame *f = still(c);
             in.w = f->width;
@@ -281,7 +416,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             in.still = true;
         }
         if (in.fmt == AV_PIX_FMT_NONE)
-            in.fmt = AV_PIX_FMT_YUV420P;
+            in.fmt = work_;
         std::snprintf(buf, sizeof buf,
                       "buffer@in%zu=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d[s%zu];",
                       g->inputs.size(), in.w, in.h, int(in.fmt), project_.fps_den, project_.fps_num, sar.num, sar.den,
@@ -293,7 +428,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
     }
     if (!media_base)
         desc += std::string("buffer@in0=video_size=") + std::to_string(cw_) + "x" + std::to_string(ch_) +
-                ":pix_fmt=" + std::to_string(int(AV_PIX_FMT_YUV420P)) + ":time_base=" + std::to_string(project_.fps_den) +
+                ":pix_fmt=" + std::to_string(int(work_)) + ":time_base=" + std::to_string(project_.fps_den) +
                 "/" + std::to_string(project_.fps_num) + ":pixel_aspect=1/1,null[b0];";
 
     int b = 0;  // current composite label index
@@ -301,18 +436,31 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
     for (std::size_t i = first; i < g->inputs.size(); ++i) {
         LayerInput &in = g->inputs[i];
         const std::string si = std::to_string(i);
+        if (in.adjust) {
+            // An adjustment layer grades everything composited so far.
+            const std::string f = grade_filter(clip_of(in.clip).grade, work_);
+            if (!f.empty()) {
+                std::snprintf(buf, sizeof buf, "[b%d]", b);
+                desc += buf + f;
+                std::snprintf(buf, sizeof buf, "[b%d];", b + 1);
+                desc += buf;
+                ++b;
+            }
+            continue;
+        }
         if (in.dip_for) {
             std::snprintf(buf, sizeof buf,
                           "buffer@in%zu=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=1/1[s%zu];"
-                          "buffer@al%zu=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d[a%zu];[s%zu][a%zu]alphamerge[m%zu];",
-                          i, in.w, in.h, int(AV_PIX_FMT_YUV420P), project_.fps_den, project_.fps_num, i, i, in.w, in.h,
-                          int(AV_PIX_FMT_GRAY8), project_.fps_den, project_.fps_num, i, i, i, i);
+                          "buffer@al%zu=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=1/1[a%zu];",
+                          i, in.w, in.h, int(work_), project_.fps_den, project_.fps_num, i, i, in.w, in.h,
+                          int(alpha_fmt()), project_.fps_den, project_.fps_num, i);
             desc += buf;
+            desc += alpha_join("[s" + si + "]", "[a" + si + "]", "[m" + si + "]", si);
             in.aw = in.w;
             in.ah = in.h;
             in.overlay = "overlay@o" + si;
-            std::snprintf(buf, sizeof buf, "[b%d][m%zu]%s=x=%d:y=%d:format=yuv420:eof_action=repeat[b%d];", b, i,
-                          in.overlay.c_str(), in.dip_x, in.dip_y, b + 1);
+            std::snprintf(buf, sizeof buf, "[b%d][m%zu]%s=x=%d:y=%d:format=%s:eof_action=repeat[b%d];", b, i,
+                          in.overlay.c_str(), in.dip_x, in.dip_y, overlay_format(opt_.depth, opt_.chroma), b + 1);
             desc += buf;
             in.x = in.sent_x = in.dip_x;
             in.y = in.sent_y = in.dip_y;
@@ -370,8 +518,22 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
         } else {
             pl = place_picture(project_, c, sw, sh, sar, opt_.scale, true);
             zoomed(pl);
-            std::snprintf(buf, sizeof buf, "scale=%d:%d,setsar=1", pl.w, pl.h);
+            // The scale also brings full-range sources to limited range;
+            // the matrix, gamut and HDR conversion follow (FW1).
+            std::snprintf(buf, sizeof buf, "scale=%d:%d:%s,setsar=1", pl.w, pl.h, range_args(in.tags).c_str());
             parts.push_back(buf);
+            const std::string cs = to_working(in.tags, work_);
+            if (!cs.empty())
+                parts.push_back(cs);
+            if (opt_.effects) {
+                // The clip's LUT and grade (PW1, PW2), then its track's LUT.
+                const std::string gr = grade_filter(c.grade, work_);
+                if (!gr.empty())
+                    parts.push_back(gr);
+                const Track *tr = project_.track_of(c.id);
+                if (tr && !tr->lut.empty())
+                    parts.push_back(lut_filter(tr->lut, work_));
+            }
             // A picture that spills past the frame (Fill, or a big custom
             // size) is cut to what shows, so the overlay and padding never
             // reach outside the frame. Not one that moves: the overlay
@@ -415,7 +577,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
                 std::snprintf(buf, sizeof buf, ",pad=%d:%d:%d:%d:black", cw_, ch_, pl.x, pl.y);
                 tail += buf;
             }
-            desc += chain + tail + ",format=yuv420p[b0];";
+            desc += chain + tail + ",format=" + std::string(av_get_pix_fmt_name(work_)) + "[b0];";
             continue;
         }
         if (in.still && !fx.empty()) {
@@ -429,13 +591,19 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             desc += chain + joined + "[c" + si + "];";
         }
         std::string cur = "[c" + si + "]";
+        if (in.still) {
+            // Stills and text are full-range RGB: convert with the working
+            // matrix (not FFmpeg's BT.601 default) and keep the alpha.
+            desc += cur + rgb_to_working() + ",format=" + av_get_pix_fmt_name(work_alpha_) + "[k" + si + "];";
+            cur = "[k" + si + "]";
+        }
         if (alpha_plane) {
             in.aw = pl.w;
             in.ah = pl.h;
-            std::snprintf(buf, sizeof buf, "buffer@al%zu=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d[a%zu];", i, pl.w,
-                          pl.h, int(AV_PIX_FMT_GRAY8), project_.fps_den, project_.fps_num, i);
+            std::snprintf(buf, sizeof buf, "buffer@al%zu=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=1/1[a%zu];", i, pl.w,
+                          pl.h, int(alpha_fmt()), project_.fps_den, project_.fps_num, i);
             desc += buf;
-            desc += cur + "[a" + si + "]alphamerge[m" + si + "];";
+            desc += alpha_join(cur, "[a" + si + "]", "[m" + si + "]", si);
             cur = "[m" + si + "]";
         }
         int x = pl.x, y = pl.y;
@@ -443,7 +611,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             int rw, rh;
             rotated_box(pl.w, pl.h, c.xf.rotation, rw, rh);
             std::snprintf(buf, sizeof buf, "%sformat=%s,rotate=a=%.6f:ow=%d:oh=%d:c=none[r%zu];", cur.c_str(),
-                          in.still ? "bgra" : "yuva420p", c.xf.rotation * M_PI / 180.0, rw, rh, i);
+                          av_get_pix_fmt_name(work_alpha_), c.xf.rotation * M_PI / 180.0, rw, rh, i);
             desc += buf;
             cur = "[r" + si + "]";
             x += (pl.w - rw) / 2;
@@ -452,17 +620,28 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
         in.x = x;
         in.y = y;
         in.overlay = "overlay@o" + si;
-        std::snprintf(buf, sizeof buf, "[b%d]%s%s=x=%d:y=%d:format=yuv420:eof_action=repeat[b%d];", b, cur.c_str(),
-                      in.overlay.c_str(), x, y, b + 1);
+        std::snprintf(buf, sizeof buf, "[b%d]%s%s=x=%d:y=%d:format=%s:eof_action=repeat[b%d];", b, cur.c_str(),
+                      in.overlay.c_str(), x, y, overlay_format(opt_.depth, opt_.chroma), b + 1);
         desc += buf;
         in.sent_x = x;
         in.sent_y = y;
         ++b;
     }
-    if (opt_.out_format == AV_PIX_FMT_RGBA || opt_.out_format == AV_PIX_FMT_BGRA)
-        // Show the picture the way players will: BT.709, the matrix export tags.
-        std::snprintf(buf, sizeof buf, "[b%d]scale=in_color_matrix=bt709:in_range=tv:out_range=pc,format=%s,buffersink@out",
-                      b, av_get_pix_fmt_name(opt_.out_format));
+    if (!opt_.output_lut.empty()) {
+        // The output LUT (PW1): a look or a display transform on the whole
+        // picture, last, in preview and export alike.
+        std::snprintf(buf, sizeof buf, "[b%d]", b);
+        desc += buf + lut_filter(opt_.output_lut, work_);
+        std::snprintf(buf, sizeof buf, "[b%d];", b + 1);
+        desc += buf;
+        ++b;
+    }
+    const AVPixFmtDescriptor *od = av_pix_fmt_desc_get(opt_.out_format);
+    if (od && (od->flags & AV_PIX_FMT_FLAG_RGB))
+        // Show the picture the way players will: BT.709 limited to full-range
+        // RGB (preview, scopes, image sequences).
+        std::snprintf(buf, sizeof buf, "[b%d]%s,format=%s,buffersink@out", b, working_to_rgb(opt_.fast_scaling).c_str(),
+                      av_get_pix_fmt_name(opt_.out_format));
     else
         std::snprintf(buf, sizeof buf, "[b%d]format=%s,buffersink@out", b, av_get_pix_fmt_name(opt_.out_format));
     desc += buf;
@@ -476,6 +655,8 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
     check(avfilter_graph_config(g->graph, nullptr), "configure graph " + desc);
 
     for (std::size_t i = 0; i < g->inputs.size(); ++i) {
+        if (g->inputs[i].adjust)
+            continue;
         std::snprintf(buf, sizeof buf, "buffer@in%zu", i);
         g->inputs[i].src = avfilter_graph_get_filter(g->graph, buf);
         if (!g->inputs[i].src)
@@ -581,6 +762,8 @@ FramePtr Compositor::render(Micros t) {
     std::vector<FramePtr> frames(g->inputs.size());
     for (std::size_t i = 0; i < g->inputs.size(); ++i) {
         LayerInput &in = g->inputs[i];
+        if (in.adjust)
+            continue;
         const AVFrame *f = nullptr;
         // Fill the alpha plane for opacity a (0..255) and a wipe (1 = none),
         // only when they changed since the last frame.
@@ -591,36 +774,27 @@ FramePtr Compositor::render(Micros t) {
             in.alpha_frame = make_frame();
             in.alpha_frame->width = in.aw;
             in.alpha_frame->height = in.ah;
-            in.alpha_frame->format = AV_PIX_FMT_GRAY8;
+            in.alpha_frame->format = alpha_fmt();
             check(av_frame_get_buffer(in.alpha_frame.get(), 0), "alpha plane");
             std::vector<std::uint8_t> row;
             wipe_row(row, in.aw, a, wipe);
-            for (int y = 0; y < in.ah; ++y)
-                std::memcpy(in.alpha_frame->data[0] + std::ptrdiff_t(y) * in.alpha_frame->linesize[0], row.data(),
-                            std::size_t(in.aw));
+            if (opt_.depth > 8) {
+                std::vector<std::uint16_t> row16(row.size());
+                for (std::size_t x = 0; x < row.size(); ++x)
+                    row16[x] = std::uint16_t((row[x] * 1023 + 127) / 255);
+                for (int y = 0; y < in.ah; ++y)
+                    std::memcpy(in.alpha_frame->data[0] + std::ptrdiff_t(y) * in.alpha_frame->linesize[0],
+                                row16.data(), std::size_t(in.aw) * 2);
+            } else {
+                for (int y = 0; y < in.ah; ++y)
+                    std::memcpy(in.alpha_frame->data[0] + std::ptrdiff_t(y) * in.alpha_frame->linesize[0], row.data(),
+                                std::size_t(in.aw));
+            }
             in.alpha_key = key;
         };
         if (in.dip_for) {
-            if (!in.solid) {
-                // BT.709 limited range, the matrix the graph is tagged with.
-                const double r = ((in.dip_rgb >> 16) & 255) / 255.0, gg = ((in.dip_rgb >> 8) & 255) / 255.0,
-                             bl = (in.dip_rgb & 255) / 255.0;
-                const double yy = 0.2126 * r + 0.7152 * gg + 0.0722 * bl;
-                const std::uint8_t Y = std::uint8_t(std::lround(16 + 219 * yy));
-                const std::uint8_t U = std::uint8_t(std::lround(128 + 224 * (bl - yy) / 1.8556));
-                const std::uint8_t V = std::uint8_t(std::lround(128 + 224 * (r - yy) / 1.5748));
-                in.solid = make_frame();
-                in.solid->width = in.w;
-                in.solid->height = in.h;
-                in.solid->format = AV_PIX_FMT_YUV420P;
-                check(av_frame_get_buffer(in.solid.get(), 0), "dip frame");
-                for (int y = 0; y < in.h; ++y)
-                    std::memset(in.solid->data[0] + std::ptrdiff_t(y) * in.solid->linesize[0], Y, std::size_t(in.w));
-                for (int y = 0; y < in.h / 2; ++y) {
-                    std::memset(in.solid->data[1] + std::ptrdiff_t(y) * in.solid->linesize[1], U, std::size_t(in.w / 2));
-                    std::memset(in.solid->data[2] + std::ptrdiff_t(y) * in.solid->linesize[2], V, std::size_t(in.w / 2));
-                }
-            }
+            if (!in.solid)
+                in.solid = solid_frame(in.w, in.h, work_, in.dip_rgb);
             f = in.solid.get();
             const Clip *inc = &clip_of(in.dip_for);
             fill_alpha(inc ? int(std::lround(project_.dip_alpha(*inc, t) * 255)) : 0, 1.0);
@@ -689,6 +863,8 @@ FramePtr Compositor::render(Micros t) {
     t0 = Clock::now();
     auto push_all = [&](std::int64_t pts) {
         for (std::size_t i = 0; i < g->inputs.size(); ++i) {
+            if (g->inputs[i].adjust)
+                continue;
             FramePtr f = ref_frame(frames[i].get());
             f->pts = pts;
             f->pict_type = AV_PICTURE_TYPE_NONE;

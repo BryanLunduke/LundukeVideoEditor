@@ -8,6 +8,8 @@
 #include "editor.hpp"
 #include "preview/recorder.hpp"
 #include "ui/export_dialog.hpp"
+#include "ui/scopes_window.hpp"
+#include "ui/source_monitor.hpp"
 #include "ui/inspector.hpp"
 #include "ui/media_bin.hpp"
 #include "ui/preview_panel.hpp"
@@ -18,6 +20,7 @@
 #include <chrono>
 #include <cstdio>
 #include <memory>
+#include <set>
 #include <thread>
 #include <string>
 #include <vector>
@@ -92,6 +95,29 @@ private:
     void cmd_crossfade(bool on);
     void cmd_transition(lve::TransitionType type, int clip = 0);
     void cmd_add_text(const std::string &preset);
+    void cmd_add_adjustment();
+    void cmd_sync_sound();  // FW9
+    void cmd_export_edit(int kind);  // FW5: 0 EDL, 1 FCPXML, 2 OTIO
+    void cmd_import_edl();
+    // FW6
+    void open_source(const std::string &path, lve::Micros in = -1, lve::Micros out = -1, lve::Micros pos = 0);
+    void cmd_source_edit(bool overwrite);
+    void cmd_match_frame();
+    void cmd_replace_clip();
+    // FW8
+    void refresh_sequences();
+    void open_sequence_ui(int id);
+    void cmd_new_sequence(bool duplicate);
+    void cmd_rename_sequence();
+    void cmd_delete_sequence();
+    void cmd_nest_selected();
+    void rebuild_nest_menu();
+    void cmd_insert_sequence(int id);
+    Gtk::ComboBoxText seq_combo_;
+    bool seq_updating_ = false;
+    std::string seq_key_;
+    Gtk::Menu *nest_menu_ = nullptr;
+    int saved_bin_w_ = -1, saved_right_w_ = -1;  // pane sizes before the source monitor opened
     void cmd_add_track(lve::TrackKind kind);
     void cmd_remove_empty_tracks();
     void cmd_marker();
@@ -158,12 +184,20 @@ private:
     Gtk::Paned vertical_{Gtk::ORIENTATION_VERTICAL};
     Gtk::Paned top_left_{Gtk::ORIENTATION_HORIZONTAL};
     Gtk::Paned top_right_{Gtk::ORIENTATION_HORIZONTAL};
+    Gtk::Paned monitors_{Gtk::ORIENTATION_HORIZONTAL};
+    std::unique_ptr<SourceMonitor> source_;
     std::unique_ptr<MediaBin> bin_;
     std::unique_ptr<PreviewPanel> preview_;
     std::unique_ptr<Inspector> inspector_;
     std::unique_ptr<TimelineView> timeline_;
     Gtk::Box timeline_box_{Gtk::ORIENTATION_VERTICAL};
     Gtk::Box timeline_bar_{Gtk::ORIENTATION_HORIZONTAL, 2};
+    Gtk::ToggleButton *tool_trim_ = nullptr;
+    Gtk::Popover trim_pop_;
+    Gtk::Entry trim_entry_;
+    Gtk::Label trim_what_;
+    void open_trim_entry(const std::string &start);
+    void set_tool(TimelineView::Tool t);
     Gtk::ToggleButton *tool_select_ = nullptr, *tool_razor_ = nullptr, *snap_ = nullptr, *ripple_ = nullptr,
                       *link_ = nullptr;
     Gtk::Scale zoom_{Gtk::ORIENTATION_HORIZONTAL};
@@ -172,6 +206,10 @@ private:
     Gtk::Menu recent_menu_;
     Gtk::Menu context_menu_;
     std::unique_ptr<ExportDialog> export_;
+    std::unique_ptr<ScopesWindow> scopes_;
+    void cmd_scopes();
+    void set_proxy_size(int divisor);
+    std::set<std::string> prioritized_;
     std::unique_ptr<Gtk::Window> fullscreen_;
     sigc::connection autosave_, status_timer_;
     bool syncing_zoom_ = false;

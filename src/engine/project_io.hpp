@@ -16,7 +16,7 @@ namespace lve {
 // Format 2 adds clip speed, freeze frames, keyframes and captions. A file
 // that uses none of them is still written as format 1, so older versions
 // open it; they refuse a format 2 file with a clear message.
-constexpr int kProjectFormat = 2;
+constexpr int kProjectFormat = 3;
 int project_format_needed(const Project &project);
 // Fold old Volume (dB) effects into clip volume; returns how many.
 int fold_volume_effects(Project &project);

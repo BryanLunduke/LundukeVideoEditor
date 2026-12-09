@@ -84,6 +84,44 @@ AVRational VideoSource::sar() const {
 
 const AVFrame *VideoSource::frame_at(Micros t) { return upright(decoded_at(t)); }
 
+const AVFrame *VideoSource::next_frame() {
+    if (!cur_)
+        return nullptr;
+    if (!next_) {
+        FramePtr f = make_frame();
+        if (!decode_next(f.get()))
+            return nullptr;
+        next_pts_ = pts_of(f.get());
+        next_ = std::move(f);
+    }
+    cur_ = std::move(next_);
+    cur_pts_ = next_pts_;
+    next_.reset();
+    return upright(cur_.get());
+}
+
+ColourTags VideoSource::colour() const {
+    const AVCodecParameters *cp = fmt_->streams[stream_]->codecpar;
+    ColourTags t;
+    t.matrix = cp->color_space != AVCOL_SPC_UNSPECIFIED ? cp->color_space : dec_->colorspace;
+    t.range = cp->color_range != AVCOL_RANGE_UNSPECIFIED ? cp->color_range : dec_->color_range;
+    t.primaries = cp->color_primaries != AVCOL_PRI_UNSPECIFIED ? cp->color_primaries : dec_->color_primaries;
+    t.trc = cp->color_trc != AVCOL_TRC_UNSPECIFIED ? cp->color_trc : dec_->color_trc;
+    return t;
+}
+
+AVFieldOrder VideoSource::field_order() const { return fmt_->streams[stream_]->codecpar->field_order; }
+
+AVRational VideoSource::frame_rate() const {
+    const AVStream *st = fmt_->streams[stream_];
+    AVRational r = st->avg_frame_rate;
+    if (r.num <= 0 || r.den <= 0)
+        r = st->r_frame_rate;
+    if (r.num <= 0 || r.den <= 0)
+        r = AVRational{0, 1};
+    return r;
+}
+
 const AVFrame *VideoSource::upright(const AVFrame *f) {
     if (!rotation_ || !f)
         return f;

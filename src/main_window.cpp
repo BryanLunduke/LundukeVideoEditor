@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "main_window.hpp"
 
+#include "engine/audio_sync.hpp"
 #include "engine/captions.hpp"
 
 #include "engine/effects.hpp"
+#include "engine/interchange.hpp"
+#include "engine/grade.hpp"
 #include "engine/overlay_render.hpp"
 #include "engine/project_io.hpp"
 #include "engine/samples.hpp"
 #include "ui/glyphs.hpp"
 #include "ui/render_util.hpp"
+#include "ui/source_monitor.hpp"
 #include "ui/theme.hpp"
 #include "ui/ui_util.hpp"
 #include "ui/widgets.hpp"
@@ -19,6 +23,7 @@
 #include <cstring>
 #include <fstream>
 #include <random>
+#include <thread>
 
 #include <glib/gstdio.h>
 
@@ -73,6 +78,10 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
 
     bin_ = std::make_unique<MediaBin>(editor_);
     preview_ = std::make_unique<PreviewPanel>(editor_);
+    // PF1: the remembered proxy choices.
+    preview_->engine().set_use_proxies(app_settings::get_int("use_proxies", 1) != 0);
+    editor_.analyzer.set_proxies(app_settings::get_int("use_proxies", 1) != 0);
+    editor_.analyzer.set_proxy_divisor(app_settings::get_int("proxy_divisor", 2));
     inspector_ = std::make_unique<Inspector>(editor_);
     timeline_ = std::make_unique<TimelineView>(editor_);
 
@@ -84,7 +93,37 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     root_.pack_start(menubar_, Gtk::PACK_SHRINK);
     root_.pack_start(toolbar_, Gtk::PACK_SHRINK);
     bin_->set_size_request(220, -1);
-    top_right_.pack1(*preview_, true, false);
+    // FW6: the source monitor sits left of the timeline's viewer, hidden
+    // until a file is opened in it.
+    source_ = std::make_unique<SourceMonitor>();
+    source_->set_no_show_all(true);
+    source_->set_size_request(280, -1);
+    source_->signal_edit.connect([this](bool overwrite) { cmd_source_edit(overwrite); });
+    // One viewer plays at a time.
+    source_->signal_play.connect([this] {
+        source_->set_volume(preview_->engine().monitor_volume());  // the viewer's monitor level
+        if (preview_->engine().playing())
+            preview_->pause();
+    });
+    preview_->on_play = [this] {
+        if (source_ && source_->playing())
+            source_->pause();
+    };
+    source_->signal_closed.connect([this] {
+        // Give the bin and the inspector back the room the monitor took.
+        if (saved_bin_w_ >= 0) {
+            const int bin = saved_bin_w_, right = saved_right_w_;
+            saved_bin_w_ = saved_right_w_ = -1;
+            Glib::signal_idle().connect_once([this, bin, right] {
+                top_left_.set_position(bin);
+                top_right_.set_position(right);
+            });
+        }
+        update_actions();
+    });
+    monitors_.pack1(*source_, false, false);
+    monitors_.pack2(*preview_, true, false);
+    top_right_.pack1(monitors_, true, false);
     top_right_.pack2(*inspector_, false, false);
     top_left_.pack1(*bin_, false, false);
     top_left_.pack2(top_right_, true, false);
@@ -128,7 +167,19 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
         update_title();
         update_actions();  // undo/redo after a drag ends
     });
-    editor_.signal_changed.connect([this] { update_actions(); });
+    editor_.signal_changed.connect([this] {
+        update_actions();
+        // PF1: the clips on the timeline get their proxies first.
+        std::set<std::string> used;
+        for (const auto &t : editor_.project.tracks)
+            for (const auto &c : t.clips)
+                if (c.kind == ClipKind::Media && !c.path.empty())
+                    used.insert(c.path);
+        if (used != prioritized_) {
+            prioritized_ = used;
+            editor_.analyzer.prioritize(used);
+        }
+    });
     editor_.signal_selection.connect([this] { update_actions(); });
     editor_.signal_playhead.connect([this](bool) { timeline_->ensure_visible(editor_.playhead()); });
     editor_.signal_media.connect([this] { update_status(); });
@@ -136,6 +187,10 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
         preview_->seek(t);
     });
     timeline_->signal_hint.connect([this](const std::string &t) { hint(t); });
+    timeline_->signal_trim_view.connect([this](Micros a, Micros b, const std::string &la, const std::string &lb) {
+        preview_->show_two_up(a, b, la, lb);
+    });
+    timeline_->signal_trim_view_end.connect([this] { preview_->hide_two_up(); });
     timeline_->signal_clip_menu.connect(sigc::mem_fun(*this, &MainWindow::clip_menu));
     timeline_->signal_clip_activate.connect([this](int id) {
         const Clip *c = editor_.project.clip(id);
@@ -182,6 +237,7 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     inspector_->signal_freeze.connect([this] { cmd_freeze(); });
     inspector_->signal_caption_style.connect([this] { cmd_caption_style(); });
     bin_->signal_activate.connect([this](const std::string &id) { place_from_bin(id); });
+    bin_->signal_source.connect([this](const std::string &path) { open_source(path); });
     bin_->signal_locate.connect([this](const std::string &path) {
         if (locate_media(path)) {
             const auto rest = editor_.project.missing_media();
@@ -368,6 +424,20 @@ void MainWindow::build_actions() {
     add_action("duplicate", [this] { cmd_duplicate(); });
     add_action("toggle-link", [this] { cmd_toggle_link(); });
     add_action("detach-audio", [this] { cmd_detach_audio(); });
+    add_action("sync-sound", [this] { cmd_sync_sound(); });
+    add_action("export-edl", [this] { cmd_export_edit(0); });
+    add_action("export-fcpxml", [this] { cmd_export_edit(1); });
+    add_action("export-otio", [this] { cmd_export_edit(2); });
+    add_action("import-edl", [this] { cmd_import_edl(); });
+    add_action("seq-new", [this] { cmd_new_sequence(false); });
+    add_action("seq-duplicate", [this] { cmd_new_sequence(true); });
+    add_action("seq-rename", [this] { cmd_rename_sequence(); });
+    add_action("seq-delete", [this] { cmd_delete_sequence(); });
+    add_action("seq-nest", [this] { cmd_nest_selected(); });
+    add_action("source-insert", [this] { cmd_source_edit(false); });
+    add_action("source-overwrite", [this] { cmd_source_edit(true); });
+    add_action("match-frame", [this] { cmd_match_frame(); });
+    add_action("replace-clip", [this] { cmd_replace_clip(); });
     add_action("crossfade", [this] { cmd_crossfade(true); });
     add_action("dip-black", [this] { cmd_transition(TransitionType::DipBlack); });
     add_action("dip-white", [this] { cmd_transition(TransitionType::DipWhite); });
@@ -379,6 +449,11 @@ void MainWindow::build_actions() {
     add_action("sample", [this] { cmd_sample(); });
     add_action("no-crossfade", [this] { cmd_crossfade(false); });
     add_action("add-text", [this] { cmd_add_text("Lower third"); });
+    add_action("add-adjustment", [this] { cmd_add_adjustment(); });
+    add_action("copy-grade", [this] { inspector_->colour().copy_grade(); });
+    add_action("paste-grade", [this] { inspector_->colour().paste_grade(); });
+    add_action("reset-grade", [this] { inspector_->colour().reset_grade(); });
+    add_action("colour-tab", [this] { inspector_->show_colour_tab(); });
     add_action("reset-placement", [this] {
         const int id = editor_.selected();
         editor_.edit("Reset placement", [id](Project &p) {
@@ -413,6 +488,25 @@ void MainWindow::build_actions() {
     add_action("quality-half", [this] { preview_->set_quality("half"); });
     add_action("quality-quarter", [this] { preview_->set_quality("quarter"); });
     add_action("fullscreen", [this] { cmd_fullscreen(); });
+    add_action("scopes", [this] { cmd_scopes(); });
+    actions_->add_action_bool("use-proxies", [this] {
+        auto a = Glib::RefPtr<Gio::SimpleAction>::cast_dynamic(actions_->lookup_action("use-proxies"));
+        bool v = false;
+        a->get_state(v);
+        a->set_state(Glib::Variant<bool>::create(!v));
+        preview_->engine().set_use_proxies(!v);
+        editor_.analyzer.set_proxies(!v);
+        app_settings::set_int("use_proxies", !v ? 1 : 0);
+        update_status();
+    }, app_settings::get_int("use_proxies", 1) != 0);
+    add_action("proxy-half", [this] { set_proxy_size(2); });
+    add_action("proxy-quarter", [this] { set_proxy_size(4); });
+    add_action("zebras", [this] {
+        preview_->set_exposure_overlay(preview_->exposure_overlay() == "zebra" ? "off" : "zebra");
+    });
+    add_action("false-colour", [this] {
+        preview_->set_exposure_overlay(preview_->exposure_overlay() == "false" ? "off" : "false");
+    });
     add_action("shortcuts", [this] { cmd_shortcuts(); });
     add_action("about", [this] { cmd_about(); });
     add_action("play", [this] { preview_->toggle_play(); });
@@ -500,6 +594,15 @@ void MainWindow::build_menu() {
     item(*file, "_Import Media\u2026", "import", "<Primary>i");
     item(*file, "_Relink Missing Media\u2026", "relink");
     item(*file, "_Export\u2026", "export", "<Primary>e");
+    // FW5: hand the edit to a colourist or sound mixer.
+    auto *handoff = Gtk::manage(new Gtk::MenuItem("Export the _Edit As", true));
+    auto *hsub = Gtk::manage(new Gtk::Menu());
+    item(*hsub, "_EDL (CMX 3600, one per track)\u2026", "export-edl");
+    item(*hsub, "_Final Cut Pro XML\u2026", "export-fcpxml");
+    item(*hsub, "_OpenTimelineIO\u2026", "export-otio");
+    handoff->set_submenu(*hsub);
+    file->append(*handoff);
+    item(*file, "Import an E_DL\u2026", "import-edl");
     sep(*file);
     item(*file, "Project Se_ttings\u2026", "project-settings");
     sep(*file);
@@ -539,6 +642,12 @@ void MainWindow::build_menu() {
     sep(*clip);
     item(*clip, "_Link / Unlink Audio", "toggle-link", "<Primary>l");
     item(*clip, "_Detach Audio", "detach-audio");
+    item(*clip, "S_ync Sound from a Recorder\u2026", "sync-sound");
+    sep(*clip);
+    item(*clip, "_Insert from Source", "source-insert", "comma");
+    item(*clip, "_Overwrite from Source", "source-overwrite", "period");
+    item(*clip, "_Match Frame", "match-frame", "<Shift>f");
+    item(*clip, "Re_place with Source Clip", "replace-clip");
     sep(*clip);
     auto *trans = Gtk::manage(new Gtk::MenuItem("_Transition In", true));
     auto *tm = Gtk::manage(new Gtk::Menu());
@@ -553,6 +662,12 @@ void MainWindow::build_menu() {
     sep(*clip);
     item(*clip, "Add _Text", "add-text", "t");
     item(*clip, "Reset _Placement", "reset-placement");
+    item(*clip, "Add Ad_justment Layer", "add-adjustment");
+    sep(*clip);
+    item(*clip, "Colou_r…", "colour-tab");
+    item(*clip, "Cop_y Grade", "copy-grade", "<Primary><Alt>c");
+    item(*clip, "Paste _Grade", "paste-grade", "<Primary><Alt>v");
+    item(*clip, "Reset Gr_ade", "reset-grade");
 
     auto *caps = top(menubar_, "C_aptions");
     item(*caps, "_Import Captions (SRT)\u2026", "captions-import");
@@ -580,6 +695,22 @@ void MainWindow::build_menu() {
     fx->set_submenu(*effects_menu());
     menubar_.append(*fx);
 
+    // FW8: sequences.
+    auto *seqm = top(menubar_, "_Sequence");
+    item(*seqm, "_New Sequence", "seq-new");
+    item(*seqm, "_Duplicate Sequence", "seq-duplicate");
+    item(*seqm, "_Rename Sequence\u2026", "seq-rename");
+    item(*seqm, "De_lete Sequence", "seq-delete");
+    sep(*seqm);
+    item(*seqm, "_Nest Selected Clips", "seq-nest");
+    {
+        auto *ins = Gtk::manage(new Gtk::MenuItem("_Insert a Sequence at the Playhead", true));
+        nest_menu_ = Gtk::manage(new Gtk::Menu());
+        ins->set_submenu(*nest_menu_);
+        seqm->append(*ins);
+        seqm->signal_show().connect([this] { rebuild_nest_menu(); });
+    }
+
     auto *view = top(menubar_, "_View");
     item(*view, "Preview _Full Quality", "quality-full");
     item(*view, "Preview _Half Quality", "quality-half");
@@ -592,6 +723,10 @@ void MainWindow::build_menu() {
     check(*view, "_Snapping", "snapping");
     check(*view, "Safe _Area Guide", "safe-area");
     sep(*view);
+    item(*view, "S_copes and Loudness…", "scopes", "<Primary><Shift>u");
+    item(*view, "_Zebras (95 IRE)", "zebras");
+    item(*view, "False _Colour", "false-colour");
+    sep(*view);
     item(*view, "_Focus Mode (preview and timeline)", "focus-mode", "Tab");
     item(*view, "Full_screen Preview", "fullscreen", "F11");
 
@@ -600,6 +735,30 @@ void MainWindow::build_menu() {
     item(*help, "_Keyboard Shortcuts", "shortcuts", "question");
     item(*help, "Quick _Tour", "tour");
     item(*help, "_About", "about", "F1");
+}
+
+void MainWindow::set_proxy_size(int divisor) {
+    editor_.analyzer.set_proxy_divisor(divisor);
+    app_settings::set_int("proxy_divisor", divisor);
+    hint(divisor == 4 ? "Proxies: a quarter of the source width. Missing ones are being made."
+                      : "Proxies: half the source width. Missing ones are being made.");
+    update_status();
+}
+
+void MainWindow::cmd_scopes() {
+    if (!scopes_) {
+        scopes_ = std::make_unique<ScopesWindow>(*this);
+        scopes_->loudness_source = [this] { return preview_->engine().loudness(); };
+        scopes_->on_reset_loudness = [this] { preview_->engine().reset_loudness(); };
+        scopes_->signal_overlay.connect(
+            [this](const std::string &mode, double ire) { preview_->set_exposure_overlay(mode, ire); });
+        preview_->on_picture = [this](const AVFrame *f) {
+            if (scopes_)
+                scopes_->show_picture(f);
+        };
+    }
+    scopes_->present();
+    preview_->engine().refresh();  // a picture for the scopes straight away
 }
 
 void MainWindow::build_toolbar() {
@@ -658,25 +817,68 @@ void MainWindow::build_timeline_bar() {
     // Tools: one is on, shown as a lit toggle.
     tool_select_ = glyph::toggle("select", "Select and move (V)", "Select");
     tool_razor_ = glyph::toggle("razor", "Razor: click a clip to split it (C)", "Razor");
+    tool_trim_ = glyph::toggle("trim", "Trim (R): drag a cut to roll it, a clip to slip it, Shift-drag to slide it. "
+                                       "+ or \u2212 then a number of frames trims exactly.", "Trim");
     tool_select_->set_active(true);
-    tool_select_->signal_toggled().connect([this] {
-        if (tool_select_->get_active()) {
-            tool_razor_->set_active(false);
-            timeline_->set_tool(TimelineView::Tool::Select);
-        } else if (!tool_razor_->get_active()) {
-            tool_select_->set_active(true);
-        }
+    for (auto pr : {std::pair<Gtk::ToggleButton *, TimelineView::Tool>{tool_select_, TimelineView::Tool::Select},
+                    {tool_razor_, TimelineView::Tool::Razor}, {tool_trim_, TimelineView::Tool::Trim}}) {
+        Gtk::ToggleButton *b = pr.first;
+        const TimelineView::Tool t = pr.second;
+        b->signal_toggled().connect([this, b, t] {
+            if (b->get_active()) {
+                set_tool(t);
+            } else if (!tool_select_->get_active() && !tool_razor_->get_active() && !tool_trim_->get_active()) {
+                b->set_active(true);  // one is always on
+            }
+        });
+    }
+    // FW8: which sequence the timeline shows.
+    seq_combo_.set_tooltip_text("The sequence on the timeline (Sequence menu: new, duplicate, nest)");
+    seq_combo_.signal_changed().connect([this] {
+        if (seq_updating_)
+            return;
+        const int id = std::atoi(seq_combo_.get_active_id().c_str());
+        if (id && id != editor_.project.sequence_id)
+            open_sequence_ui(id);
     });
-    tool_razor_->signal_toggled().connect([this] {
-        if (tool_razor_->get_active()) {
-            tool_select_->set_active(false);
-            timeline_->set_tool(TimelineView::Tool::Razor);
-        } else if (!tool_select_->get_active()) {
-            tool_select_->set_active(true);
-        }
-    });
+    timeline_bar_.pack_start(seq_combo_, Gtk::PACK_SHRINK);
     timeline_bar_.pack_start(*tool_select_, Gtk::PACK_SHRINK);
     timeline_bar_.pack_start(*tool_razor_, Gtk::PACK_SHRINK);
+    timeline_bar_.pack_start(*tool_trim_, Gtk::PACK_SHRINK);
+    // FW7 numeric trim: "+5" / "-12" frames.
+    {
+        auto *box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 6));
+        box->set_border_width(10);
+        trim_what_.set_xalign(0);
+        trim_what_.get_style_context()->add_class("dim-label");
+        box->pack_start(trim_what_, Gtk::PACK_SHRINK);
+        trim_entry_.set_width_chars(8);
+        trim_entry_.set_placeholder_text("+5 or \u22123");
+        box->pack_start(trim_entry_, Gtk::PACK_SHRINK);
+        box->pack_start(*dim_text("Frames. Enter trims, Esc cancels."), Gtk::PACK_SHRINK);
+        box->show_all();
+        trim_pop_.add(*box);
+        trim_pop_.set_relative_to(*tool_trim_);
+        trim_entry_.signal_activate().connect([this] {
+            const std::string t = trim_entry_.get_text();
+            const char *c = t.c_str();
+            while (*c == ' ')
+                ++c;
+            int sign = 1;
+            if (*c == '+' || *c == '-') {
+                sign = *c == '-' ? -1 : 1;
+                ++c;
+            } else if (std::strncmp(c, "\u2212", 3) == 0) {
+                sign = -1;
+                c += 3;
+            }
+            const int n = std::atoi(c);
+            trim_pop_.popdown();
+            std::string what;
+            timeline_->trim_by_frames(sign * n, &what);
+            hint(what);
+        });
+    }
     auto sep = [this] {
         auto *s = Gtk::manage(new Gtk::Separator(Gtk::ORIENTATION_VERTICAL));
         s->set_margin_top(3);
@@ -780,12 +982,25 @@ void MainWindow::update_actions() {
         enable("speed-" + std::to_string(pc), timed && c->hold == 0);
     enable("toggle-link", editable && (c->link || (c->pair && p.clip(c->pair))));
     enable("detach-audio", editable && c->link && p.track_of(id)->kind != TrackKind::Audio);
+    enable("seq-delete", !p.sequences.empty());
+    enable("seq-nest", any);
+    refresh_sequences();
+    const bool src = source_ && source_->loaded();
+    if (src)
+        source_->set_tracks(p);
+    enable("source-insert", src);
+    enable("source-overwrite", src);
+    enable("match-frame", p.duration() > 0);
+    enable("replace-clip", src && editable && (c->kind == ClipKind::Media || c->kind == ClipKind::Image));
+    enable("sync-sound", editable && c->kind == ClipKind::Media && p.track_of(id)->picture());
     const bool can_trans = editable && p.previous_adjacent(id);
     for (const char *a : {"crossfade", "dip-black", "dip-white", "wipe", "slide"})
         enable(a, can_trans);
     enable("no-crossfade", editable && c->transition > 0);
     enable("reset-placement", editable && c->kind != ClipKind::Text && p.track_of(id)->picture());
     enable("export", p.duration() > 0);
+    for (const char *a : {"export-edl", "export-fcpxml", "export-otio"})
+        enable(a, !edl_tracks(p).empty());
     enable("add-video-track", p.count_tracks(TrackKind::Video) < Project::kMaxVideoTracks);
     enable("add-overlay-track", p.count_tracks(TrackKind::Overlay) < Project::kMaxOverlayTracks);
     enable("add-audio-track", p.count_tracks(TrackKind::Audio) < Project::kMaxAudioTracks);
@@ -795,6 +1010,8 @@ void MainWindow::update_actions() {
 void MainWindow::hint(const std::string &text) { status_left_.set_text(text); }
 
 void MainWindow::update_status() {
+    // PF1: proxy making waits while the preview plays.
+    editor_.analyzer.set_paused(preview_->engine().playing());
     const AnalyzerStatus a = editor_.analyzer.status();
     std::string right;
     if (a.queued > 0) {
@@ -809,7 +1026,8 @@ void MainWindow::update_status() {
     }
     const std::string q = preview_->quality();
     right += (right.empty() ? "" : "   \u00b7   ") + std::string("Preview ") +
-             (q == "full" ? "Full" : q == "quarter" ? "Quarter" : "Half");
+             (q == "full" ? "Full" : q == "quarter" ? "Quarter" : "Half") +
+             (preview_->engine().use_proxies() && a.proxies_wanted > 0 ? " (proxies)" : "");
     if (!preview_->engine().sound_ok())
         right += "   \u00b7   no sound device";
     if (!editor_.autosave_time().empty())
@@ -1111,12 +1329,56 @@ void MainWindow::cmd_project_settings() {
         fps.append(fcur, Glib::ustring::format(p.fps()));
         fps.set_active_id(fcur);
     }
+    Gtk::ComboBoxText precision;
+    precision.append("8", "8-bit (fastest)");
+    precision.append("10", "10-bit (smooth gradients, grading, 10-bit masters)");
+    precision.set_active_id(p.precision > 8 ? "10" : "8");
     auto *l1 = Gtk::manage(new Gtk::Label("Frame size"));
     auto *l2 = Gtk::manage(new Gtk::Label("Frame rate"));
+    auto *l3 = Gtk::manage(new Gtk::Label("Colour precision"));
+    auto *note = Gtk::manage(new Gtk::Label("10-bit is used for export and for the preview at Full quality. "
+                                            "10-bit export formats always use it."));
+    note->get_style_context()->add_class("dim-label");
+    note->set_line_wrap(true);
+    note->set_max_width_chars(48);
+    note->set_xalign(0);
+    for (auto *l : {l1, l2, l3})
+        l->set_xalign(1);
     g->attach(*l1, 0, 0);
     g->attach(size, 1, 0);
     g->attach(*l2, 0, 1);
     g->attach(fps, 1, 1);
+    g->attach(*l3, 0, 2);
+    g->attach(precision, 1, 2);
+    g->attach(*note, 1, 3);
+    // PW1: a LUT on the whole film (preview and export).
+    Gtk::FileChooserButton lut_btn("Output LUT", Gtk::FILE_CHOOSER_ACTION_OPEN);
+    {
+        auto f = Gtk::FileFilter::create();
+        f->set_name("LUTs (.cube)");
+        f->add_pattern("*.cube");
+        f->add_pattern("*.CUBE");
+        lut_btn.add_filter(f);
+    }
+    if (!p.output_lut.empty())
+        lut_btn.set_filename(p.output_lut);
+    auto *lut_row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
+    auto *lut_clear = Gtk::manage(new Gtk::Button("None"));
+    lut_clear->set_tooltip_text("No output LUT");
+    lut_clear->signal_clicked().connect([&lut_btn] { lut_btn.unselect_all(); });
+    lut_row->pack_start(lut_btn, Gtk::PACK_EXPAND_WIDGET);
+    lut_row->pack_start(*lut_clear, Gtk::PACK_SHRINK);
+    auto *l4 = Gtk::manage(new Gtk::Label("Output LUT"));
+    l4->set_xalign(1);
+    auto *note4 = Gtk::manage(new Gtk::Label("A .cube LUT on the whole film, after every clip and track grade. "
+                                             "The preview and the export both use it."));
+    note4->get_style_context()->add_class("dim-label");
+    note4->set_line_wrap(true);
+    note4->set_max_width_chars(48);
+    note4->set_xalign(0);
+    g->attach(*l4, 0, 4);
+    g->attach(*lut_row, 1, 4);
+    g->attach(*note4, 1, 5);
     d.get_content_area()->pack_start(*g);
     d.show_all();
     if (d.run() != Gtk::RESPONSE_OK)
@@ -1124,15 +1386,29 @@ void MainWindow::cmd_project_settings() {
     int w = 0, h = 0, fn = 0, fd = 1;
     std::sscanf(size.get_active_id().c_str(), "%dx%d", &w, &h);
     std::sscanf(fps.get_active_id().c_str(), "%d/%d", &fn, &fd);
+    const int prec = precision.get_active_id() == "10" ? 10 : 8;
+    const std::string lut = lut_btn.get_filename();
     if (w < 16 || h < 16 || fn <= 0 || fd <= 0)
         return;
+    if (!lut.empty() && lut != p.output_lut) {
+        std::string err;
+        if (!cached_cube(lut, &err)) {
+            Gtk::MessageDialog m(*this, "This LUT can't be read", false, Gtk::MESSAGE_WARNING);
+            m.set_secondary_text(err);
+            m.run();
+            return;
+        }
+    }
     editor_.edit("Project settings", [=](Project &pr) {
-        if (pr.width == w && pr.height == h && pr.fps_num == fn && pr.fps_den == fd)
+        if (pr.width == w && pr.height == h && pr.fps_num == fn && pr.fps_den == fd && pr.precision == prec &&
+            pr.output_lut == lut)
             return false;
+        pr.output_lut = lut;
         pr.width = w & ~1;
         pr.height = h & ~1;
         pr.fps_num = fn;
         pr.fps_den = fd;
+        pr.precision = prec;
         return true;
     });
 }
@@ -1400,6 +1676,380 @@ void MainWindow::cmd_captions_export() {
         return;
     }
     hint("Saved " + std::to_string(cues.size()) + " caption(s) to " + Glib::path_get_basename(path));
+}
+
+// FW8: sequences.
+void MainWindow::refresh_sequences() {
+    const Project &p = editor_.project;
+    std::string key = std::to_string(p.sequence_id) + ":";
+    for (int id : p.sequence_ids())
+        key += std::to_string(id) + "=" + p.sequence_title(id) + "|";
+    if (key == seq_key_)
+        return;
+    seq_key_ = key;
+    seq_updating_ = true;
+    seq_combo_.remove_all();
+    for (int id : p.sequence_ids())
+        seq_combo_.append(std::to_string(id), p.sequence_title(id));
+    seq_combo_.set_active_id(std::to_string(p.sequence_id));
+    seq_combo_.set_visible(p.sequence_ids().size() > 1);
+    seq_updating_ = false;
+}
+
+void MainWindow::open_sequence_ui(int id) {
+    preview_->pause();
+    editor_.select(0);
+    const std::string name = editor_.project.sequence_title(id);
+    if (editor_.switch_sequence(id)) {
+        preview_->seek(0);
+        hint("Editing \u201c" + name + "\u201d");
+    }
+}
+
+void MainWindow::cmd_new_sequence(bool duplicate) {
+    int id = 0;
+    const int cur = editor_.project.sequence_id;
+    editor_.edit(duplicate ? "Duplicate sequence" : "New sequence", [&](Project &p) {
+        id = duplicate ? p.duplicate_sequence(cur, "") : p.new_sequence("");
+        return id != 0;
+    });
+    if (id)
+        open_sequence_ui(id);
+}
+
+void MainWindow::cmd_rename_sequence() {
+    Gtk::Dialog d("Rename Sequence", *this, true);
+    d.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
+    d.add_button("_Rename", Gtk::RESPONSE_OK);
+    d.set_default_response(Gtk::RESPONSE_OK);
+    Gtk::Entry e;
+    e.set_text(editor_.project.sequence_name);
+    e.set_activates_default(true);
+    e.set_width_chars(28);
+    auto *box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8));
+    box->set_border_width(14);
+    box->pack_start(e, Gtk::PACK_SHRINK);
+    d.get_content_area()->pack_start(*box, Gtk::PACK_EXPAND_WIDGET);
+    d.show_all();
+    if (d.run() != Gtk::RESPONSE_OK)
+        return;
+    const std::string name = e.get_text();
+    const int id = editor_.project.sequence_id;
+    if (!name.empty())
+        editor_.edit("Rename sequence", [&](Project &p) { return p.rename_sequence(id, name); });
+}
+
+void MainWindow::cmd_delete_sequence() {
+    const Project &p0 = editor_.project;
+    const int id = p0.sequence_id;
+    if (p0.sequences.empty())
+        return;
+    if (p0.sequence_used(id)) {
+        message(*this, "\u201c" + p0.sequence_name + "\u201d is used in another sequence",
+                "Delete the nested clips that play it first.");
+        return;
+    }
+    const std::string name = p0.sequence_name;
+    int other = 0;
+    for (int s : p0.sequence_ids())
+        if (s != id && !other)
+            other = s;
+    editor_.select(0);
+    if (editor_.edit("Delete sequence", [&](Project &p) { return p.open_sequence(other) && p.delete_sequence(id); }))
+        hint("Deleted \u201c" + name + "\u201d (Undo brings it back)");
+}
+
+void MainWindow::cmd_nest_selected() {
+    const auto ids = editor_.selection();
+    int sid = 0;
+    editor_.edit("Nest clips", [&](Project &p) {
+        sid = p.nest_clips(ids, "");
+        return sid != 0;
+    });
+    if (sid) {
+        hint("Nested into \u201c" + editor_.project.sequence_title(sid) + "\u201d: pick it in the Sequence list to edit it");
+        editor_.select(0);
+    } else {
+        hint("Couldn't nest those clips (locked tracks?)");
+    }
+}
+
+void MainWindow::rebuild_nest_menu() {
+    for (auto *w : nest_menu_->get_children())
+        nest_menu_->remove(*w);
+    const Project &p = editor_.project;
+    bool any = false;
+    for (int id : p.sequence_ids()) {
+        if (id == p.sequence_id || p.sequence_contains(id, p.sequence_id) || p.sequence_duration(id) <= 0)
+            continue;
+        auto *mi = Gtk::manage(new Gtk::MenuItem(p.sequence_title(id)));
+        mi->signal_activate().connect([this, id] { cmd_insert_sequence(id); });
+        nest_menu_->append(*mi);
+        any = true;
+    }
+    if (!any) {
+        auto *mi = Gtk::manage(new Gtk::MenuItem("(no other sequence with clips)"));
+        mi->set_sensitive(false);
+        nest_menu_->append(*mi);
+    }
+    nest_menu_->show_all();
+}
+
+void MainWindow::cmd_insert_sequence(int id) {
+    const Project &p0 = editor_.project;
+    int vt = 0, at = 0;
+    for (const Track &t : p0.tracks) {
+        if (t.locked || t.captions)
+            continue;
+        if (t.kind == TrackKind::Video && !vt)
+            vt = t.id;
+        if (t.kind == TrackKind::Audio && !at)
+            at = t.id;
+    }
+    // Sound only when the sequence has some.
+    bool sound = false;
+    {
+        const Project q = p0.with_sequence_open(id);
+        for (const Track &t : q.tracks)
+            sound |= t.kind == TrackKind::Audio && !t.clips.empty();
+    }
+    if (!sound)
+        at = 0;
+    const Micros t = p0.frame_floor(editor_.playhead());
+    int nid = 0;
+    editor_.edit("Insert sequence", [&](Project &p) {
+        nid = p.nest_sequence(id, vt, at, t);
+        return nid != 0;
+    });
+    if (nid) {
+        editor_.select(nid);
+        hint("Inserted \u201c" + p0.sequence_title(id) + "\u201d as one clip");
+    } else {
+        hint("Couldn't insert that sequence here");
+    }
+}
+
+// FW6: open a bin file in the source monitor.
+void MainWindow::open_source(const std::string &path, Micros in, Micros out, Micros pos) {
+    const MediaItem *m = editor_.project.media_item(path);
+    if (!m) {
+        hint("That file isn't in the bin");
+        return;
+    }
+    if (!Glib::file_test(path, Glib::FILE_TEST_EXISTS)) {
+        hint("\u201c" + m->name + "\u201d is missing: relink it first");
+        return;
+    }
+    if (!source_->get_visible() && saved_bin_w_ < 0) {
+        saved_bin_w_ = top_left_.get_position();
+        saved_right_w_ = top_right_.get_position();
+    }
+    source_->set_tracks(editor_.project);
+    source_->open(*m, editor_.project.fps(), in, out, pos);
+    source_->grab_focus();
+    update_actions();
+}
+
+// Insert (,) or overwrite (.) the source monitor's In-Out at the playhead
+// (or the timeline's In point when set) on its target tracks. With both
+// timeline In and Out set and no source Out, the timeline range sets the
+// length (three-point editing).
+void MainWindow::cmd_source_edit(bool overwrite) {
+    if (!source_ || !source_->loaded()) {
+        hint("Open a file in the source monitor first (right-click it in the bin)");
+        return;
+    }
+    const Project &p0 = editor_.project;
+    const MediaItem m = source_->media();
+    const int vt = source_->picture_target(), at_ = source_->sound_target();
+    if (!vt && !at_) {
+        hint("Pick a track for the picture or the sound under the source monitor");
+        return;
+    }
+    const Micros at = p0.in_point >= 0 ? p0.in_point : p0.frame_floor(editor_.playhead());
+    Clip c;
+    c.kind = m.type == MediaType::Image ? ClipKind::Image : ClipKind::Media;
+    c.path = m.path;
+    c.name = m.name;
+    c.in = m.type == MediaType::Image ? 0 : source_->in();
+    Micros len = source_->out() - source_->in();
+    if (!source_->out_marked() && p0.in_point >= 0 && p0.out_point > p0.in_point)
+        len = p0.out_point - p0.in_point;
+    if (m.type != MediaType::Image && m.duration > 0)
+        len = std::min(len, m.duration - c.in);
+    len = std::max(len, p0.frame_time(1));
+    c.out = c.in + len;
+    c.source_length = m.type == MediaType::Image ? 0 : m.duration;
+    if (m.type == MediaType::Image) {
+        c.fit = m.width >= p0.width / 2 || m.height >= p0.height / 2;
+        if (!c.fit) {
+            c.xf.x = (p0.width - m.width) / 2.0;
+            c.xf.y = (p0.height - m.height) / 2.0;
+        }
+    }
+    int id = 0;
+    const bool ok = editor_.edit(overwrite ? "Overwrite" : "Insert", [&](Project &p) {
+        id = p.three_point(c, vt, at_, at, overwrite);
+        return id != 0;
+    });
+    if (!ok) {
+        hint(overwrite ? "Couldn't overwrite there (a locked track or a clip in the way)"
+                       : "Couldn't insert there (a locked track or a linked clip on one)");
+        return;
+    }
+    editor_.select(id);
+    preview_->seek(at + len);
+    hint(std::string(overwrite ? "Overwrote " : "Inserted ") + format_time(len, p0.fps()) + " of " + m.name);
+}
+
+// Shift+F: open the clip under the playhead in the source monitor at the
+// same frame, with its In and Out marked.
+void MainWindow::cmd_match_frame() {
+    const Project &p = editor_.project;
+    const Micros t = editor_.playhead();
+    const Clip *c = p.clip(editor_.selected());
+    if (!c || !c->covers(t) || (c->kind != ClipKind::Media && c->kind != ClipKind::Image)) {
+        c = nullptr;
+        const auto layers = p.layers_at(t);
+        for (auto it = layers.rbegin(); it != layers.rend() && !c; ++it)
+            if (!it->outgoing && it->clip && (it->clip->kind == ClipKind::Media || it->clip->kind == ClipKind::Image) &&
+                !it->track->hidden)
+                c = it->clip;
+        if (!c)
+            for (const Track &tr : p.tracks)
+                if (tr.kind == TrackKind::Audio)
+                    for (const Clip &x : tr.clips)
+                        if (!c && x.covers(t))
+                            c = &x;
+    }
+    if (!c) {
+        hint("No clip under the playhead to match");
+        return;
+    }
+    const Clip copy = *c;
+    open_source(copy.path, copy.kind == ClipKind::Image ? -1 : copy.in, copy.kind == ClipKind::Image ? -1 : copy.out,
+                copy.kind == ClipKind::Image ? 0 : copy.source_time(t));
+    if (source_->loaded())
+        hint("Match frame: " + copy.name + " at " + format_timecode(source_->position(), source_->media().fps > 1 ? source_->media().fps : p.fps()));
+}
+
+// Replace the selected clip's media with the source monitor's file, from
+// its In point (or where it is parked), keeping the clip's place and length.
+void MainWindow::cmd_replace_clip() {
+    const int id = editor_.selected();
+    if (!source_ || !source_->loaded() || !editor_.project.clip(id)) {
+        hint("Select a clip and open the replacement in the source monitor");
+        return;
+    }
+    const MediaItem m = source_->media();
+    const Micros from = source_->in() > 0 || source_->out_marked() ? source_->in() : source_->position();
+    const bool ok = editor_.edit("Replace clip", [&](Project &p) { return p.replace_media(id, m, from); });
+    hint(ok ? "Replaced with " + m.name : "Couldn't replace: the new file is too short or has no picture/sound for that track");
+}
+
+// FW5: EDL (one file per track), FCPXML or OTIO.
+void MainWindow::cmd_export_edit(int kind) {
+    const Project &p = editor_.project;
+    const auto tracks = edl_tracks(p);
+    if (tracks.empty()) {
+        hint("Nothing to hand off: no media clips on the timeline");
+        return;
+    }
+    static const char *ext[] = {".edl", ".fcpxml", ".otio"};
+    static const char *title[] = {"Export EDL", "Export Final Cut Pro XML", "Export OpenTimelineIO"};
+    Gtk::FileChooserDialog d(*this, title[kind], Gtk::FILE_CHOOSER_ACTION_SAVE);
+    d.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
+    d.add_button("_Save", Gtk::RESPONSE_ACCEPT);
+    d.set_do_overwrite_confirmation(true);
+    d.set_current_folder(start_folder(editor_.path()));
+    std::string base = editor_.path().empty() ? "Edit" : Glib::path_get_basename(editor_.path());
+    if (base.size() > 4 && base.substr(base.size() - 4) == ".lve")
+        base.resize(base.size() - 4);
+    d.set_current_name(base + ext[kind]);
+    if (kind == 0 && tracks.size() > 1) {
+        auto *note = Gtk::manage(new Gtk::Label("One EDL per track: \u201cname - Video 1.edl\u201d and so on. "
+                                                "Effects, grades and titles don't travel."));
+        note->set_line_wrap(true);
+        d.set_extra_widget(*note);
+        note->show();
+    }
+    if (d.run() != Gtk::RESPONSE_ACCEPT)
+        return;
+    std::string path = d.get_filename();
+    d.hide();
+    const std::size_t el = std::strlen(ext[kind]);
+    if (path.size() < el || g_ascii_strcasecmp(path.c_str() + path.size() - el, ext[kind]) != 0)
+        path += ext[kind];
+    std::string stem = Glib::path_get_basename(path);
+    stem.resize(stem.size() - el);
+    std::vector<std::string> written;
+    try {
+        if (kind == 0) {
+            bool markers = true;
+            for (int id : tracks) {
+                std::string f = path;
+                if (tracks.size() > 1) {
+                    std::string tn = p.track(id)->name;
+                    for (char &c : tn)
+                        if (c == '/')
+                            c = '-';
+                    f = Glib::build_filename(Glib::path_get_dirname(path), stem + " - " + tn + ".edl");
+                }
+                Glib::file_set_contents(f, export_edl(p, id, stem + " " + p.track(id)->name, markers));
+                markers = false;  // markers once, with the bottom track
+                written.push_back(Glib::path_get_basename(f));
+            }
+        } else {
+            Glib::file_set_contents(path, kind == 1 ? export_fcpxml(p, stem) : export_otio(p, stem));
+            written.push_back(Glib::path_get_basename(path));
+        }
+    } catch (const Glib::Error &e) {
+        message(*this, "Couldn't save the edit", e.what());
+        return;
+    }
+    hint(written.size() == 1 ? "Saved " + written[0]
+                             : "Saved " + std::to_string(written.size()) + " EDLs: " + written.front() + " \u2026");
+}
+
+void MainWindow::cmd_import_edl() {
+    Gtk::FileChooserDialog d(*this, "Import an EDL", Gtk::FILE_CHOOSER_ACTION_OPEN);
+    d.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
+    d.add_button("_Import", Gtk::RESPONSE_ACCEPT);
+    d.set_current_folder(start_folder(editor_.path()));
+    auto f = Gtk::FileFilter::create();
+    f->set_name("Edit decision lists (*.edl)");
+    f->add_pattern("*.edl");
+    f->add_pattern("*.EDL");
+    d.add_filter(f);
+    if (d.run() != Gtk::RESPONSE_ACCEPT)
+        return;
+    const std::string path = d.get_filename();
+    d.hide();
+    std::string text;
+    try {
+        text = Glib::file_get_contents(path);
+    } catch (const Glib::Error &e) {
+        message(*this, "Couldn't read the EDL", e.what());
+        return;
+    }
+    std::set<std::string> before;
+    for (const auto &m : editor_.project.media)
+        before.insert(m.path);
+    EdlReport r;
+    const bool ok = editor_.edit("Import EDL", [&](Project &p) { return import_edl(p, text, Glib::path_get_dirname(path), r); });
+    if (!ok) {
+        message(*this, "Couldn't import the EDL", r.error);
+        return;
+    }
+    for (const auto &m : editor_.project.media)
+        if (!before.count(m.path))
+            editor_.analyzer.add(m);
+    std::string msg = "Imported " + std::to_string(r.clips) + " clip(s) onto " + std::to_string(r.tracks.size()) + " new track(s)";
+    if (r.missing)
+        msg += "; " + std::to_string(r.missing) + " offline (File \u203a Relink Missing Media)";
+    if (r.skipped)
+        msg += "; " + std::to_string(r.skipped) + " event(s) skipped";
+    hint(msg);
 }
 
 void MainWindow::cmd_caption_add() {
@@ -1929,6 +2579,230 @@ void MainWindow::cmd_add_text(const std::string &preset) {
     }
 }
 
+void MainWindow::set_tool(TimelineView::Tool t) {
+    timeline_->set_tool(t);
+    tool_select_->set_active(t == TimelineView::Tool::Select);
+    tool_razor_->set_active(t == TimelineView::Tool::Razor);
+    tool_trim_->set_active(t == TimelineView::Tool::Trim);
+}
+
+void MainWindow::open_trim_entry(const std::string &start) {
+    const std::string what = timeline_->trim_target_name();
+    trim_what_.set_text(what.empty() ? "Select a clip first" : what);
+    trim_entry_.set_text(start);
+    trim_pop_.popup();
+    trim_entry_.grab_focus();
+    trim_entry_.set_position(-1);
+}
+
+// FW9: line up a separate sound recording with the selected video clip
+// from the waveforms, put it under the clip and link the two. An unlinked
+// sound clip selected with it is used (moved into place); otherwise pick a
+// sound file from the bin or the disk.
+void MainWindow::cmd_sync_sound() {
+    const Project &p0 = editor_.project;
+    const int vid = editor_.selected();
+    const Clip *v = p0.clip(vid);
+    if (!v || v->kind != ClipKind::Media || !p0.track_of(vid)->picture()) {
+        hint("Select a video clip to sync sound to");
+        return;
+    }
+    if (v->speed != 1.0 || v->hold > 0) {
+        hint("Sync works on clips at normal speed");
+        return;
+    }
+    const std::string cam_path = v->path;
+    const Micros cam_in = v->in, cam_out = v->out;
+    int audio_id = 0;
+    std::string rec_path;
+    for (int id : editor_.selection()) {
+        const Clip *a = p0.clip(id);
+        if (a && id != vid && a->link != vid && p0.track_of(id)->kind == TrackKind::Audio && a->kind == ClipKind::Media) {
+            audio_id = id;
+            rec_path = a->path;
+            break;
+        }
+    }
+    if (rec_path.empty()) {
+        Gtk::Dialog d("Sync Sound", *this, true);
+        d.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
+        d.add_button("_Sync", Gtk::RESPONSE_OK);
+        d.set_default_response(Gtk::RESPONSE_OK);
+        auto *box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8));
+        box->set_border_width(14);
+        auto *intro = Gtk::manage(new Gtk::Label(
+            "Pick the sound recorder's file for \u201c" + v->name +
+            "\u201d. It is lined up from the sound both recorded and goes under the clip, linked to it. "
+            "The camera's own sound stays, muted."));
+        intro->set_line_wrap(true);
+        intro->set_max_width_chars(52);
+        intro->set_xalign(0);
+        box->pack_start(*intro, Gtk::PACK_SHRINK);
+        Gtk::ComboBoxText bin;
+        for (const auto &m : p0.media)
+            if (m.has_audio && m.path != cam_path)
+                bin.append(m.path, m.name);
+        Gtk::FileChooserButton file("Choose a sound file", Gtk::FILE_CHOOSER_ACTION_OPEN);
+        auto filt = Gtk::FileFilter::create();
+        filt->set_name("Sound and video");
+        filt->add_mime_type("audio/*");
+        filt->add_mime_type("video/*");
+        file.add_filter(filt);
+        auto *g = Gtk::manage(new Gtk::Grid());
+        g->set_row_spacing(8);
+        g->set_column_spacing(10);
+        auto *l1 = Gtk::manage(new Gtk::Label("From the bin"));
+        auto *l2 = Gtk::manage(new Gtk::Label("Or a file"));
+        l1->set_xalign(0);
+        l2->set_xalign(0);
+        g->attach(*l1, 0, 0);
+        g->attach(bin, 1, 0);
+        g->attach(*l2, 0, 1);
+        g->attach(file, 1, 1);
+        bin.set_hexpand(true);
+        // Prefer a sound-only file (a recorder's) when there is one.
+        for (const auto &m : p0.media)
+            if (m.type == MediaType::Audio && m.path != cam_path) {
+                bin.set_active_id(m.path);
+                break;
+            }
+        file.signal_file_set().connect([&] { bin.unset_active(); });
+        bin.signal_changed().connect([&] {
+            if (bin.get_active_row_number() >= 0)
+                file.unselect_all();
+        });
+        box->pack_start(*g, Gtk::PACK_SHRINK);
+        d.get_content_area()->pack_start(*box, Gtk::PACK_EXPAND_WIDGET);
+        d.show_all();
+        if (d.run() != Gtk::RESPONSE_OK)
+            return;
+        rec_path = !file.get_filename().empty() ? file.get_filename() : std::string(bin.get_active_id());
+        if (rec_path.empty()) {
+            hint("No sound file picked");
+            return;
+        }
+    }
+    MediaItem rm;
+    if (const MediaItem *m = p0.media_item(rec_path)) {
+        rm = *m;
+    } else {
+        std::string err;
+        if (!probe_media(rec_path, rm, &err)) {
+            message(*this, "Can't use that file", err);
+            return;
+        }
+    }
+
+    // Find the offset on a thread, with a progress dialog.
+    Gtk::Dialog d("Syncing sound", *this, true);
+    d.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
+    auto *box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8));
+    box->set_border_width(14);
+    auto *lab = Gtk::manage(new Gtk::Label("Listening to \u201c" + rm.name + "\u201d\u2026"));
+    lab->set_xalign(0);
+    Gtk::ProgressBar bar;
+    bar.set_size_request(360, -1);
+    box->pack_start(*lab, Gtk::PACK_SHRINK);
+    box->pack_start(bar, Gtk::PACK_SHRINK);
+    d.get_content_area()->pack_start(*box, Gtk::PACK_EXPAND_WIDGET);
+    std::atomic<double> prog{0};
+    std::atomic<bool> stop{false}, done{false};
+    SyncResult res;
+    std::thread job([&] {
+        res = find_sync(cam_path, cam_in, cam_out, rec_path, [&](double x) { prog = x; }, &stop);
+        done = true;
+    });
+    auto conn = Glib::signal_timeout().connect(
+        [&] {
+            bar.set_fraction(prog.load());
+            if (done.load())
+                d.response(Gtk::RESPONSE_OK);
+            return true;
+        },
+        100);
+    d.show_all();
+    const int resp = d.run();
+    if (resp != Gtk::RESPONSE_OK)
+        stop = true;
+    job.join();
+    conn.disconnect();
+    d.hide();
+    if (resp != Gtk::RESPONSE_OK || stop.load())
+        return;
+    if (!res.ok) {
+        message(*this, "Couldn't sync the sound", res.error);
+        return;
+    }
+    std::string err;
+    int aid = 0;
+    const bool ok = editor_.edit("Sync sound", [&](Project &p) {
+        aid = apply_sync(p, vid, rm, res.offset, audio_id, &err);
+        return aid != 0;
+    });
+    if (!ok || !aid) {
+        message(*this, "Couldn't place the synced sound", err);
+        return;
+    }
+    if (!p0.media_item(rec_path) && editor_.project.media_item(rec_path))
+        editor_.analyzer.add(rm);
+    char buf[160];
+    std::snprintf(buf, sizeof buf, "Sound synced: the recording is %s%.3f s from the clip (match %.1f\u00d7)",
+                  res.offset >= 0 ? "+" : "\u2212", std::fabs(double(res.offset) / kSecond), res.confidence);
+    hint(buf);
+    editor_.select(vid);
+}
+
+void MainWindow::cmd_add_adjustment() {
+    const Micros t = editor_.project.frame_floor(editor_.playhead());
+    int new_id = 0;
+    editor_.edit("Add adjustment layer", [&](Project &p) {
+        Clip c;
+        c.kind = ClipKind::Adjust;
+        c.name = "Adjustment layer";
+        c.start = t;
+        c.in = 0;
+        c.out = 5 * kSecond;
+        // Over the selected clip by default: same start and length.
+        if (const Clip *sel = p.clip(editor_.selected()); sel && p.track_of(sel->id)->picture()) {
+            c.start = sel->start;
+            c.out = sel->duration();
+        }
+        // An overlay track holding only adjustment layers, else a new one
+        // just above the video tracks: titles and logos above it stay as
+        // they are.
+        int track = 0;
+        for (const auto &tr : p.tracks) {
+            const bool only_adjust = std::all_of(tr.clips.begin(), tr.clips.end(),
+                                                 [](const Clip &x) { return x.kind == ClipKind::Adjust; });
+            if (tr.kind == TrackKind::Overlay && !tr.locked && !tr.captions && only_adjust &&
+                p.is_free(tr.id, c.start, c.duration())) {
+                track = tr.id;
+                break;
+            }
+        }
+        if (!track) {
+            if (p.count_tracks(TrackKind::Overlay) >= Project::kMaxOverlayTracks)
+                return false;
+            track = p.add_track(TrackKind::Overlay, "Adjustments");
+            Track tr = *p.track(track);
+            p.tracks.pop_back();
+            std::size_t pos = 0;
+            for (std::size_t i = 0; i < p.tracks.size(); ++i)
+                if (p.tracks[i].kind == TrackKind::Video)
+                    pos = i + 1;
+            p.tracks.insert(p.tracks.begin() + std::ptrdiff_t(pos), tr);
+        }
+        new_id = p.add_clip(track, c);
+        return new_id != 0;
+    });
+    if (new_id) {
+        editor_.select(new_id);
+        inspector_->show_colour_tab();
+    } else {
+        hint("No room for an adjustment layer here");
+    }
+}
+
 void MainWindow::cmd_add_track(TrackKind kind) {
     editor_.edit("Add track", [kind](Project &p) {
         const int max = kind == TrackKind::Audio ? Project::kMaxAudioTracks
@@ -2143,10 +3017,18 @@ bool MainWindow::on_key_press_event(GdkEventKey *e) {
         set_focus_mode(!focus_mode_);
         return true;
     }
+    // FW6: the source monitor's own keys while it has the focus.
+    if (source_ && source_->get_visible()) {
+        Gtk::Widget *f = get_focus();
+        if (f && (f == source_.get() || f->is_ancestor(*source_)) && source_->handle_key(e))
+            return true;
+    }
     if (!(mods & GDK_CONTROL_MASK)) {
         const bool shift = mods & GDK_SHIFT_MASK, alt = mods & GDK_MOD1_MASK;
         const Micros dur = editor_.project.duration();
         switch (e->keyval) {
+        case GDK_KEY_comma: if (!alt) { cmd_source_edit(false); return true; } break;
+        case GDK_KEY_period: if (!alt) { cmd_source_edit(true); return true; } break;
         case GDK_KEY_space: preview_->toggle_play(); return true;
         case GDK_KEY_j: case GDK_KEY_J: preview_->shuttle(-1); return true;
         case GDK_KEY_k: case GDK_KEY_K: preview_->shuttle(0); return true;
@@ -2181,7 +3063,10 @@ bool MainWindow::on_key_press_event(GdkEventKey *e) {
             return true;
         }
         case GDK_KEY_s: case GDK_KEY_S: if (!alt) { cmd_split(); return true; } break;
-        case GDK_KEY_f: case GDK_KEY_F: if (!alt && !shift) { cmd_freeze(); return true; } break;
+        case GDK_KEY_f: case GDK_KEY_F:
+            if (!alt && !shift) { cmd_freeze(); return true; }
+            if (!alt && shift) { cmd_match_frame(); return true; }
+            break;
         case GDK_KEY_Delete: case GDK_KEY_BackSpace: cmd_delete(shift); return true;
         case GDK_KEY_i: case GDK_KEY_I: cmd_set_in(true); return true;
         case GDK_KEY_o: case GDK_KEY_O: cmd_set_in(false); return true;
@@ -2189,14 +3074,27 @@ bool MainWindow::on_key_press_event(GdkEventKey *e) {
         case GDK_KEY_t: case GDK_KEY_T: cmd_add_text("Lower third"); return true;
         case GDK_KEY_n: case GDK_KEY_N: snap_->set_active(!snap_->get_active()); return true;
         case GDK_KEY_v: case GDK_KEY_V: tool_select_->set_active(true); return true;
+        case GDK_KEY_r: case GDK_KEY_R: tool_trim_->set_active(true); return true;
         case GDK_KEY_c: case GDK_KEY_C:
             if (shift)
                 cmd_caption_add();
             else
                 tool_razor_->set_active(true);
             return true;
-        case GDK_KEY_equal: case GDK_KEY_plus: case GDK_KEY_KP_Add: timeline_->set_zoom(timeline_->zoom() * 1.5); return true;
-        case GDK_KEY_minus: case GDK_KEY_KP_Subtract: timeline_->set_zoom(timeline_->zoom() / 1.5); return true;
+        case GDK_KEY_equal: case GDK_KEY_plus: case GDK_KEY_KP_Add:
+            if (timeline_->tool() == TimelineView::Tool::Trim && e->keyval != GDK_KEY_equal) {
+                open_trim_entry("+");
+                return true;
+            }
+            timeline_->set_zoom(timeline_->zoom() * 1.5);
+            return true;
+        case GDK_KEY_minus: case GDK_KEY_KP_Subtract:
+            if (timeline_->tool() == TimelineView::Tool::Trim) {
+                open_trim_entry("-");
+                return true;
+            }
+            timeline_->set_zoom(timeline_->zoom() / 1.5);
+            return true;
         case GDK_KEY_backslash: timeline_->zoom_to_fit(); return true;
         case GDK_KEY_Escape: editor_.select(0); return true;
         case GDK_KEY_F11: cmd_fullscreen(); return true;
@@ -2309,11 +3207,11 @@ void MainWindow::build_overlays() {
     const std::vector<std::vector<std::pair<const char *, const char *>>> groups = {
         {{"Space", "Play / pause"}, {"J K L", "Shuttle back / stop / forward"}, {"\u2190 \u2192", "One frame (Shift: 10)"},
          {"\u2191 \u2193", "Previous / next cut"}, {"Home End", "Start / end"}, {"I O", "In / out point"},
-         {"M", "Add a marker"}, {"F11", "Fullscreen preview"}, {"Tab", "Focus mode"}},
+         {"M", "Add a marker"}, {", .", "Insert / overwrite from source"}, {"Shift F", "Match frame"}, {"F11", "Fullscreen preview"}, {"Tab", "Focus mode"}},
         {{"S", "Split at the playhead"}, {"F", "Freeze frame (2 s hold)"}, {"Shift C", "Add a caption at the playhead"}, {"Del", "Delete clip"}, {"Shift Del", "Delete and close the gap"},
-         {"V C", "Select / razor tool"}, {"N", "Snapping on / off"}, {"Alt \u2190 \u2192", "Nudge the clip"},
+         {"V C R", "Select / razor / trim tool"}, {"+ \u2212", "Trim by frames (trim tool)"}, {"N", "Snapping on / off"}, {"Alt \u2190 \u2192", "Nudge the clip"},
          {"T", "Add a title"}, {"= - \\", "Zoom in / out / fit"}, {"Ctrl L", "Link / unlink audio"}},
-        {{"Ctrl C X V", "Copy / cut / paste clips"}, {"Ctrl D", "Duplicate"}, {"Ctrl A", "Select all"},
+        {{"Ctrl C X V", "Copy / cut / paste clips"}, {"Ctrl D", "Duplicate"}, {"Ctrl Alt C V", "Copy / paste a grade"}, {"Ctrl A", "Select all"},
          {"Ctrl K", "Search commands"}, {"Ctrl Z", "Undo"}, {"Shift Ctrl Z", "Redo"}, {"Ctrl S", "Save"},
          {"Ctrl I", "Import"}, {"Ctrl E", "Export"}, {"Ctrl R", "Record a voice-over"}, {"?", "This list"}}};
     for (const auto &g : groups) {
@@ -2326,7 +3224,8 @@ void MainWindow::build_overlays() {
     shortcuts_.pack_start(*dim_text("On the timeline: drag a clip edge to trim (Shift closes the gap), Alt+drag moves "
                                     "one half of a linked clip, Ctrl+wheel zooms, drag the line in a sound clip to set "
                                     "its volume. Ctrl-click or Shift-click adds clips to the selection; drag on empty space for a box. "
-                                    "Double-click a divider to reset it."),
+                                    "Double-click a divider to reset it. Trim tool: drag a cut to roll it, drag a clip to slip "
+                                    "it, Shift+drag to slide it."),
                           Gtk::PACK_SHRINK);
     window_overlay_.add_overlay(shortcuts_);
 

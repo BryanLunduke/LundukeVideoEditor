@@ -1,7 +1,7 @@
 project(
   'lunduke-video-editor',
   'cpp',
-  version: '0.3.0',
+  version: '0.4.0',
   license: 'GPL-3.0-or-later',
   meson_version: '>=0.56.0',
   default_options: [
@@ -46,9 +46,18 @@ engine_lib = static_library(
     'src/engine/captions.cpp',
     'src/engine/compositor.cpp',
     'src/engine/audio_mixer.cpp',
+    'src/engine/audio_sync.cpp',
+    'src/engine/interchange.cpp',
+    'src/engine/nested.cpp',
     'src/engine/writer.cpp',
     'src/engine/exporter.cpp',
     'src/engine/samples.cpp',
+    'src/engine/colour.cpp',
+    'src/engine/grade.cpp',
+    'src/engine/conform.cpp',
+    'src/engine/loudness.cpp',
+    'src/engine/scopes.cpp',
+    'src/engine/shuttle_audio.cpp',
   ),
   dependencies: [av_deps, pangocairo_dep, glib_dep, thread_dep],
 )
@@ -81,14 +90,18 @@ lunduke_video_editor = executable(
     'src/main_window.cpp',
     'src/editor.cpp',
     'src/preview/audio_output.cpp',
+    'src/preview/source_sound.cpp',
     'src/preview/recorder.cpp',
     'src/preview/preview_engine.cpp',
     'src/preview/preview_area.cpp',
     'src/ui/timeline_view.cpp',
     'src/ui/media_bin.cpp',
     'src/ui/inspector.cpp',
+    'src/ui/colour_panel.cpp',
     'src/ui/preview_panel.cpp',
     'src/ui/export_dialog.cpp',
+    'src/ui/scopes_window.cpp',
+    'src/ui/source_monitor.cpp',
     'src/ui/theme.cpp',
     'src/ui/glyphs.cpp',
     'src/ui/widgets.cpp',
@@ -248,6 +261,87 @@ test_transitions = executable(
 test('transitions', test_transitions, timeout: 300, is_parallel: false)
 
 # Headless export through the presets, cancel, audio only and WebM.
+# FW1: colour ramps and tags through the compositor and export.
+test_colour = executable(
+  'test_colour',
+  files('tests/test_colour.cpp'),
+  dependencies: [engine_dep, dependency('cairo')],
+  install: false,
+)
+test('colour', test_colour, timeout: 300)
+
+# FW4: 10-bit ramps through the compositor and export.
+test_10bit = executable(
+  'test_10bit',
+  files('tests/test_10bit.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('10bit', test_10bit, timeout: 300)
+
+# FW2: interpret footage overrides.
+test_interpret = executable(
+  'test_interpret',
+  files('tests/test_interpret.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('interpret', test_interpret, timeout: 120)
+
+# PW1 / PW2: LUTs and the colour grade.
+test_grade = executable(
+  'test_grade',
+  files('tests/test_grade.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('grade', test_grade, timeout: 300)
+
+# FW3: mastering and hand-off export formats.
+test_formats = executable(
+  'test_formats',
+  files('tests/test_formats.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('formats', test_formats, timeout: 300)
+
+# PW4: loudness measurement and normalisation.
+test_loudness = executable(
+  'test_loudness',
+  files('tests/test_loudness.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('loudness', test_loudness, timeout: 300)
+
+# PW3: scopes and exposure overlays.
+test_scopes = executable(
+  'test_scopes',
+  files('tests/test_scopes.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('scopes', test_scopes, timeout: 60)
+
+# PF1: proxies.
+test_proxies = executable(
+  'test_proxies',
+  files('tests/test_proxies.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('proxies', test_proxies, timeout: 300)
+
+# FW10: sound stays locked on speed changes.
+test_speed_sync = executable(
+  'test_speed_sync',
+  files('tests/test_speed_sync.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('speed-sync', test_speed_sync, timeout: 300)
+
 test_export = executable(
   'test_export',
   files('tests/test_export.cpp'),
@@ -308,3 +402,97 @@ install_data(
 )
 
 install_man('data/lunduke-video-editor.1')
+
+# FW11: frame-rate and interlace conform.
+test_conform = executable(
+  'test_conform',
+  files('tests/test_conform.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('conform', test_conform, timeout: 300)
+
+# Fix 6: the optical-flow render in parallel stretches matches one render.
+test_conform_flow = executable(
+  'test_conform_flow',
+  files('tests/test_conform_flow.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('conform_flow', test_conform_flow, timeout: 300)
+
+# FW7: roll, slip and slide.
+test_trim_edits = executable(
+  'test_trim_edits',
+  files('tests/test_trim_edits.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('trim_edits', test_trim_edits)
+
+# FW9: dual-system sound sync.
+test_audio_sync = executable(
+  'test_audio_sync',
+  files('tests/test_audio_sync.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('audio_sync', test_audio_sync, timeout: 120)
+
+# FW5: EDL / FCPXML / OTIO.
+test_interchange = executable(
+  'test_interchange',
+  files('tests/test_interchange.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('interchange', test_interchange, timeout: 60)
+# Read back by OpenTimelineIO when it is installed (skipped otherwise).
+test('interchange_otio', find_program('python3'),
+  args: [files('tests/interchange_otio.py'), test_interchange.full_path()],
+  depends: test_interchange, timeout: 60)
+
+# FW6: three-point editing and replace clip.
+test_three_point = executable(
+  'test_three_point',
+  files('tests/test_three_point.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('three_point', test_three_point)
+
+# FW8: sequences and nesting.
+test_sequences = executable(
+  'test_sequences',
+  files('tests/test_sequences.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('sequences', test_sequences, timeout: 120)
+
+# Switching sequences is not an undo step.
+test_sequence_switch = executable(
+  'test_sequence_switch',
+  files('tests/test_sequence_switch.cpp', 'src/editor.cpp'),
+  dependencies: [gtkmm_dep, engine_dep],
+  install: false,
+)
+test('sequence_switch', test_sequence_switch)
+
+# Fix 1: source monitor sound (shuttle resampling, the clock the picture follows).
+test_source_sound = executable(
+  'test_source_sound',
+  files('tests/test_source_sound.cpp', 'src/preview/source_sound.cpp', 'src/preview/audio_output.cpp'),
+  dependencies: [engine_dep, avdevice_dep, glib_dep, thread_dep],
+  install: false,
+)
+test('source_sound', test_source_sound, timeout: 60)
+
+# Fix 6: optical-flow conform speed (not a test; run by hand).
+bench_conform = executable(
+  'bench_conform',
+  files('tests/bench_conform.cpp'),
+  dependencies: [engine_dep],
+  build_by_default: false,
+  install: false,
+)

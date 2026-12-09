@@ -19,6 +19,7 @@ public:
     explicit MediaBin(Editor &editor);
     void refresh();
     sigc::signal<void(std::string)> signal_activate;  // place on the timeline
+    sigc::signal<void(std::string)> signal_source;    // FW6: open in the source monitor
     sigc::signal<void()> signal_import;
     sigc::signal<void(std::string)> signal_locate;  // find a missing file
     sigc::signal<void(std::string)> signal_remove;  // take it out of the project

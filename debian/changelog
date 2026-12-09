@@ -1,3 +1,26 @@
+lunduke-video-editor (0.4.0~film-1) UNRELEASED; urgency=medium
+
+  * Film round 1 (dev/test build, not for release).
+  * Colour: colour-correct import into a BT.709 working space, Interpret
+    Footage (colours, range, fields, frame rate), 10-bit pipeline at Full
+    preview and export, LUTs (clip, track, output, export), primary grade
+    (wheels, white balance, curves, adjustment layers).
+  * Scopes window: waveform, parade, vectorscope, histogram, zebras, false
+    colour, loudness meter; export loudness targets and report.
+  * Mastering exports: ProRes 422/HQ/4444, DNxHR HQ/HQX, HEVC 10-bit,
+    x264 4:2:2 10-bit, FFV1, PCM 24-bit, 16-bit PNG/TIFF sequences.
+  * Editing: roll/slip/slide trims with a two-up trim view, source monitor
+    with three-point insert/overwrite, match frame and replace, sequences
+    and nested sequences.
+  * Interchange: export CMX 3600 EDL, FCPXML 1.9 and OpenTimelineIO;
+    import CMX 3600 EDLs.
+  * Sync sound from a separate recorder by waveform.
+  * Sample-accurate audio on speed changes; frame-rate and interlace
+    conform (deinterlace, inverse telecine, blend, optical flow).
+  * Proxies in every preview quality.
+
+ -- Bryan Lunduke <bryanlunduke@gmail.com>  Wed, 09 Dec 2026 12:20:00 -0600
+
 lunduke-video-editor (0.3.0~feat-1) UNRELEASED; urgency=medium
 
   * Features round 1 (dev/test build):

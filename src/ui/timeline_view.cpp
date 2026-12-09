@@ -43,6 +43,8 @@ Rgb clip_color(const Track &t, const Clip &c, int audio_index) {
         return theme::kTitle;
     if (c.kind == ClipKind::Image)
         return theme::kPicture;
+    if (c.kind == ClipKind::Adjust)
+        return theme::Rgb{0.56, 0.42, 0.82};
     if (t.kind == TrackKind::Audio)
         return theme::audio_color(audio_index);
     return theme::kVideo;
@@ -217,6 +219,9 @@ void TimelineView::set_tool(Tool t) {
         else
             win->set_cursor();
     }
+    if (t == Tool::Trim)
+        signal_hint.emit("Trim: drag a cut to roll it, a clip to slip it, Shift-drag a clip to slide it; "
+                         "+ or \u2212 and a number of frames for an exact trim");
 }
 
 double TimelineView::x_of(Micros t) const { return (double(t) / kSecond - hadj_->get_value()) * pps_; }
@@ -1074,7 +1079,8 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
     const Rgb base = clip_color(t, c, audio_index);
     const bool sel = editor_.is_selected(c.id);
     const bool partner = !sel && c.link && editor_.is_selected(c.link);
-    const bool offline = !c.path.empty() && !p.media_item(c.path) && !Glib::file_test(c.path, Glib::FILE_TEST_EXISTS);
+    const bool offline = !c.path.empty() && !lve::is_sequence_path(c.path) && !p.media_item(c.path) &&
+                         !Glib::file_test(c.path, Glib::FILE_TEST_EXISTS);
     const bool text = c.kind == ClipKind::Text;
     const bool audio = t.kind == TrackKind::Audio;
     const double canvas_w = canvas_.get_allocated_width();
@@ -1461,7 +1467,7 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
         cr->unset_dash();
     }
     // Edge hover glow (trim affordance).
-    if (hover_clip_ == c.id && hover_edge_ != 0 && tool_ == Tool::Select && drag_ == Drag::None) {
+    if (hover_clip_ == c.id && hover_edge_ != 0 && tool_ != Tool::Razor && drag_ == Drag::None) {
         const double ex = hover_edge_ < 0 ? x0 : x0 + cw - 3;
         auto g = Cairo::LinearGradient::create(hover_edge_ < 0 ? x0 : x0 + cw, 0, hover_edge_ < 0 ? x0 + 14 : x0 + cw - 14, 0);
         g->add_color_stop_rgba(0, acc.r, acc.g, acc.b, 0.45);
@@ -1672,6 +1678,37 @@ bool TimelineView::on_press(GdkEventButton *e) {
         editor_.edit("Split clip", [&](Project &p) { return p.split(id, t, with) != 0; });
         return true;
     }
+    if (tool_ == Tool::Trim) {
+        const Project &p = editor_.project;
+        Drag mode = Drag::None;
+        int target = id;
+        if (edge > 0 && p.next_adjacent(id)) {
+            mode = Drag::Roll;
+        } else if (edge < 0 && p.previous_adjacent(id)) {
+            mode = Drag::Roll;
+            target = p.previous_adjacent(id)->id;
+        } else if (edge == 0) {
+            mode = (e->state & GDK_SHIFT_MASK) ? Drag::Slide : Drag::Slip;
+        }
+        if (mode != Drag::None) {
+            editor_.select(id);
+            if (!p.editable(target)) {
+                signal_hint.emit("That track is locked.");
+                return true;
+            }
+            drag_ = mode;
+            drag_clip_ = target;
+            drag_x0_ = e->x;
+            drag_y0_ = int(e->y);
+            drag_base_ = editor_.project;
+            drag_started_ = false;
+            drag_bubble_.clear();
+            trim_mode_ = mode;
+            trim_clip_ = target;
+            return true;
+        }
+        // An outer edge (nothing to roll into): an ordinary trim.
+    }
     const bool group = editor_.is_selected(id) && editor_.selection().size() > 1;
     if (!group)
         editor_.select(id);
@@ -1819,6 +1856,31 @@ void TimelineView::apply_drag(double x, int y, guint state) {
                           format_time(tmp.clip(drag_clip_)->duration(), tmp.fps()).c_str());
             drag_bubble_ = b2;
         }
+        break;
+    }
+    case Drag::Roll:
+    case Drag::Slip:
+    case Drag::Slide: {
+        // Whole frames only.
+        const Micros f = tmp.frame_time(1);
+        const std::int64_t frames = std::llround(double(dt) / double(f));
+        const Micros delta = tmp.frame_time(std::llabs(frames)) * (frames < 0 ? -1 : 1);
+        if (frames == 0) {
+            ok = true;
+        } else if (drag_ == Drag::Roll) {
+            ok = tmp.roll(drag_clip_, delta, with);
+        } else if (drag_ == Drag::Slip) {
+            // Dragging right shows earlier media, as if pulling the film.
+            ok = tmp.slip(drag_clip_, -base->source_span(delta), with);
+        } else {
+            ok = tmp.slide(drag_clip_, delta, with);
+        }
+        const char *what = drag_ == Drag::Roll ? "Roll" : drag_ == Drag::Slip ? "Slip" : "Slide";
+        std::snprintf(label, sizeof label, "%s %+lld frames%s", what, static_cast<long long>(frames),
+                      ok ? "" : " (no more media)");
+        signal_hint.emit(label);
+        drag_bubble_ = label;
+        emit_trim_view(ok ? tmp : editor_.project, drag_, drag_clip_);
         break;
     }
     case Drag::VolPoint: {
@@ -1987,6 +2049,9 @@ bool TimelineView::on_motion(GdkEventMotion *e) {
                                 : drag_ == Drag::FadeIn  ? "Fade in"
                                 : drag_ == Drag::FadeOut ? "Fade out"
                                 : drag_ == Drag::TrimIn  ? "Trim clip start"
+                                : drag_ == Drag::Roll    ? "Roll edit"
+                                : drag_ == Drag::Slip    ? "Slip clip"
+                                : drag_ == Drag::Slide   ? "Slide clip"
                                                          : "Trim clip end";
             editor_.begin_drag(label);
         }
@@ -2005,6 +2070,8 @@ bool TimelineView::on_motion(GdkEventMotion *e) {
         if (auto win = canvas_.get_window()) {
             if (tool_ == Tool::Razor)
                 win->set_cursor(Gdk::Cursor::create(canvas_.get_display(), "crosshair"));
+            else if (tool_ == Tool::Trim && id)
+                win->set_cursor(Gdk::Cursor::create(canvas_.get_display(), edge ? "col-resize" : "ew-resize"));
             else if (edge == 2 || edge == -2)
                 win->set_cursor(Gdk::Cursor::create(canvas_.get_display(), "col-resize"));
             else if (edge)
@@ -2047,6 +2114,8 @@ bool TimelineView::on_release(GdkEventButton *) {
         return true;
     }
     const bool moved = drag_ == Drag::Move && drag_started_;
+    if (drag_ == Drag::Roll || drag_ == Drag::Slip || drag_ == Drag::Slide)
+        signal_trim_view_end.emit();
     if (drag_ != Drag::None && drag_ != Drag::Scrub && drag_started_)
         editor_.end_drag();
     if (moved && theme::animations()) {
@@ -2213,4 +2282,69 @@ void TimelineView::on_drop(const Glib::RefPtr<Gdk::DragContext> &ctx, int x, int
     } else if (!paths.empty()) {
         signal_drop.emit(paths, t, r ? r->track : 0);
     }
+}
+
+// ---------------------------------------------------------------- FW7 trims
+
+void TimelineView::emit_trim_view(const Project &p, Drag mode, int id) {
+    const Clip *c = p.clip(id);
+    if (!c)
+        return;
+    const Micros f = p.frame_time(1);
+    const double fps = p.fps();
+    if (mode == Drag::Roll) {
+        const Clip *n = p.next_adjacent(id);
+        const Micros cut = c->end();
+        signal_trim_view.emit(std::max<Micros>(0, cut - f), cut, "OUT  " + c->name + "  " + format_time(cut, fps),
+                              "IN  " + (n ? n->name : std::string()) + "  " + format_time(cut, fps));
+    } else if (mode == Drag::Slip) {
+        signal_trim_view.emit(c->start, std::max(c->start, c->end() - f),
+                              "FIRST  " + format_timecode(c->in, fps), "LAST  " + format_timecode(c->source_time(c->end() - f), fps));
+    } else {
+        const Clip *a = p.previous_adjacent(id);
+        const Clip *b = p.next_adjacent(id);
+        signal_trim_view.emit(std::max<Micros>(0, c->start - f), c->end(),
+                              "BEFORE  " + (a ? a->name : std::string("gap")) + "  " + format_time(c->start, fps),
+                              "AFTER  " + (b ? b->name : std::string("gap")) + "  " + format_time(c->end(), fps));
+    }
+}
+
+std::string TimelineView::trim_target_name() const {
+    const Project &p = editor_.project;
+    if (trim_mode_ != Drag::None && p.clip(trim_clip_)) {
+        const char *m = trim_mode_ == Drag::Roll ? "Roll the cut after" : trim_mode_ == Drag::Slip ? "Slip" : "Slide";
+        return std::string(m) + " \u201c" + p.clip(trim_clip_)->name + "\u201d";
+    }
+    if (const Clip *c = p.clip(editor_.selected()))
+        return "Slip \u201c" + c->name + "\u201d";
+    return "";
+}
+
+bool TimelineView::trim_by_frames(int frames, std::string *what) {
+    Drag mode = trim_mode_;
+    int id = trim_clip_;
+    if (mode == Drag::None || !editor_.project.clip(id)) {
+        mode = Drag::Slip;
+        id = editor_.selected();
+    }
+    if (!editor_.project.clip(id) || frames == 0) {
+        if (what)
+            *what = "Select a clip, or drag a cut or clip with the Trim tool first";
+        return false;
+    }
+    const Micros delta = editor_.project.frame_time(std::abs(frames)) * (frames < 0 ? -1 : 1);
+    const char *label = mode == Drag::Roll ? "Roll edit" : mode == Drag::Slip ? "Slip clip" : "Slide clip";
+    const bool ok = editor_.edit(label, [&](Project &p) {
+        if (mode == Drag::Roll)
+            return p.roll(id, delta, linked);
+        if (mode == Drag::Slip)
+            return p.slip(id, p.clip(id)->source_span(delta), linked);
+        return p.slide(id, delta, linked);
+    });
+    if (what) {
+        char b[96];
+        std::snprintf(b, sizeof b, "%s %+d frames%s", label, frames, ok ? "" : ": not enough media or room");
+        *what = b;
+    }
+    return ok;
 }

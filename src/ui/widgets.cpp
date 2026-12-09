@@ -121,6 +121,19 @@ NumberSlider::NumberSlider(const std::string &label, double lo, double hi, doubl
     spin_.set_width_chars(4);
     spin_.set_digits(digits);
     spin_.get_style_context()->add_class("num");
+    // The mouse wheel scrolls the panel, not the value, unless the slider
+    // or number box has the keyboard focus (long panels such as Colour are
+    // scrolled over many sliders).
+    for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{&scale_, &spin_})
+        w->signal_scroll_event().connect(
+            [w](GdkEventScroll *e) {
+                if (w->has_focus())
+                    return false;
+                if (GtkWidget *sc = gtk_widget_get_ancestor(GTK_WIDGET(w->gobj()), GTK_TYPE_SCROLLED_WINDOW))
+                    gtk_widget_event(sc, reinterpret_cast<GdkEvent *>(e));
+                return true;
+            },
+            false);
     pack_start(label_, Gtk::PACK_SHRINK);
     pack_start(scale_, Gtk::PACK_EXPAND_WIDGET);
     pack_start(spin_, Gtk::PACK_SHRINK);

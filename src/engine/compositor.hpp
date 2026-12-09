@@ -18,9 +18,12 @@
 // and a dip adds one solid-colour layer between the two clips.
 
 #include "av.hpp"
+#include "colour.hpp"
+#include "conform.hpp"
 #include "effects.hpp"
 #include "media.hpp"
 #include "timeline.hpp"
+#include "nested_sig.hpp"
 
 #include <functional>
 #include <list>
@@ -37,13 +40,25 @@ struct CompositorOptions {
     AVPixelFormat out_format = AV_PIX_FMT_RGBA;  // RGBA preview, YUV420P export
     // Proxy file for a media path, or "" for none. Used when set.
     std::function<std::string(const std::string &)> proxy_for;
+    // Fix 6: proxy for a conformed clip (Analyzer::conform_proxy_for), "" for none.
+    std::function<std::string(const std::string &, const ConformPlan &)> conform_proxy_for;
     int decoder_threads = 0;  // 0 = FFmpeg picks
     // Decoders for clips more than this far from the frame being rendered
     // are closed, and their memory returned. Reopening costs a seek.
     Micros keep_window = 3 * kSecond;
     bool effects = true;  // false: the "before" side of Before / After
     bool fast_scaling = false;  // bilinear instead of bicubic (preview)
+    // Working space precision: 8 or 10 bits, chroma 420, 422 or 444 (FW4).
+    // Every layer is converted to BT.709 limited range in this format
+    // before compositing (FW1).
+    int depth = 8;
+    int chroma = 420;
+    // A .cube LUT applied last to the whole picture (PW1), "" = none.
+    std::string output_lut;
 };
+
+// A solid colour frame (0xRRGGBB) in a working format (BT.709 limited).
+FramePtr solid_frame(int w, int h, AVPixelFormat fmt, std::uint32_t rgb);
 
 struct RenderTimes {
     double decode_ms = 0;
@@ -86,6 +101,8 @@ private:
         int clip = 0;  // 0 = black background
         bool outgoing = false;
         bool still = false;
+        bool adjust = false;  // an adjustment layer: no input, a grade on the composite
+        ColourTags tags;  // media layers: what the source is converted from
         AVFilterContext *src = nullptr;
         AVFilterContext *alpha = nullptr;  // gray plane input, media layers with changing opacity
         int w = 0, h = 0;                  // declared input size
@@ -117,7 +134,13 @@ private:
 
     Graph *graph_for(const std::vector<Layer> &layers);
     std::unique_ptr<Graph> build(const std::vector<Layer> &layers, const std::string &key);
-    VideoSource &source(const Clip &clip);
+    FrameSource &source(const Clip &clip);
+    // The colour tags a layer is converted from (file tags, guesses).
+    ColourTags layer_colour(const Clip &clip, FrameSource &src) const;
+    AVPixelFormat alpha_fmt() const;
+    // Joins a picture and a gray alpha plane (8-bit alphamerge, 10-bit mergeplanes).
+    std::string alpha_join(const std::string &pic, const std::string &alpha, const std::string &out,
+                           const std::string &si) const;
     const AVFrame *still(const Clip &clip);
     std::vector<Layer> usable(const std::vector<Layer> &layers);
     void evict(Micros t);
@@ -126,8 +149,18 @@ private:
     const Project &project_;
     CompositorOptions opt_;
     int cw_ = 0, ch_ = 0;
-    std::map<int, std::unique_ptr<VideoSource>> sources_;
-    std::map<int, std::string> source_paths_;  // the clip path each source was opened for
+    std::map<int, std::unique_ptr<FrameSource>> sources_;
+    AVPixelFormat work_ = AV_PIX_FMT_YUV420P;       // the working format
+    AVPixelFormat work_alpha_ = AV_PIX_FMT_YUVA420P;
+    std::map<int, std::string> source_paths_;
+    NestedSignatures nested_sigs_;  // the clip path (and conform) each source was opened for
+    struct PlanInfo {
+        ConformPlan plan;
+        int field_order = 0;
+        double fps = 0;
+        bool cache_used = false;
+    };
+    std::map<int, PlanInfo> plans_;  // FW11, per open source
     std::map<int, std::pair<std::string, FramePtr>> stills_;  // clip -> (content key, frame)
     std::map<std::string, std::pair<int, int>> image_sizes_;
     std::map<int, std::string> offline_clips_;  // clip -> the path that failed (a relinked clip gets another try)

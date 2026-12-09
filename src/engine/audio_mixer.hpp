@@ -10,6 +10,7 @@
 #include "av.hpp"
 #include "media.hpp"
 #include "timeline.hpp"
+#include "nested_sig.hpp"
 
 #include <array>
 #include <set>
@@ -44,6 +45,8 @@ public:
     // Peak level of the last frame, per channel, 0..1+ (for meters).
     float peak(int channel) const { return peaks_[std::size_t(channel & 1)]; }
     static constexpr int kRate = AudioSource::kRate;
+    // Output samples by which the speed-change filter runs early (FW10).
+    static std::int64_t tempo_lag(double speed);
     static constexpr const char *kLoudnorm = "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000";
 
 private:
@@ -71,7 +74,7 @@ private:
     void fill(const Track &track, std::int64_t at, int n, float *out);
     // n samples of a clip from `off` timeline samples after its start.
     void read_clip(const Clip &c, std::int64_t off, int n, float *out);
-    AudioSource &source(const Clip &clip);
+    SampleSource &source(const Clip &clip);
     std::string track_signature() const;
 
     const Project &project_;
@@ -83,7 +86,8 @@ private:
     std::vector<int> input_track_;
     std::string signature_;
     AVFilterContext *sink_ = nullptr;
-    std::map<int, std::pair<std::string, std::unique_ptr<AudioSource>>> sources_;
+    std::map<int, std::pair<std::string, std::unique_ptr<SampleSource>>> sources_;
+    NestedSignatures nested_sigs_;
     std::map<int, std::unique_ptr<ClipState>> states_;
     std::map<int, std::string> failed_;  // clip -> path that could not be read
     std::int64_t pos_ = 0;      // next sample to feed, timeline samples

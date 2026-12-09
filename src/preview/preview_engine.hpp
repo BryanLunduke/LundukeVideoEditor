@@ -10,6 +10,7 @@
 // always wins over playback.
 
 #include "../engine/compositor.hpp"
+#include "../engine/loudness.hpp"
 #include "audio_output.hpp"
 #include "../engine/timeline.hpp"
 
@@ -49,6 +50,11 @@ public:
     // the lookup has one.
     void set_quality(double scale);
     void set_proxy_lookup(std::function<std::string(const std::string &)> fn);
+    // Fix 6: proxies of conformed clips (used when proxies are on).
+    void set_conform_proxy_lookup(std::function<std::string(const std::string &, const ConformPlan &)> fn);
+    // PF1: use proxies at every quality (Full included), or never.
+    void set_use_proxies(bool on);
+    bool use_proxies() const { return use_proxies_; }
     // New proxies are ready: reopen the decoders.
     void media_changed();
     // speed 1 plays with sound; 2, 4 and -1, -2, -4 (J/K/L) play silent.
@@ -69,7 +75,11 @@ public:
     void set_compare_split(double f);
     // Monitor volume (0..1), not saved in the project.
     void set_monitor_volume(double v) { monitor_volume_ = float(v); }
+    float monitor_volume() const { return monitor_volume_; }
     float meter(int channel) const { return meters_[channel & 1]; }
+    // EBU R128 loudness of what has played since play started (PW4).
+    Loudness loudness() const { return loudness_.result(); }
+    void reset_loudness() { loudness_.reset(); }
     bool sound_ok() const { return sound_ok_; }
     std::string sound_error();
     // The playhead reached the end and playback stopped.
@@ -94,6 +104,8 @@ private:
     Project snapshot_;
     std::unique_ptr<Compositor> comp_;
     std::unique_ptr<Compositor> before_;
+    int comp_depth_ = 8;
+    std::string comp_lut_;
 
     std::mutex mutex_;
     std::condition_variable cv_;
@@ -104,9 +116,11 @@ private:
     bool compare_ = false;
     double compare_split_ = 0.5;
     std::function<std::string(const std::string &)> proxy_for_;
+    std::function<std::string(const std::string &, const ConformPlan &)> conform_proxy_for_;
     std::atomic<bool> playing_{false};
     std::atomic<double> speed_{1.0};
     std::atomic<bool> uncapped_{false};
+    std::atomic<bool> use_proxies_{true};
     std::atomic<bool> ended_{false};
     bool seek_pending_ = false;
     Micros seek_target_ = 0;
@@ -130,6 +144,7 @@ private:
     std::atomic<std::int64_t> audio_clock_wall_{0};  // steady_clock us when audio_clock_ was set
     std::atomic<float> monitor_volume_{1.0f};
     std::atomic<float> meters_[2] = {{0.f}, {0.f}};
+    LoudnessMeter loudness_;
     std::atomic<bool> sound_ok_{true};
     std::mutex error_mutex_;
     std::string sound_error_;

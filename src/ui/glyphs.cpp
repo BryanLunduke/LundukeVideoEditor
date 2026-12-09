@@ -51,7 +51,7 @@ void eye_shape(const Ctx &cr) {
 
 const std::set<std::string> kNames = {
     "play", "pause", "prev", "next", "stepb", "stepf", "new", "open", "save", "undo", "redo", "import", "title",
-    "plus", "minus", "x", "eye", "eyeoff", "speaker", "mute", "solo", "lock", "unlock", "select", "razor", "magnet",
+    "plus", "minus", "x", "eye", "eyeoff", "speaker", "mute", "solo", "lock", "unlock", "select", "razor", "trim", "magnet",
     "link", "unlink", "ripple", "search", "fullscreen", "fit", "film", "music", "image", "chev", "chevr", "check",
     "sparkle", "folder", "export", "marker", "trash", "help", "keyboard", "transition", "copy", "split", "gear",
     "compare", "zoomin", "zoomout"};
@@ -233,6 +233,16 @@ void draw(const Ctx &cr, const std::string &n, double s) {
         circle(cr, 11.4, 11.8, 2.1, false);
         ln(cr, 5.6, 10, 11.2, 2);
         ln(cr, 10.4, 10, 4.8, 2);
+    } else if (n == "trim") {
+        // ][ : two clip edges meeting at a cut, with arrows.
+        ln(cr, 6.5, 3, 6.5, 13);
+        ln(cr, 9.5, 3, 9.5, 13);
+        ln(cr, 6.5, 3, 4.5, 3);
+        ln(cr, 6.5, 13, 4.5, 13);
+        ln(cr, 9.5, 3, 11.5, 3);
+        ln(cr, 9.5, 13, 11.5, 13);
+        ln(cr, 1.5, 8, 4.5, 8);
+        ln(cr, 11.5, 8, 14.5, 8);
     } else if (n == "split") {
         ln(cr, 8, 1.5, 8, 14.5);
         rr(cr, 1.5, 5, 4.5, 6, 1);

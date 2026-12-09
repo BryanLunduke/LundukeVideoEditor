@@ -2,6 +2,8 @@
 
 #include "exporter.hpp"
 
+#include "conform.hpp"
+
 #include "audio_mixer.hpp"
 #include "compositor.hpp"
 
@@ -22,6 +24,17 @@ const std::vector<ExportPreset> &export_presets() {
         {"open-av1", "Open formats", "AV1 + Opus \u00b7 WebM", "webm"},
         {"archive", "Archive (high quality)", "H.264 CRF 12 + FLAC \u00b7 MKV", "mkv"},
         {"audio-only", "Audio only", "Opus \u00b7 FLAC \u00b7 MP3", "opus"},
+        // FW3: mastering and hand-off formats.
+        {"prores-422", "ProRes 422", "10-bit 4:2:2 + 24-bit PCM \u00b7 MOV", "mov"},
+        {"prores-422hq", "ProRes 422 HQ", "10-bit 4:2:2 + 24-bit PCM \u00b7 MOV", "mov"},
+        {"prores-4444", "ProRes 4444", "10-bit 4:4:4 + 24-bit PCM \u00b7 MOV", "mov"},
+        {"dnxhr-hq", "DNxHR HQ", "8-bit 4:2:2 + 24-bit PCM \u00b7 MOV", "mov"},
+        {"dnxhr-hqx", "DNxHR HQX", "10-bit 4:2:2 + 24-bit PCM \u00b7 MOV", "mov"},
+        {"hevc-10bit", "HEVC 10-bit", "H.265 Main 10 + AAC \u00b7 MP4", "mp4"},
+        {"h264-422-10bit", "H.264 4:2:2 10-bit", "High 4:2:2 intra-ish + 24-bit PCM \u00b7 MOV", "mov"},
+        {"ffv1", "FFV1 lossless", "FFV1 v3 10-bit 4:2:2 + FLAC \u00b7 MKV", "mkv"},
+        {"png-sequence", "PNG sequence", "16-bit RGB frames + WAV", "png"},
+        {"tiff-sequence", "TIFF sequence", "16-bit RGB frames + WAV", "tif"},
     };
     return list;
 }
@@ -49,6 +62,35 @@ ExportSettings preset_settings(const std::string &id) {
         s.crf = 12;
         s.speed = "fast";
         s.audio_codec = "flac";
+    } else if (id.rfind("prores-", 0) == 0) {
+        s.video_codec = "prores_ks";
+        s.profile = id == "prores-422" ? "standard" : id == "prores-422hq" ? "hq" : "4444";
+        s.pix_fmt = id == "prores-4444" ? "yuv444p10le" : "yuv422p10le";
+        s.audio_codec = "pcm_s24le";
+    } else if (id == "dnxhr-hq" || id == "dnxhr-hqx") {
+        s.video_codec = "dnxhd";
+        s.profile = id == "dnxhr-hq" ? "dnxhr_hq" : "dnxhr_hqx";
+        s.pix_fmt = id == "dnxhr-hq" ? "yuv422p" : "yuv422p10le";
+        s.audio_codec = "pcm_s24le";
+    } else if (id == "hevc-10bit") {
+        s.video_codec = "libx265";
+        s.pix_fmt = "yuv420p10le";
+        s.crf = 20;
+        s.speed = "fast";
+        s.audio_bitrate = 256000;
+    } else if (id == "h264-422-10bit") {
+        s.pix_fmt = "yuv422p10le";
+        s.crf = 14;
+        s.speed = "fast";
+        s.audio_codec = "pcm_s24le";
+    } else if (id == "ffv1") {
+        s.video_codec = "ffv1";
+        s.pix_fmt = "yuv422p10le";
+        s.audio_codec = "flac";
+    } else if (id == "png-sequence" || id == "tiff-sequence") {
+        s.video_codec = id == "png-sequence" ? "png" : "tiff";
+        s.pix_fmt = id == "png-sequence" ? "rgb48be" : "rgb48le";
+        s.audio_codec = "pcm_s24le";
     } else if (id == "audio-only") {
         s.video = false;
         s.audio_codec = "libopus";
@@ -72,13 +114,70 @@ double estimate_bytes(const Project &p, const ExportSettings &s) {
         const int h = s.height > 0 ? s.height : int(double(w) * p.height / p.width);
         const double pixels = double(w) * h;
         double mbps = 8.0 * std::pow(pixels / (1920.0 * 1080.0), 0.75) * std::pow(2.0, (20.0 - s.crf) / 6.0);
-        if (s.video_codec != "libx264")
+        const double fps = s.fps_num > 0 ? double(s.fps_num) / s.fps_den : double(p.fps_num) / p.fps_den;
+        const double hd30 = pixels / (1920.0 * 1080.0) * fps / 30.0;  // intra codecs scale with pixels/s
+        if (s.video_codec == "prores_ks")
+            mbps = (s.profile == "4444" ? 330 : s.profile == "hq" ? 220 : s.profile == "lt" ? 102 : s.profile == "proxy" ? 45 : 147) * hd30;
+        else if (s.video_codec == "dnxhd")
+            mbps = (s.profile == "dnxhr_hqx" || s.profile == "dnxhr_hq" ? 220 : s.profile == "dnxhr_444" ? 440 : 145) * hd30;
+        else if (s.video_codec == "ffv1")
+            mbps = 500 * hd30;
+        else if (s.video_codec == "png" || s.video_codec == "tiff")
+            mbps = (s.video_codec == "png" ? 1200 : 2400) * hd30;
+        else if (s.video_codec != "libx264")
             mbps *= 0.55;
+        else if (s.pix_fmt.find("422") != std::string::npos)
+            mbps *= 1.6;
         bps += mbps * 1e6;
     }
     if (s.audio)
-        bps += s.audio_codec == "flac" ? 900000.0 : s.audio_codec.rfind("pcm_", 0) == 0 ? 1536000.0 : s.audio_bitrate;
+        bps += s.audio_codec == "flac"        ? 900000.0
+               : s.audio_codec == "pcm_s24le" ? 2304000.0
+               : s.audio_codec.rfind("pcm_", 0) == 0 ? 1536000.0
+                                                     : s.audio_bitrate;
     return bps * secs / 8.0;
+}
+
+bool is_sequence_codec(const std::string &codec) { return codec == "png" || codec == "tiff"; }
+
+std::string sequence_pattern(const std::string &path) {
+    std::string b = path, ext;
+    const auto slash = b.rfind('/');
+    const auto dot = b.rfind('.');
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
+        ext = b.substr(dot);
+        b = b.substr(0, dot);
+    }
+    // A literal % in the name must not become a format directive.
+    std::string esc;
+    for (char ch : b) {
+        esc += ch;
+        if (ch == '%')
+            esc += '%';
+    }
+    return esc + "_%06d" + ext;
+}
+
+AVPixelFormat export_pix_fmt(const ExportSettings &s) {
+    if (!s.pix_fmt.empty())
+        return av_get_pix_fmt(s.pix_fmt.c_str());
+    return is_sequence_codec(s.video_codec) ? AV_PIX_FMT_RGB24 : AV_PIX_FMT_YUV420P;
+}
+
+void export_working_space(const Project &project, const ExportSettings &s, int &depth, int &chroma) {
+    depth = project.precision > 8 ? 10 : 8;
+    chroma = 420;
+    const AVPixelFormat f = export_pix_fmt(s);
+    if (const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(f)) {
+        if (d->comp[0].depth > 8)
+            depth = 10;
+        if (d->flags & AV_PIX_FMT_FLAG_RGB)
+            chroma = 444;
+        else if (d->log2_chroma_w == 0 && d->log2_chroma_h == 0)
+            chroma = 444;
+        else if (d->log2_chroma_h == 0)
+            chroma = 422;
+    }
 }
 
 namespace {
@@ -103,7 +202,45 @@ std::string temp_path_for(const std::string &path) {
 ExportResult export_project(const Project &project, const ExportSettings &s) {
     const auto t0 = std::chrono::steady_clock::now();
     ExportResult r;
-    const std::string tmp = temp_path_for(s.path);
+    const bool seq = s.video && is_sequence_codec(s.video_codec);
+    // Everything is written aside first (a hidden file, or for a sequence a
+    // hidden folder and a hidden .wav) and moved into place at the end.
+    std::string tmp, seq_dir, seq_final_dir, wav_final, wav_tmp;
+    if (seq) {
+        gchar *d = g_path_get_dirname(s.path.c_str());
+        gchar *b = g_path_get_basename(s.path.c_str());
+        seq_final_dir = d;
+        std::string base = b;
+        g_free(d);
+        g_free(b);
+        if (auto dot = base.rfind('.'); dot != std::string::npos)
+            base = base.substr(0, dot);
+        seq_dir = seq_final_dir + "/." + base + ".partial-frames";
+        gchar *pb = g_path_get_basename(s.path.c_str());
+        // The whole path is a pattern: a % in a folder name is escaped too.
+        tmp = sequence_pattern(seq_dir + "/" + pb);
+        g_free(pb);
+        if (s.audio) {
+            wav_final = seq_final_dir + "/" + base + ".wav";
+            wav_tmp = temp_path_for(wav_final);
+        }
+    } else {
+        tmp = temp_path_for(s.path);
+    }
+    auto discard = [&] {
+        if (seq) {
+            if (GDir *dd = g_dir_open(seq_dir.c_str(), 0, nullptr)) {
+                while (const char *n = g_dir_read_name(dd))
+                    g_unlink((seq_dir + "/" + n).c_str());
+                g_dir_close(dd);
+            }
+            g_rmdir(seq_dir.c_str());
+            if (!wav_tmp.empty())
+                g_unlink(wav_tmp.c_str());
+        } else {
+            g_unlink(tmp.c_str());
+        }
+    };
     try {
         if (s.path.empty())
             throw AvError("no file name");
@@ -120,7 +257,11 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
         if (s.video) {
             CompositorOptions co;
             co.scale = s.width > 0 ? double(s.width) / project.width : 1.0;
-            co.out_format = AV_PIX_FMT_YUV420P;
+            co.out_format = export_pix_fmt(s);
+            if (co.out_format == AV_PIX_FMT_NONE)
+                throw AvError("unknown pixel format " + s.pix_fmt);
+            export_working_space(project, s, co.depth, co.chroma);
+            co.output_lut = !s.lut.empty() ? s.lut : s.lut_from_project ? project.output_lut : std::string();
             co.keep_window = kSecond / 2;  // export only goes forward
             comp = std::make_unique<Compositor>(project, co);
             r.width = comp->width();
@@ -131,20 +272,108 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
         wo.height = r.height ? r.height : project.height;
         wo.fps = AVRational{fps_num, fps_den};
         wo.video = s.video;
-        wo.audio = s.audio;
+        wo.audio = s.audio && !seq;
         wo.video_codec = s.video_codec;
         wo.audio_codec = s.audio_codec;
+        wo.profile = s.profile;
+        if (s.video)
+            wo.pix_fmt = export_pix_fmt(s);
+        if (seq)
+            // RGB frames: full-range BT.709 (sRGB-ish) pictures.
+            wo.colour = ColourTags{AVCOL_SPC_RGB, AVCOL_RANGE_JPEG, AVCOL_PRI_BT709, AVCOL_TRC_IEC61966_2_1};
         wo.x264_preset = s.speed;
         wo.crf = s.crf;
         wo.gop = std::max(1, int(std::lround(2.0 * fps_num / fps_den)));
         wo.audio_bitrate = s.audio_bitrate;
-        g_unlink(tmp.c_str());
+        discard();
+        if (seq && g_mkdir_with_parents(seq_dir.c_str(), 0755) != 0)
+            throw AvError("cannot write " + seq_dir);
         auto writer = std::make_unique<Writer>(tmp, wo);
+        // A sequence's sound goes to its own WAV.
+        std::unique_ptr<Writer> wav;
+        if (seq && s.audio) {
+            WriterOptions ao;
+            ao.video = false;
+            ao.audio = true;
+            ao.audio_codec = s.audio_codec.rfind("pcm_", 0) == 0 ? s.audio_codec : "pcm_s24le";
+            wav = std::make_unique<Writer>(wav_tmp, ao);
+        }
+        Writer *audio_out = wav ? wav.get() : writer.get();
+
+        // FW11: clips set to optical flow need their render; make any that
+        // are missing first (the preview blends until then; export does not).
+        if (s.video) {
+            std::atomic<bool> stop{false};
+            for (const Track &t : project.tracks) {
+                if (!t.picture() || t.hidden)
+                    continue;
+                for (const Clip &c : t.clips) {
+                    if (c.kind != ClipKind::Media || c.interp.motion != 2 || c.end() <= start || c.start >= end)
+                        continue;
+                    int order = 0;
+                    double fps = 0;
+                    try {
+                        VideoSource probe(c.path);
+                        order = probe.field_order();
+                        const AVRational fr = probe.frame_rate();
+                        fps = fr.num > 0 ? av_q2d(fr) : 0;
+                    } catch (const std::exception &) {
+                        continue;  // offline: left out like any missing file
+                    }
+                    const ConformPlan plan = conform_plan(c, order, fps, project.fps());
+                    if (plan.cache.empty() || g_file_test(plan.cache.c_str(), G_FILE_TEST_EXISTS))
+                        continue;
+                    std::string err;
+                    const bool ok = render_conform_cache(c.path, plan, [&](double) {
+                        if (s.progress && !s.progress(0))
+                            stop = true;
+                    }, &stop, &err);
+                    if (stop) {
+                        r.cancelled = true;
+                        throw AvError("cancelled");
+                    }
+                    if (!ok)
+                        std::fprintf(stderr, "lunduke-video-editor: optical flow for %s: %s (blending instead)\n",
+                                     c.path.c_str(), err.c_str());
+                }
+            }
+        }
+
+        // Loudness (PW4): measure the mix first, then a fixed gain (and a
+        // limiter if the peaks need it). The written sound is measured too.
+        const double target = s.loudness_target != 0 ? s.loudness_target : s.loudnorm ? -14.0 : 0.0;
+        const double share = s.audio && target != 0 ? 0.15 : 0.0;  // of the progress bar
+        std::string post;
+        if (share > 0) {
+            r.loudness_before = measure_project(project, start, end, [&](double f) {
+                return !s.progress || s.progress(f * share);
+            });
+            if (!r.loudness_before.valid) {
+                if (s.progress && !s.progress(0)) {
+                    r.cancelled = true;
+                    throw AvError("cancelled");
+                }
+            } else {
+                post = loudness_filter(r.loudness_before, target, s.true_peak);
+                // A limiter takes some loudness with it; measure the result
+                // and make up the difference (twice at most, audio only).
+                double extra = 0;
+                for (int pass = 0; pass < 2 && post.find("alimiter") != std::string::npos; ++pass) {
+                    const Loudness got = measure_project(
+                        project, start, end, [&](double) { return !s.progress || s.progress(share); }, post);
+                    if (!got.valid || std::fabs(got.integrated - target) < 0.3)
+                        break;
+                    extra += target - got.integrated;
+                    post = loudness_filter(r.loudness_before, target, s.true_peak, extra);
+                }
+            }
+        }
+        auto progress = [&](double f) { return !s.progress || s.progress(share + f * (1.0 - share)); };
+        LoudnessMeter out_meter(AudioMixer::kRate);
 
         std::unique_ptr<AudioMixer> mixer;
         if (s.audio) {
-            mixer = std::make_unique<AudioMixer>(project, writer->audio_format(), writer->audio_frame_size(),
-                                                 s.loudnorm ? AudioMixer::kLoudnorm : "");
+            mixer = std::make_unique<AudioMixer>(project, audio_out->audio_format(), audio_out->audio_frame_size(), post);
             mixer->seek(start);
         }
 
@@ -155,7 +384,8 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
                 FramePtr a = mixer->next();
                 a->pts = audio_samples;
                 audio_samples += a->nb_samples;
-                writer->audio(a.get());
+                out_meter.feed(a.get());
+                audio_out->audio(a.get());
             }
         };
 
@@ -170,7 +400,7 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
                 writer->video(f.get());
                 ++r.frames;
                 feed_audio(av_rescale(k + 1, std::int64_t(AudioMixer::kRate) * fps_den, fps_num));
-                if (s.progress && !s.progress(double(k + 1) / count)) {
+                if (!progress(double(k + 1) / count)) {
                     r.cancelled = true;
                     break;
                 }
@@ -180,7 +410,7 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
         } else {
             while (audio_samples < total_samples) {
                 feed_audio(audio_samples + AudioMixer::kRate / 10);
-                if (s.progress && !s.progress(double(audio_samples) / total_samples)) {
+                if (!progress(double(audio_samples) / total_samples)) {
                     r.cancelled = true;
                     break;
                 }
@@ -189,17 +419,39 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
         }
         if (r.cancelled) {
             writer.reset();
-            g_unlink(tmp.c_str());
+            wav.reset();
+            discard();
         } else {
             writer->finish();
             writer.reset();
-            if (g_rename(tmp.c_str(), s.path.c_str()) != 0)
+            if (wav) {
+                wav->finish();
+                wav.reset();
+            }
+            if (s.audio)
+                r.loudness_after = out_meter.result();
+            if (seq) {
+                GDir *dd = g_dir_open(seq_dir.c_str(), 0, nullptr);
+                if (!dd)
+                    throw AvError("cannot write " + seq_final_dir);
+                while (const char *n = g_dir_read_name(dd))
+                    if (g_rename((seq_dir + "/" + n).c_str(), (seq_final_dir + "/" + n).c_str()) != 0) {
+                        g_dir_close(dd);
+                        throw AvError("cannot write " + seq_final_dir + "/" + n);
+                    }
+                g_dir_close(dd);
+                g_rmdir(seq_dir.c_str());
+                if (!wav_tmp.empty() && g_rename(wav_tmp.c_str(), wav_final.c_str()) != 0)
+                    throw AvError("cannot write " + wav_final);
+            } else if (g_rename(tmp.c_str(), s.path.c_str()) != 0) {
                 throw AvError("cannot write " + s.path);
+            }
             r.ok = true;
         }
     } catch (const std::exception &e) {
-        r.error = e.what();
-        g_unlink(tmp.c_str());
+        if (!r.cancelled)
+            r.error = e.what();
+        discard();
     }
     r.wall_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     r.realtime_factor = r.wall_seconds > 0 ? r.seconds_of_video / r.wall_seconds : 0;

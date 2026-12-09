@@ -58,6 +58,7 @@ Inspector::Inspector(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8), e
     tabs_.add_item("clip", "Clip", "Size, position, sound and how the clip starts");
     text_tab_ = tabs_.add_item("text", "Text", "The title's words, look and animation");
     tabs_.add_item("effects", "Effects", "Colour, blur and sound effects for this clip");
+    tabs_.add_item("colour", "Colour", "Interpret footage, LUTs and the colour grade");
     tabs_.set_active("clip");
     tabs_.set_margin_start(10);
     tabs_.set_margin_end(10);
@@ -71,6 +72,8 @@ Inspector::Inspector(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8), e
     build_clip_tab();
     build_text_tab();
     build_effects_tab();
+    colour_ = Gtk::manage(new ColourPanel(editor_));
+    stack_.add(*scroller(*colour_), "colour");
     editor_.signal_selection.connect([this] { sync(); });
     editor_.signal_changed.connect([this] { sync(); });
     editor_.signal_playhead.connect([this](bool) {
@@ -918,7 +921,10 @@ void Inspector::sync() {
         if (name_.get_text() != c->name && !name_.has_focus())
             name_.set_text(c->name);
         std::string info;
-        if (const MediaItem *m = p.media_item(c->path)) {
+        if (lve::is_sequence_path(c->path)) {
+            info = "Nested sequence \u201c" + p.sequence_title(lve::sequence_of(c->path)) +
+                   "\u201d: pick it in the sequence list to edit it";
+        } else if (const MediaItem *m = p.media_item(c->path)) {
             if (m->width)
                 info += std::to_string(m->width) + "\u00d7" + std::to_string(m->height);
             if (m->fps > 0)

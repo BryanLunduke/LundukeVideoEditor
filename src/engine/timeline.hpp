@@ -11,7 +11,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -21,7 +23,9 @@ using Micros = std::int64_t;
 constexpr Micros kSecond = 1000000;
 
 enum class TrackKind { Video, Overlay, Audio };
-enum class ClipKind { Media, Image, Text };
+// Adjust: an adjustment layer (PW2) on an overlay track; it has no picture
+// of its own and applies its grade to everything under it while it lasts.
+enum class ClipKind { Media, Image, Text, Adjust };
 
 // Where a picture goes in the project frame. x and y are the top-left corner
 // in project pixels; scale is relative to the project width for a media clip
@@ -102,6 +106,54 @@ struct Key {
 // linear; before the first and after the last they hold.
 const std::vector<std::string> &key_properties();
 
+// "Interpret footage as..." (FW2): per-clip overrides for files whose tags
+// are wrong or missing. 0 everywhere = believe the file.
+struct Interpret {
+    // 0 auto, 1 BT.709, 2 BT.601, 3 BT.2020, 4 BT.2020 PQ (HDR), 5 BT.2020 HLG (HDR)
+    int space = 0;
+    int range = 0;    // 0 auto, 1 limited, 2 full
+    double fps = 0;   // 0 = the file's rate; else play the frames at this rate
+    // 0 auto (the file's field order), 1 progressive, 2 top field first,
+    // 3 bottom field first (2 and 3 are deinterlaced with bwdif), 4 telecined
+    // 3:2 (inverse telecine: fieldmatch + decimate back to the film frames).
+    int field = 0;
+    // FW11: a clip whose frame rate is not the film's: 0 nearest frame (drop
+    // or repeat), 1 blend neighbouring frames, 2 optical flow (minterpolate,
+    // rendered once to a cached ProRes file; blend until it is ready).
+    int motion = 0;
+    bool any() const { return space || range || fps > 0 || field || motion; }
+    bool operator==(const Interpret &o) const {
+        return space == o.space && range == o.range && fps == o.fps && field == o.field && motion == o.motion;
+    }
+};
+
+// A primary colour grade (PW2) and an input LUT (PW1). Applied in
+// full-range BT.709 RGB, in this order: LUT (mixed by lut_mix), white
+// balance (temperature, tint), lift / gamma / gain (master plus a colour
+// wheel each), contrast around a pivot, saturation, curves.
+struct Grade {
+    std::string lut;        // .cube file, "" = none
+    double lut_mix = 1.0;   // 0..1
+    // Wheels: [0..2] colour offset as a point in the wheel (x, y in -1..1,
+    // [2] unused), [3] master. Lift -0.5..0.5, gamma -1..1, gain -1..1.
+    double lift[4] = {0, 0, 0, 0};
+    double gamma[4] = {0, 0, 0, 0};
+    double gain[4] = {0, 0, 0, 0};
+    double temperature = 0;  // -100 (cool) .. 100 (warm)
+    double tint = 0;         // -100 (green) .. 100 (magenta)
+    double contrast = 1.0;   // 0..2
+    double pivot = 0.435;    // 0..1 (mid grey in BT.709 gamma)
+    double saturation = 1.0;  // 0..2
+    // Curves through (x, y) points, 0..1, sorted by x: master, red, green,
+    // blue. Empty = straight.
+    std::vector<std::pair<double, double>> curves[4];
+    bool enabled = true;
+    bool identity() const;    // changes nothing (LUT included)
+    bool grade_identity() const;  // the grade part changes nothing
+    bool operator==(const Grade &o) const;
+    bool operator!=(const Grade &o) const { return !(*this == o); }
+};
+
 struct Clip {
     int id = 0;
     ClipKind kind = ClipKind::Media;
@@ -132,6 +184,8 @@ struct Clip {
     Micros hold = 0;
     // Keyframes per property, sorted by time.
     std::map<std::string, std::vector<Key>> keys;
+    Interpret interp;  // FW2
+    Grade grade;       // PW1 LUT, PW2 colour grade (media, image and adjustment clips)
 
     Micros duration() const {
         if (hold > 0)
@@ -193,6 +247,9 @@ struct Track {
     // every caption takes this style and sits centred at the bottom (or top).
     // Sizes in the style are for a 1080-line frame and scale with the project.
     bool captions = false;
+    // A LUT on every clip of this (picture) track, after each clip's own
+    // grade (PW1). "" = none.
+    std::string lut;
     TextStyle caption_style = default_caption_style();
     int caption_place = 0;  // 0 bottom, 1 top
 
@@ -236,6 +293,24 @@ struct Marker {
     std::string name;
 };
 
+// FW8: a sequence not being edited right now. The one being edited lives
+// in Project::tracks and Project::markers.
+struct Sequence {
+    int id = 0;
+    std::string name;
+    std::vector<Track> tracks;
+    std::vector<Marker> markers;
+    Micros in_point = -1, out_point = -1;
+};
+
+// A clip of another sequence (nesting) is a media clip whose path is
+// "sequence:<id>": trims, speed, links and keyframes work as for any clip.
+inline bool is_sequence_path(const std::string &path) { return path.rfind("sequence:", 0) == 0; }
+inline int sequence_of(const std::string &path) {
+    return is_sequence_path(path) ? std::atoi(path.c_str() + 9) : 0;
+}
+inline std::string sequence_path(int id) { return "sequence:" + std::to_string(id); }
+
 enum class MediaType { Video, Audio, Image };
 
 // A file in the media bin.
@@ -263,12 +338,52 @@ public:
     int fps_num = 30;
     int fps_den = 1;
     int sample_rate = 48000;
+    // Colour precision of the working space (FW4): 8 or 10 bits. 10 keeps
+    // gradients and grades smooth for 10-bit masters; the preview uses it
+    // at Full quality, export always (and 10-bit export formats force it).
+    int precision = 8;
+    // A LUT on the whole picture, last (PW1): a show look or a display
+    // transform. Preview and export both use it. "" = none.
+    std::string output_lut;
     // Picture tracks are drawn in vector order: the first is the bottom.
     std::vector<Track> tracks;
     std::vector<Marker> markers;  // sorted by time
     std::vector<MediaItem> media;
     Micros in_point = -1;   // export range, -1 = not set
     Micros out_point = -1;
+    // FW8: the sequence being edited (tracks, markers and range above) and
+    // the others. Clip ids are unique across all of them.
+    int sequence_id = 1;
+    std::string sequence_name = "Sequence 1";
+    std::vector<Sequence> sequences;
+
+    // A new empty sequence (Video 1 and Audio 1); returns its id. Not opened.
+    int new_sequence(const std::string &name);
+    // A copy of a sequence (the open one or a stored one), with new clip
+    // and track ids; returns its id.
+    int duplicate_sequence(int id, const std::string &name);
+    // Open another sequence for editing; the current one is stored.
+    bool open_sequence(int id);
+    bool rename_sequence(int id, const std::string &name);
+    // Remove a stored sequence that no other sequence uses as a clip.
+    bool delete_sequence(int id);
+    bool sequence_used(int id) const;
+    // Every sequence id, the open one included, in order of id.
+    std::vector<int> sequence_ids() const;
+    std::string sequence_title(int id) const;
+    Micros sequence_duration(int id) const;
+    // The project with sequence `id` open (for rendering a nested clip).
+    Project with_sequence_open(int id) const;
+    // Does sequence `outer` contain `inner` (directly or deeper)? Nesting
+    // inner into outer is refused when inner contains outer.
+    bool sequence_contains(int outer, int inner) const;
+    // A clip that plays sequence `id` (picture and/or linked sound), put
+    // in at `at` with an insert edit. 0, changing nothing, on failure or
+    // when that would nest a sequence in itself.
+    int nest_sequence(int id, int vtrack, int atrack, Micros at);
+    // Move the selected clips into a new sequence and put one nested clip
+    // in their place. Returns the new sequence id, or 0.
+    int nest_clips(const std::vector<int> &ids, const std::string &name);
 
     int add_track(TrackKind kind, const std::string &name);
     // Removes an empty track. Returns false if it has clips.
@@ -320,6 +435,12 @@ public:
     // partners) move to make room or close up. False, changing nothing, if
     // that would make anything overlap.
     bool set_speed(int clip_id, double speed, bool with_link = true);
+    // Interpret a clip's frames as running at `fps` (FW2): a 60 fps file
+    // read as 24 fps plays in slow motion, frame for frame. `file_fps` is
+    // the file's own rate; fps 0 goes back to the file's rate. Linked
+    // partners follow (through set_speed). False if the result is outside
+    // the speed limits or would overlap.
+    bool interpret_rate(int clip_id, double fps, double file_fps);
     static constexpr double kMaxClipVolume = 4.0;  // +12 dB
     static constexpr double kMinSpeed = 0.25, kMaxSpeed = 4.0;
     // Freeze frame: split the clip under t (and its linked partner) and put a
@@ -333,6 +454,37 @@ public:
     // The clip right before this one on its track, ending where it starts
     // (within one frame), or nullptr.
     const Clip *previous_adjacent(int clip_id) const;
+    // The clip right after this one, starting where it ends, or nullptr.
+    const Clip *next_adjacent(int clip_id) const;
+
+    // FW7 trim edits. All or nothing: false, changing nothing, if a clip
+    // would run out of media, get shorter than a frame, or overlap.
+    // Roll: move the cut at the end of `clip_id` (into the clip right after
+    // it) by `delta`; the two clips change length, nothing else moves.
+    bool roll(int clip_id, Micros delta, bool with_link = true);
+    // Slip: show a later (delta > 0) or earlier part of the media in the
+    // same place and length. delta is in source time. Keyframes stay where
+    // they are on the timeline.
+    bool slip(int clip_id, Micros delta, bool with_link = true);
+    // Slide: move the clip along the timeline between its neighbours, which
+    // get longer or shorter to keep the cuts closed; its own content and
+    // length stay the same.
+    bool slide(int clip_id, Micros delta, bool with_link = true);
+
+    // FW6 three-point editing. Put `src` (in, out, speed and the rest set;
+    // its start is ignored) at `at`: the picture on `vtrack` and a linked
+    // sound copy on `atrack` (either may be 0). Insert: clips under `at` on
+    // those tracks are split (with their partners) and everything from `at`
+    // on, on every unlocked track, moves right by the clip's length, markers
+    // too. Overwrite: whatever is in [at, at + length) on those two tracks is
+    // cut out; nothing else moves. Returns the new picture (else sound)
+    // clip id; 0, changing nothing, on failure.
+    int three_point(const Clip &src, int vtrack, int atrack, Micros at, bool overwrite);
+    // Replace a clip's media, keeping its place, length, effects, grade and
+    // keyframes; the new media plays from `src_in`. A linked sound partner
+    // follows when the new file has sound (else it is unlinked and left).
+    // False, changing nothing, if the new media is too short.
+    bool replace_media(int clip_id, const MediaItem &m, Micros src_in);
 
     // Several clips at once (multi-select). All or nothing: on failure the
     // project is unchanged.
@@ -424,6 +576,9 @@ public:
 
 private:
     bool fits(const Track &track, const Clip &clip, int ignore_id, int ignore_id2) const;
+    // Every clip on these tracks in range, at least a frame long and not
+    // overlapping (FW7 edits check their result with it).
+    bool trim_valid(const std::set<int> &track_ids) const;
     void sort_track(Track &track);
     int next_id_ = 1;
     std::uint64_t revision_ = 0;

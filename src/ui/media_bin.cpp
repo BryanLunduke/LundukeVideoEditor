@@ -370,6 +370,10 @@ void MediaBin::tile_menu(const std::string &path, GdkEventButton *e) {
     add->signal_activate().connect([this, path] { signal_activate.emit(path); });
     add->set_sensitive(!missing);
     menu_.append(*add);
+    auto *src = Gtk::manage(new Gtk::MenuItem("Open in _Source Monitor", true));
+    src->signal_activate().connect([this, path] { signal_source.emit(path); });
+    src->set_sensitive(!missing);
+    menu_.append(*src);
     if (missing) {
         auto *loc = Gtk::manage(new Gtk::MenuItem("_Locate File\u2026", true));
         loc->signal_activate().connect([this, path] { signal_locate.emit(path); });

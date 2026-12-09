@@ -65,6 +65,24 @@ void PreviewEngine::set_quality(double scale) {
     cv_.notify_all();
 }
 
+void PreviewEngine::set_use_proxies(bool on) {
+    if (use_proxies_.exchange(on) == on)
+        return;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        rebuild_ = true;
+        dirty_ = true;
+    }
+    cv_.notify_all();
+}
+
+void PreviewEngine::set_conform_proxy_lookup(std::function<std::string(const std::string &, const ConformPlan &)> fn) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    conform_proxy_for_ = std::move(fn);
+    rebuild_ = true;
+    dirty_ = true;
+}
+
 void PreviewEngine::set_proxy_lookup(std::function<std::string(const std::string &)> fn) {
     std::lock_guard<std::mutex> lock(mutex_);
     proxy_for_ = std::move(fn);
@@ -202,6 +220,7 @@ void PreviewEngine::publish(PreviewFrame f) {
 }
 
 void PreviewEngine::audio_run(Micros start) {
+    loudness_.reset();  // each play is measured from its start
     Project snap;
     {
         std::lock_guard<std::mutex> lock(project_mutex_);
@@ -260,6 +279,7 @@ void PreviewEngine::audio_run(Micros start) {
                 s *= vol;
         meters_[0] = mixer->peak(0) * vol;
         meters_[1] = mixer->peak(1) * vol;
+        loudness_.feed(f.get());  // the mix, before the monitor volume
         if (device && !out.write(buf.data(), n)) {
             device = false;
             sound_ok_ = false;
@@ -304,6 +324,7 @@ void PreviewEngine::run() {
         Clock::time_point stime{};
         double scale;
         std::function<std::string(const std::string &)> proxy_for;
+        std::function<std::string(const std::string &, const ConformPlan &)> conform_proxy_for;
         std::uint64_t cur_session;
         {
             std::unique_lock<std::mutex> lock(mutex_);
@@ -315,6 +336,7 @@ void PreviewEngine::run() {
             rebuild_ = false;
             scale = scale_;
             proxy_for = proxy_for_;
+            conform_proxy_for = conform_proxy_for_;
             compare = compare_;
             split = compare_split_;
             if (seek_pending_) {
@@ -334,13 +356,26 @@ void PreviewEngine::run() {
             if (!comp_ || project_.revision() != snapshot_.revision())
                 snapshot_ = project_;
         }
+        // 10-bit projects preview in 10 bits at Full quality (FW4); below
+        // Full the preview is a draft and stays 8-bit.
+        const int depth = scale >= 0.99 && snapshot_.precision > 8 ? 10 : 8;
+        if (depth != comp_depth_ || snapshot_.output_lut != comp_lut_)
+            rebuild = true;
         if (rebuild || !comp_) {
+            comp_depth_ = depth;
+            comp_lut_ = snapshot_.output_lut;
             CompositorOptions co;
             co.scale = scale;
+            co.depth = depth;
+            co.output_lut = snapshot_.output_lut;
             co.out_format = AV_PIX_FMT_RGBA;
             co.fast_scaling = true;
-            if (scale < 0.99)
+            // Proxies at any quality when switched on (PF1); export never
+            // uses them.
+            if (use_proxies_) {
                 co.proxy_for = proxy_for;
+                co.conform_proxy_for = conform_proxy_for;
+            }
             comp_ = std::make_unique<Compositor>(snapshot_, co);
             co.effects = false;
             before_ = std::make_unique<Compositor>(snapshot_, co);
