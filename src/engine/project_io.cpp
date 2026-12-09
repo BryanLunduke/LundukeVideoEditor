@@ -1,0 +1,493 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "project_io.hpp"
+
+#include <glib.h>
+
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <set>
+
+namespace lve {
+
+namespace {
+
+std::string esc(const std::string &s) {
+    gchar *e = g_markup_escape_text(s.c_str(), -1);
+    std::string out = e;
+    g_free(e);
+    return out;
+}
+
+std::string num(double v) {
+    char buf[G_ASCII_DTOSTR_BUF_SIZE];
+    g_ascii_formatd(buf, sizeof buf, "%.6g", v);
+    return buf;
+}
+
+std::string hex(std::uint32_t c) {
+    char buf[16];
+    std::snprintf(buf, sizeof buf, "#%08x", c);
+    return buf;
+}
+
+const char *kind_name(TrackKind k) {
+    switch (k) {
+    case TrackKind::Video:
+        return "video";
+    case TrackKind::Overlay:
+        return "overlay";
+    case TrackKind::Audio:
+        return "audio";
+    }
+    return "video";
+}
+
+const char *clip_kind_name(ClipKind k) {
+    switch (k) {
+    case ClipKind::Media:
+        return "media";
+    case ClipKind::Image:
+        return "image";
+    case ClipKind::Text:
+        return "text";
+    }
+    return "media";
+}
+
+const char *media_type_name(MediaType t) {
+    switch (t) {
+    case MediaType::Video:
+        return "video";
+    case MediaType::Audio:
+        return "audio";
+    case MediaType::Image:
+        return "image";
+    }
+    return "video";
+}
+
+std::string attr(const char *name, const std::string &value) { return std::string(" ") + name + "=\"" + esc(value) + "\""; }
+std::string attr(const char *name, double value) { return std::string(" ") + name + "=\"" + num(value) + "\""; }
+std::string attr_i(const char *name, long long value) {
+    return std::string(" ") + name + "=\"" + std::to_string(value) + "\"";
+}
+
+bool exists(const std::string &p) { return !p.empty() && g_file_test(p.c_str(), G_FILE_TEST_EXISTS); }
+
+}  // namespace
+
+std::string dir_of(const std::string &path) {
+    gchar *d = g_path_get_dirname(path.c_str());
+    std::string out = d;
+    g_free(d);
+    if (!g_path_is_absolute(out.c_str())) {
+        gchar *cwd = g_get_current_dir();
+        gchar *abs = g_build_filename(cwd, out.c_str(), nullptr);
+        out = abs;
+        g_free(abs);
+        g_free(cwd);
+    }
+    return out;
+}
+
+std::string relative_path(const std::string &path, const std::string &base_dir) {
+    if (path.empty() || base_dir.empty() || path[0] != '/' || base_dir[0] != '/')
+        return path;
+    auto split = [](const std::string &p) {
+        std::vector<std::string> parts;
+        std::size_t i = 0;
+        while (i < p.size()) {
+            std::size_t j = p.find('/', i);
+            if (j == std::string::npos)
+                j = p.size();
+            if (j > i)
+                parts.push_back(p.substr(i, j - i));
+            i = j + 1;
+        }
+        return parts;
+    };
+    const auto a = split(path), b = split(base_dir);
+    std::size_t common = 0;
+    while (common < a.size() && common < b.size() && a[common] == b[common])
+        ++common;
+    if (common == 0)
+        return path;  // nothing shared but the root: keep it absolute
+    std::string out;
+    for (std::size_t i = common; i < b.size(); ++i)
+        out += "../";
+    for (std::size_t i = common; i < a.size(); ++i) {
+        out += a[i];
+        if (i + 1 < a.size())
+            out += "/";
+    }
+    return out.empty() ? "." : out;
+}
+
+std::string project_to_xml(const Project &p, const std::string &base) {
+    std::string x = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+    x += "<lve" + attr_i("version", kProjectFormat) + attr_i("width", p.width) + attr_i("height", p.height) +
+         attr("fps", std::to_string(p.fps_num) + "/" + std::to_string(p.fps_den)) + attr_i("rate", p.sample_rate) +
+         attr_i("next-id", p.next_id()) + attr_i("in", p.in_point) + attr_i("out", p.out_point) + ">\n";
+    for (const auto &m : p.media) {
+        x += "  <media" + attr("path", m.path) + attr("rel", relative_path(m.path, base)) + attr("name", m.name) +
+             attr("type", std::string(media_type_name(m.type))) + attr_i("duration", m.duration) +
+             attr_i("width", m.width) + attr_i("height", m.height) + attr_i("audio", m.has_audio) +
+             attr_i("video", m.has_video) + attr("fps", m.fps) + attr("codecs", m.codecs) + "/>\n";
+    }
+    for (const auto &m : p.markers)
+        x += "  <marker" + attr_i("t", m.time) + attr("name", m.name) + "/>\n";
+    for (const auto &t : p.tracks) {
+        x += "  <track" + attr_i("id", t.id) + attr("kind", std::string(kind_name(t.kind))) + attr("name", t.name) +
+             attr("volume", t.volume) + attr_i("muted", t.muted) + attr_i("solo", t.solo) + attr_i("locked", t.locked) +
+             attr_i("hidden", t.hidden) + ">\n";
+        for (const auto &c : t.clips) {
+            x += "    <clip" + attr_i("id", c.id) + attr("kind", std::string(clip_kind_name(c.kind))) +
+                 attr("name", c.name);
+            if (!c.path.empty())
+                x += attr("path", c.path) + attr("rel", relative_path(c.path, base));
+            x += attr_i("in", c.in) + attr_i("out", c.out) + attr_i("start", c.start) +
+                 attr_i("length", c.source_length) + attr_i("link", c.link) + attr_i("pair", c.pair) +
+                 attr_i("fit", c.fit) + attr("x", c.xf.x) + attr("y", c.xf.y) + attr("scale", c.xf.scale) +
+                 attr("opacity", c.xf.opacity) + attr("rotation", c.xf.rotation) + attr("volume", c.volume) +
+                 attr_i("transition", c.transition) + ">\n";
+            if (c.kind == ClipKind::Text) {
+                const TextStyle &s = c.text;
+                x += "      <text" + attr("font", s.font) + attr("size", s.size) + attr_i("bold", s.bold) +
+                     attr_i("italic", s.italic) + attr_i("align", s.align) + attr("color", hex(s.color)) +
+                     attr("outline", hex(s.outline)) + attr("outline-width", s.outline_width) +
+                     attr_i("shadow", s.shadow) + attr_i("box", s.box) + attr("box-color", hex(s.box_color)) +
+                     attr("accent", hex(s.accent)) + attr_i("padding", s.padding) +
+                     attr_i("anim-in", int(s.anim_in)) + attr_i("anim-out", int(s.anim_out)) + ">" + esc(s.text) +
+                     "</text>\n";
+            }
+            for (const auto &e : c.effects) {
+                x += "      <effect" + attr("type", e.type) + attr_i("enabled", e.enabled) + ">";
+                for (const auto &kv : e.params)
+                    x += "<param" + attr("name", kv.first) + attr("value", kv.second) + "/>";
+                x += "</effect>\n";
+            }
+            x += "    </clip>\n";
+        }
+        x += "  </track>\n";
+    }
+    x += "</lve>\n";
+    return x;
+}
+
+namespace {
+
+struct ParseState {
+    Project *project = nullptr;
+    std::string base;
+    std::vector<std::string> *missing = nullptr;
+    std::set<std::string> missing_set;
+    Track *track = nullptr;
+    Clip *clip = nullptr;
+    Effect *effect = nullptr;
+    bool in_text = false;
+    bool seen_root = false;
+    int max_id = 0;
+};
+
+const char *get(const gchar **names, const gchar **values, const char *key) {
+    for (int i = 0; names[i]; ++i)
+        if (std::strcmp(names[i], key) == 0)
+            return values[i];
+    return nullptr;
+}
+
+long long get_i(const gchar **n, const gchar **v, const char *key, long long def) {
+    const char *s = get(n, v, key);
+    return s ? g_ascii_strtoll(s, nullptr, 10) : def;
+}
+
+double get_d(const gchar **n, const gchar **v, const char *key, double def) {
+    const char *s = get(n, v, key);
+    return s ? g_ascii_strtod(s, nullptr) : def;
+}
+
+std::string get_s(const gchar **n, const gchar **v, const char *key, const std::string &def = {}) {
+    const char *s = get(n, v, key);
+    return s ? std::string(s) : def;
+}
+
+std::uint32_t get_color(const gchar **n, const gchar **v, const char *key, std::uint32_t def) {
+    const char *s = get(n, v, key);
+    if (!s || s[0] != '#')
+        return def;
+    return std::uint32_t(g_ascii_strtoull(s + 1, nullptr, 16));
+}
+
+std::string resolve(ParseState &st, const std::string &abs, const std::string &rel) {
+    if (exists(abs))
+        return abs;
+    if (!rel.empty()) {
+        gchar *p = g_path_is_absolute(rel.c_str()) ? g_strdup(rel.c_str())
+                                                   : g_build_filename(st.base.c_str(), rel.c_str(), nullptr);
+        gchar *canon = g_canonicalize_filename(p, nullptr);
+        std::string out = canon;
+        g_free(canon);
+        g_free(p);
+        if (exists(out))
+            return out;
+    }
+    const std::string shown = abs.empty() ? rel : abs;
+    if (st.missing && st.missing_set.insert(shown).second)
+        st.missing->push_back(shown);
+    return shown;
+}
+
+void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gchar **v, gpointer data, GError **err) {
+    auto &st = *static_cast<ParseState *>(data);
+    Project &p = *st.project;
+    if (std::strcmp(el, "lve") == 0) {
+        st.seen_root = true;
+        const long long version = get_i(n, v, "version", 1);
+        if (version > kProjectFormat) {
+            g_set_error(err, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT,
+                        "This project was made by a newer version of Lunduke Video Editor (format %lld).", version);
+            return;
+        }
+        p.width = int(get_i(n, v, "width", 1920));
+        p.height = int(get_i(n, v, "height", 1080));
+        const std::string fps = get_s(n, v, "fps", "30/1");
+        int num = 30, den = 1;
+        if (std::sscanf(fps.c_str(), "%d/%d", &num, &den) < 1 || num <= 0)
+            num = 30;
+        if (den <= 0)
+            den = 1;
+        p.fps_num = num;
+        p.fps_den = den;
+        p.sample_rate = int(get_i(n, v, "rate", 48000));
+        p.set_next_id(int(get_i(n, v, "next-id", 1)));
+        p.in_point = get_i(n, v, "in", -1);
+        p.out_point = get_i(n, v, "out", -1);
+        if (p.width < 16 || p.height < 16 || p.width > 8192 || p.height > 8192) {
+            g_set_error(err, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT, "bad project size %dx%d", p.width,
+                        p.height);
+        }
+        return;
+    }
+    if (!st.seen_root) {
+        g_set_error(err, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT, "not a Lunduke Video Editor project");
+        return;
+    }
+    if (std::strcmp(el, "media") == 0) {
+        MediaItem m;
+        m.path = resolve(st, get_s(n, v, "path"), get_s(n, v, "rel"));
+        m.name = get_s(n, v, "name");
+        const std::string type = get_s(n, v, "type", "video");
+        m.type = type == "audio" ? MediaType::Audio : type == "image" ? MediaType::Image : MediaType::Video;
+        m.duration = get_i(n, v, "duration", 0);
+        m.width = int(get_i(n, v, "width", 0));
+        m.height = int(get_i(n, v, "height", 0));
+        m.has_audio = get_i(n, v, "audio", 0) != 0;
+        m.has_video = get_i(n, v, "video", 0) != 0;
+        m.fps = get_d(n, v, "fps", 0);
+        m.codecs = get_s(n, v, "codecs");
+        p.media.push_back(m);
+    } else if (std::strcmp(el, "marker") == 0) {
+        p.markers.push_back({get_i(n, v, "t", 0), get_s(n, v, "name")});
+    } else if (std::strcmp(el, "track") == 0) {
+        Track t;
+        t.id = int(get_i(n, v, "id", 0));
+        const std::string kind = get_s(n, v, "kind", "video");
+        t.kind = kind == "audio" ? TrackKind::Audio : kind == "overlay" ? TrackKind::Overlay : TrackKind::Video;
+        t.name = get_s(n, v, "name");
+        t.volume = get_d(n, v, "volume", 1.0);
+        t.muted = get_i(n, v, "muted", 0) != 0;
+        t.solo = get_i(n, v, "solo", 0) != 0;
+        t.locked = get_i(n, v, "locked", 0) != 0;
+        t.hidden = get_i(n, v, "hidden", 0) != 0;
+        st.max_id = std::max(st.max_id, t.id);
+        p.tracks.push_back(t);
+        st.track = &p.tracks.back();
+    } else if (std::strcmp(el, "clip") == 0) {
+        if (!st.track) {
+            g_set_error(err, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT, "clip outside a track");
+            return;
+        }
+        Clip c;
+        c.id = int(get_i(n, v, "id", 0));
+        const std::string kind = get_s(n, v, "kind", "media");
+        c.kind = kind == "text" ? ClipKind::Text : kind == "image" ? ClipKind::Image : ClipKind::Media;
+        c.name = get_s(n, v, "name");
+        if (get(n, v, "path") || get(n, v, "rel"))
+            c.path = resolve(st, get_s(n, v, "path"), get_s(n, v, "rel"));
+        c.in = get_i(n, v, "in", 0);
+        c.out = get_i(n, v, "out", 0);
+        c.start = get_i(n, v, "start", 0);
+        c.source_length = get_i(n, v, "length", 0);
+        c.link = int(get_i(n, v, "link", 0));
+        c.pair = int(get_i(n, v, "pair", 0));
+        c.fit = get_i(n, v, "fit", 1) != 0;
+        c.xf.x = get_d(n, v, "x", 0);
+        c.xf.y = get_d(n, v, "y", 0);
+        c.xf.scale = get_d(n, v, "scale", 1);
+        c.xf.opacity = get_d(n, v, "opacity", 1);
+        c.xf.rotation = get_d(n, v, "rotation", 0);
+        c.volume = get_d(n, v, "volume", 1);
+        c.transition = get_i(n, v, "transition", 0);
+        st.max_id = std::max(st.max_id, c.id);
+        st.track->clips.push_back(c);
+        st.clip = &st.track->clips.back();
+    } else if (std::strcmp(el, "text") == 0 && st.clip) {
+        TextStyle &s = st.clip->text;
+        s.font = get_s(n, v, "font", s.font);
+        s.size = get_d(n, v, "size", s.size);
+        s.bold = get_i(n, v, "bold", s.bold) != 0;
+        s.italic = get_i(n, v, "italic", s.italic) != 0;
+        s.align = int(get_i(n, v, "align", s.align));
+        s.color = get_color(n, v, "color", s.color);
+        s.outline = get_color(n, v, "outline", s.outline);
+        s.outline_width = get_d(n, v, "outline-width", s.outline_width);
+        s.shadow = get_i(n, v, "shadow", s.shadow) != 0;
+        s.box = get_i(n, v, "box", s.box) != 0;
+        s.box_color = get_color(n, v, "box-color", s.box_color);
+        s.accent = get_color(n, v, "accent", s.accent);
+        s.padding = int(get_i(n, v, "padding", s.padding));
+        s.anim_in = TextAnim(std::clamp<long long>(get_i(n, v, "anim-in", 1), 0, 2));
+        s.anim_out = TextAnim(std::clamp<long long>(get_i(n, v, "anim-out", 1), 0, 2));
+        s.text.clear();
+        st.in_text = true;
+    } else if (std::strcmp(el, "effect") == 0 && st.clip) {
+        Effect e;
+        e.type = get_s(n, v, "type");
+        e.enabled = get_i(n, v, "enabled", 1) != 0;
+        st.clip->effects.push_back(e);
+        st.effect = &st.clip->effects.back();
+    } else if (std::strcmp(el, "param") == 0 && st.effect) {
+        st.effect->params[get_s(n, v, "name")] = get_d(n, v, "value", 0);
+    }
+    // Unknown elements are skipped, so newer files with extra data still open.
+}
+
+void on_end(GMarkupParseContext *, const gchar *el, gpointer data, GError **) {
+    auto &st = *static_cast<ParseState *>(data);
+    if (std::strcmp(el, "track") == 0) {
+        st.track = nullptr;
+        st.clip = nullptr;
+    } else if (std::strcmp(el, "clip") == 0) {
+        st.clip = nullptr;
+        st.effect = nullptr;
+    } else if (std::strcmp(el, "effect") == 0) {
+        st.effect = nullptr;
+    } else if (std::strcmp(el, "text") == 0) {
+        st.in_text = false;
+    }
+}
+
+void on_text(GMarkupParseContext *, const gchar *text, gsize len, gpointer data, GError **) {
+    auto &st = *static_cast<ParseState *>(data);
+    if (st.in_text && st.clip)
+        st.clip->text.text.append(text, len);
+}
+
+}  // namespace
+
+bool project_from_xml(const std::string &xml, const std::string &base_dir, Project &out, std::string *error,
+                      std::vector<std::string> *missing) {
+    Project p;
+    p.tracks.reserve(64);  // pointers into tracks stay valid while parsing
+    ParseState st;
+    st.project = &p;
+    st.base = base_dir;
+    st.missing = missing;
+    // Clips are pushed into track vectors; keep their pointers valid by
+    // reserving a generous size per track as it opens.
+    GMarkupParser parser = {};
+    parser.start_element = [](GMarkupParseContext *ctx, const gchar *el, const gchar **n, const gchar **v,
+                              gpointer data, GError **err) {
+        auto &s = *static_cast<ParseState *>(data);
+        if (std::strcmp(el, "track") == 0 && s.project->tracks.size() >= s.project->tracks.capacity()) {
+            g_set_error(err, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT, "too many tracks");
+            return;
+        }
+        on_start(ctx, el, n, v, data, err);
+        if (std::strcmp(el, "track") == 0 && s.track)
+            s.track->clips.reserve(4096);
+        if (std::strcmp(el, "clip") == 0 && s.track && s.track->clips.size() > 4096)
+            g_set_error(err, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT, "too many clips on a track");
+        if (std::strcmp(el, "clip") == 0 && s.clip)
+            s.clip->effects.reserve(64);
+        if (std::strcmp(el, "effect") == 0 && s.clip && s.clip->effects.size() > 64)
+            g_set_error(err, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT, "too many effects on a clip");
+    };
+    parser.end_element = on_end;
+    parser.text = on_text;
+    GMarkupParseContext *ctx = g_markup_parse_context_new(&parser, GMarkupParseFlags(0), &st, nullptr);
+    GError *err = nullptr;
+    bool ok = g_markup_parse_context_parse(ctx, xml.data(), gssize(xml.size()), &err) &&
+              g_markup_parse_context_end_parse(ctx, &err);
+    g_markup_parse_context_free(ctx);
+    if (!ok) {
+        if (error)
+            *error = err ? err->message : "unreadable project";
+        if (err)
+            g_error_free(err);
+        return false;
+    }
+    if (!st.seen_root) {
+        if (error)
+            *error = "not a Lunduke Video Editor project";
+        return false;
+    }
+    for (auto &t : p.tracks) {
+        t.clips.shrink_to_fit();
+        for (auto &c : t.clips)
+            c.effects.shrink_to_fit();
+    }
+    p.set_next_id(st.max_id + 1);
+    // Drop links to clips that are not there (hand-edited files).
+    for (auto &t : p.tracks)
+        for (auto &c : t.clips)
+            if (c.link) {
+                const Clip *q = p.clip(c.link);
+                if (!q || q->link != c.id)
+                    c.link = 0;
+            }
+    const std::string problem = p.validate();
+    if (!problem.empty()) {
+        if (error)
+            *error = "the project file is damaged (" + problem + ")";
+        return false;
+    }
+    p.touch();
+    out = std::move(p);
+    return true;
+}
+
+bool save_project(const Project &project, const std::string &path, std::string *error) {
+    const std::string xml = project_to_xml(project, dir_of(path));
+    GError *err = nullptr;
+    // g_file_set_contents writes a temporary file and renames it over the
+    // old one, so the old project survives a crash or a full disk.
+    if (!g_file_set_contents(path.c_str(), xml.data(), gssize(xml.size()), &err)) {
+        if (error)
+            *error = err ? err->message : "cannot save";
+        if (err)
+            g_error_free(err);
+        return false;
+    }
+    return true;
+}
+
+bool load_project(const std::string &path, Project &out, std::string *error, std::vector<std::string> *missing) {
+    gchar *data = nullptr;
+    gsize len = 0;
+    GError *err = nullptr;
+    if (!g_file_get_contents(path.c_str(), &data, &len, &err)) {
+        if (error)
+            *error = err ? err->message : "cannot read";
+        if (err)
+            g_error_free(err);
+        return false;
+    }
+    std::string xml(data, len);
+    g_free(data);
+    return project_from_xml(xml, dir_of(path), out, error, missing);
+}
+
+}  // namespace lve

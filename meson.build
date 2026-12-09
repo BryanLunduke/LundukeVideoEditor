@@ -26,6 +26,10 @@ av_deps = [
   dependency('libswresample'),
 ]
 pangocairo_dep = dependency('pangocairo')
+glib_dep = dependency('glib-2.0')
+# Sound output for the preview goes through libavdevice's PulseAudio output
+# (PipeWire's pulse server on LCOS).
+avdevice_dep = dependency('libavdevice')
 epoxy_dep = dependency('epoxy')
 thread_dep = dependency('threads')
 
@@ -33,6 +37,10 @@ engine_lib = static_library(
   'lve-engine',
   files(
     'src/engine/timeline.cpp',
+    'src/engine/effects.cpp',
+    'src/engine/history.cpp',
+    'src/engine/project_io.cpp',
+    'src/engine/analyzer.cpp',
     'src/engine/media.cpp',
     'src/engine/overlay_render.cpp',
     'src/engine/compositor.cpp',
@@ -41,11 +49,11 @@ engine_lib = static_library(
     'src/engine/exporter.cpp',
     'src/engine/samples.cpp',
   ),
-  dependencies: [av_deps, pangocairo_dep],
+  dependencies: [av_deps, pangocairo_dep, glib_dep, thread_dep],
 )
 engine_dep = declare_dependency(
   link_with: engine_lib,
-  dependencies: [av_deps, pangocairo_dep],
+  dependencies: [av_deps, pangocairo_dep, glib_dep, thread_dep],
 )
 
 # Engine spike CLI: sample media, export, preview-vs-export compare, bench.

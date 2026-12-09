@@ -10,7 +10,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <sys/stat.h>
 
 namespace lve {
 
@@ -27,24 +26,48 @@ int even(double v) {
     return std::max(2, i & ~1);
 }
 
-bool file_exists(const std::string &p) {
-    struct stat st;
-    return ::stat(p.c_str(), &st) == 0;
+constexpr std::size_t kMaxGraphs = 4;
+
+void rotated_box(int w, int h, double deg, int &rw, int &rh) {
+    const double a = deg * M_PI / 180.0;
+    rw = even(std::fabs(w * std::cos(a)) + std::fabs(h * std::sin(a)));
+    rh = even(std::fabs(w * std::sin(a)) + std::fabs(h * std::cos(a)));
 }
 
-constexpr std::size_t kMaxGraphs = 4;
+bool rotated(const Clip &c) { return std::fabs(std::fmod(c.xf.rotation, 360.0)) > 0.01; }
 
 }  // namespace
 
-std::string Compositor::proxy_path(const std::string &path) {
-    const auto dot = path.rfind('.');
-    const auto slash = path.rfind('/');
-    if (dot == std::string::npos || (slash != std::string::npos && dot < slash))
-        return path + ".proxy.mp4";
-    return path.substr(0, dot) + ".proxy.mp4";
+Placement place_picture(const Project &p, const Clip &c, int sw, int sh, AVRational sar, double scale, bool media) {
+    Placement pl;
+    const int cw = even(p.width * scale), ch = even(p.height * scale);
+    const double sa = sar.num > 0 && sar.den > 0 ? double(sar.num) / sar.den : 1.0;
+    const double da = std::max(1e-3, double(sw) * sa / std::max(1, sh));
+    if (c.fit) {
+        int w = cw, h = even(cw / da);
+        if (h > ch) {
+            h = ch;
+            w = even(ch * da);
+        }
+        pl.w = w;
+        pl.h = h;
+        pl.x = (cw - w) / 2;
+        pl.y = (ch - h) / 2;
+        return pl;
+    }
+    if (media) {
+        pl.w = even(p.width * c.xf.scale * scale);
+        pl.h = even(pl.w / da);
+    } else {
+        pl.w = std::max(2, int(std::lround(sw * c.xf.scale * scale)));
+        pl.h = std::max(2, int(std::lround(sh * c.xf.scale * scale)));
+    }
+    pl.x = int(std::lround(c.xf.x * scale));
+    pl.y = int(std::lround(c.xf.y * scale));
+    return pl;
 }
 
-Compositor::Compositor(const Project &project, CompositorOptions options) : project_(project), opt_(options) {
+Compositor::Compositor(const Project &project, CompositorOptions options) : project_(project), opt_(std::move(options)) {
     cw_ = even(project_.width * opt_.scale);
     ch_ = even(project_.height * opt_.scale);
     black_ = make_frame();
@@ -59,131 +82,279 @@ Compositor::Compositor(const Project &project, CompositorOptions options) : proj
             std::memset(black_->data[p] + std::ptrdiff_t(y) * black_->linesize[p], 128, std::size_t(cw_ / 2));
 }
 
-Compositor::~Compositor() = default;
+Compositor::~Compositor() {
+    graphs_.clear();
+    sws_freeContext(conform_sws_);
+}
 
 VideoSource &Compositor::source(const Clip &clip) {
     auto it = sources_.find(clip.id);
     if (it != sources_.end())
         return *it->second;
     std::string path = clip.path;
-    if (opt_.use_proxies) {
-        const std::string proxy = proxy_path(clip.path);
-        if (file_exists(proxy))
+    if (opt_.proxy_for) {
+        const std::string proxy = opt_.proxy_for(clip.path);
+        if (!proxy.empty())
             path = proxy;
     }
     int threads = opt_.decoder_threads;
     if (const char *env = std::getenv("LVE_DECODER_THREADS"))
         threads = std::atoi(env);
-    auto src = std::make_unique<VideoSource>(path, threads);
+    std::unique_ptr<VideoSource> src;
+    try {
+        src = std::make_unique<VideoSource>(path, threads);
+    } catch (const std::exception &) {
+        if (path == clip.path)
+            throw;
+        src = std::make_unique<VideoSource>(clip.path, threads);  // broken proxy: use the original
+    }
     VideoSource &ref = *src;
     sources_[clip.id] = std::move(src);
     return ref;
 }
 
 const AVFrame *Compositor::still(const Clip &clip) {
+    std::string key;
+    char buf[128];
+    int tw = 0, th = 0;
+    if (clip.kind == ClipKind::Text) {
+        const TextStyle &s = clip.text;
+        std::snprintf(buf, sizeof buf, "T|%.4f|%.3f|%d%d%d|%08x%08x%.2f%d%d%08x%08x%d|", opt_.scale * clip.xf.scale,
+                      s.size, s.bold, s.italic, s.align, s.color, s.outline, s.outline_width, s.shadow, s.box,
+                      s.box_color, s.accent, s.padding);
+        key = buf + s.font + "|" + s.text;
+    } else {
+        auto it = image_sizes_.find(clip.path);
+        if (it == image_sizes_.end()) {
+            int iw = 0, ih = 0;
+            if (!image_size(clip.path, iw, ih))
+                throw AvError("cannot read image " + clip.path);
+            it = image_sizes_.emplace(clip.path, std::make_pair(iw, ih)).first;
+        }
+        const Placement pl = place_picture(project_, clip, it->second.first, it->second.second, AVRational{1, 1},
+                                           opt_.scale, false);
+        tw = pl.w;
+        th = pl.h;
+        std::snprintf(buf, sizeof buf, "I|%dx%d|", tw, th);
+        key = buf + clip.path;
+    }
     auto it = stills_.find(clip.id);
-    if (it != stills_.end() && it->second.first == project_.revision())
+    if (it != stills_.end() && it->second.first == key)
         return it->second.second.get();
-    FramePtr f = clip.kind == ClipKind::Text ? render_text(clip.text, opt_.scale)
-                                              : render_image(clip.path, clip.xf.scale * opt_.scale);
+    FramePtr f = clip.kind == ClipKind::Text ? render_text(clip.text, opt_.scale * clip.xf.scale)
+                                              : load_image(clip.path, 1.0, tw, th);
     const AVFrame *raw = f.get();
-    stills_[clip.id] = {project_.revision(), std::move(f)};
+    stills_[clip.id] = {key, std::move(f)};
     return raw;
+}
+
+std::vector<Layer> Compositor::usable(const std::vector<Layer> &layers) {
+    std::vector<Layer> out;
+    for (const auto &l : layers) {
+        const Clip &c = *l.clip;
+        if (offline_clips_.count(c.id))
+            continue;
+        try {
+            if (c.kind == ClipKind::Media)
+                source(c);
+            else
+                still(c);
+            out.push_back(l);
+        } catch (const std::exception &e) {
+            offline_clips_.insert(c.id);
+            if (!c.path.empty() && offline_paths_.insert(c.path).second)
+                std::fprintf(stderr, "lunduke-video-editor: media offline: %s (%s)\n", c.path.c_str(), e.what());
+        }
+    }
+    return out;
+}
+
+FramePtr Compositor::conform(const AVFrame *f, int w, int h, AVPixelFormat fmt) {
+    FramePtr out = make_frame();
+    out->width = w;
+    out->height = h;
+    out->format = fmt;
+    check(av_frame_get_buffer(out.get(), 0), "conform frame");
+    conform_sws_ = sws_getCachedContext(conform_sws_, f->width, f->height, AVPixelFormat(f->format), w, h, fmt,
+                                        SWS_BILINEAR, nullptr, nullptr, nullptr);
+    if (conform_sws_)
+        sws_scale(conform_sws_, f->data, f->linesize, 0, f->height, out->data, out->linesize);
+    return out;
 }
 
 std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &layers, const std::string &key) {
     auto g = std::make_unique<Graph>();
     g->key = key;
     g->graph = avfilter_graph_alloc();
-    const bool preview_half = opt_.scale < 0.99;
-    const char *flags = preview_half ? "bilinear" : "bicubic";
+    const char *flags = (opt_.fast_scaling || opt_.scale < 0.99) ? "bilinear" : "bicubic";
     char sws[64];
     std::snprintf(sws, sizeof sws, "flags=%s", flags);
     g->graph->scale_sws_opts = av_strdup(sws);
 
-    // Collect inputs.
-    std::vector<Input> inputs;
+    std::string desc;
+    char buf[640];
     const Clip *base = layers.empty() ? nullptr : layers.front().clip;
-    const bool media_base = base && base->kind == ClipKind::Media && base->fit && base->xf.opacity >= 0.999;
-    if (!media_base)
-        inputs.push_back({0, cw_, ch_, AV_PIX_FMT_YUV420P, {1, 1}});
+    const bool media_base = base && base->kind == ClipKind::Media && base->fit && !rotated(*base) &&
+                            (layers.front().outgoing || !project_.needs_alpha(*base));
+    if (!media_base) {
+        LayerInput bg;
+        bg.w = cw_;
+        bg.h = ch_;
+        bg.fmt = AV_PIX_FMT_YUV420P;
+        g->inputs.push_back(std::move(bg));
+    }
     for (const auto &l : layers) {
         const Clip &c = *l.clip;
-        Input in;
+        LayerInput in;
         in.clip = c.id;
+        in.outgoing = l.outgoing;
+        AVRational sar{1, 1};
         if (c.kind == ClipKind::Media) {
             VideoSource &src = source(c);
             in.w = src.width();
             in.h = src.height();
             in.fmt = src.pix_fmt();
-            in.sar = src.sar();
+            sar = src.sar();
         } else {
             const AVFrame *f = still(c);
             in.w = f->width;
             in.h = f->height;
             in.fmt = AV_PIX_FMT_BGRA;
+            in.still = true;
         }
-        inputs.push_back(in);
+        if (in.fmt == AV_PIX_FMT_NONE)
+            in.fmt = AV_PIX_FMT_YUV420P;
+        std::snprintf(buf, sizeof buf,
+                      "buffer@in%zu=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d[s%zu];",
+                      g->inputs.size(), in.w, in.h, int(in.fmt), project_.fps_den, project_.fps_num, sar.num, sar.den,
+                      g->inputs.size());
+        // Placeholder; the chain is added below once the index is known.
+        in.x = sar.num;
+        in.y = sar.den;
+        g->inputs.push_back(std::move(in));
     }
+    if (!media_base)
+        desc += std::string("buffer@in0=video_size=") + std::to_string(cw_) + "x" + std::to_string(ch_) +
+                ":pix_fmt=" + std::to_string(int(AV_PIX_FMT_YUV420P)) + ":time_base=" + std::to_string(project_.fps_den) +
+                "/" + std::to_string(project_.fps_num) + ":pixel_aspect=1/1,null[b0];";
 
-    // Build the graph text.
-    std::string desc;
-    char buf[512];
-    for (std::size_t i = 0; i < inputs.size(); ++i) {
-        const Input &in = inputs[i];
-        std::snprintf(buf, sizeof buf, "buffer@in%zu=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d[s%zu];",
-                      i, in.w, in.h, int(in.fmt), project_.fps_den, project_.fps_num, in.sar.num, in.sar.den, i);
+    int b = 0;  // current composite label index
+    const std::size_t first = media_base ? 0 : 1;
+    for (std::size_t i = first; i < g->inputs.size(); ++i) {
+        LayerInput &in = g->inputs[i];
+        const Clip &c = *project_.clip(in.clip);
+        const AVRational sar{in.x, in.y};
+        std::snprintf(buf, sizeof buf,
+                      "buffer@in%zu=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d[s%zu];", i, in.w,
+                      in.h, int(in.fmt), project_.fps_den, project_.fps_num, sar.num, sar.den, i);
         desc += buf;
-    }
-    std::string chain;
-    std::size_t first_layer = media_base ? 0 : 1;
-    // Base picture.
-    if (media_base) {
-        std::snprintf(buf, sizeof buf, "[s0]scale=%d:%d,setsar=1,format=yuv420p[b0];", cw_, ch_);
-    } else {
-        std::snprintf(buf, sizeof buf, "[s0]null[b0];");
-    }
-    desc += buf;
-    int b = 0;
-    for (std::size_t i = media_base ? 1 : first_layer; i < inputs.size(); ++i) {
-        const Clip &c = *project_.clip(inputs[i].clip);
-        int w, h, x, y;
-        if (c.kind == ClipKind::Media) {
-            if (c.fit) {
-                w = cw_;
-                h = ch_;
-                x = y = 0;
-            } else {
-                w = even(project_.width * c.xf.scale * opt_.scale);
-                const double aspect = double(inputs[i].h) / inputs[i].w * inputs[i].sar.den / inputs[i].sar.num;
-                h = even(w * aspect);
-                x = int(std::lround(c.xf.x * opt_.scale));
-                y = int(std::lround(c.xf.y * opt_.scale));
-            }
-            std::string layer;
-            std::snprintf(buf, sizeof buf, "[s%zu]scale=%d:%d,setsar=1", i, w, h);
-            layer = buf;
-            if (c.xf.opacity < 0.999) {
-                std::snprintf(buf, sizeof buf, ",format=yuva420p,lut=a=val*%.4f", std::max(0.0, c.xf.opacity));
-                layer += buf;
-            }
-            std::snprintf(buf, sizeof buf, "[l%zu];", i);
-            desc += layer + buf;
-        } else {
-            x = int(std::lround(c.xf.x * opt_.scale));
-            y = int(std::lround(c.xf.y * opt_.scale));
-            if (c.xf.opacity < 0.999)
-                std::snprintf(buf, sizeof buf, "[s%zu]lutrgb=a=val*%.4f[l%zu];", i, std::max(0.0, c.xf.opacity), i);
-            else
-                std::snprintf(buf, sizeof buf, "[s%zu]null[l%zu];", i, i);
-            desc += buf;
+
+        std::string chain = "[s" + std::to_string(i) + "]";
+        std::vector<std::string> parts;
+        // Crop, in source pixels.
+        const CropBox crop = opt_.effects ? clip_crop(c) : CropBox{};
+        int sw = in.w, sh = in.h, crop_x = 0, crop_y = 0;
+        if (crop.any()) {
+            sw = std::max(2, int(in.w * (1 - crop.l - crop.r)) & ~1);
+            sh = std::max(2, int(in.h * (1 - crop.t - crop.b)) & ~1);
+            crop_x = int(in.w * crop.l) & ~1;
+            crop_y = int(in.h * crop.t) & ~1;
+            std::snprintf(buf, sizeof buf, "crop=%d:%d:%d:%d", sw, sh, crop_x, crop_y);
+            parts.push_back(buf);
         }
-        std::snprintf(buf, sizeof buf, "[b%d][l%zu]overlay=x=%d:y=%d:format=yuv420:eof_action=repeat[b%d];", b, i, x, y,
-                      b + 1);
+        Placement pl;
+        if (in.still) {
+            // Stills are drawn at their final size already.
+            pl.w = sw;
+            pl.h = sh;
+            if (c.kind == ClipKind::Image && c.fit) {
+                pl.x = (cw_ - in.w) / 2 + crop_x;
+                pl.y = (ch_ - in.h) / 2 + crop_y;
+            } else {
+                pl.x = int(std::lround(c.xf.x * opt_.scale)) + crop_x;
+                pl.y = int(std::lround(c.xf.y * opt_.scale)) + crop_y;
+            }
+        } else {
+            pl = place_picture(project_, c, sw, sh, sar, opt_.scale, true);
+            std::snprintf(buf, sizeof buf, "scale=%d:%d,setsar=1", pl.w, pl.h);
+            parts.push_back(buf);
+        }
+        std::vector<std::string> fx;
+        if (opt_.effects)
+            for (const auto &e : c.effects) {
+                const std::string f = video_filter(e, opt_.scale, pl.w, pl.h);
+                if (!f.empty())
+                    fx.push_back(f);
+            }
+        const bool is_base = media_base && i == 0;
+        const bool alpha_plane = !in.still && !in.outgoing && project_.needs_alpha(c);
+        const bool rot = rotated(c);
+        std::string joined;
+        for (const auto &p : parts)
+            joined += (joined.empty() ? "" : ",") + p;
+        if (!in.still) {
+            for (const auto &f : fx)
+                joined += (joined.empty() ? "" : ",") + f;
+        }
+        if (joined.empty())
+            joined = "null";
+        const std::string si = std::to_string(i);
+        if (is_base) {
+            std::string tail = joined;
+            if (pl.w != cw_ || pl.h != ch_) {
+                std::snprintf(buf, sizeof buf, ",pad=%d:%d:%d:%d:black", cw_, ch_, pl.x, pl.y);
+                tail += buf;
+            }
+            desc += chain + tail + ",format=yuv420p[b0];";
+            continue;
+        }
+        if (in.still && !fx.empty()) {
+            // Effects on a picture with its own alpha: filter the colour, keep the alpha.
+            std::string f;
+            for (const auto &e : fx)
+                f += (f.empty() ? "" : ",") + e;
+            desc += chain + joined + ",split[e" + si + "][f" + si + "];[e" + si + "]" + f + "[g" + si + "];[f" + si +
+                    "]alphaextract[h" + si + "];[g" + si + "][h" + si + "]alphamerge[c" + si + "];";
+        } else {
+            desc += chain + joined + "[c" + si + "];";
+        }
+        std::string cur = "[c" + si + "]";
+        if (alpha_plane) {
+            in.aw = pl.w;
+            in.ah = pl.h;
+            std::snprintf(buf, sizeof buf, "buffer@al%zu=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d[a%zu];", i, pl.w,
+                          pl.h, int(AV_PIX_FMT_GRAY8), project_.fps_den, project_.fps_num, i);
+            desc += buf;
+            desc += cur + "[a" + si + "]alphamerge[m" + si + "];";
+            cur = "[m" + si + "]";
+        }
+        int x = pl.x, y = pl.y;
+        if (rot) {
+            int rw, rh;
+            rotated_box(pl.w, pl.h, c.xf.rotation, rw, rh);
+            std::snprintf(buf, sizeof buf, "%sformat=%s,rotate=a=%.6f:ow=%d:oh=%d:c=none[r%zu];", cur.c_str(),
+                          in.still ? "bgra" : "yuva420p", c.xf.rotation * M_PI / 180.0, rw, rh, i);
+            desc += buf;
+            cur = "[r" + si + "]";
+            x += (pl.w - rw) / 2;
+            y += (pl.h - rh) / 2;
+        }
+        in.x = x;
+        in.y = y;
+        in.overlay = "overlay@o" + si;
+        std::snprintf(buf, sizeof buf, "[b%d]%s%s=x=%d:y=%d:format=yuv420:eof_action=repeat[b%d];", b, cur.c_str(),
+                      in.overlay.c_str(), x, y, b + 1);
         desc += buf;
+        in.sent_x = x;
+        in.sent_y = y;
         ++b;
     }
-    std::snprintf(buf, sizeof buf, "[b%d]format=%s,buffersink@out", b, av_get_pix_fmt_name(opt_.out_format));
+    if (opt_.out_format == AV_PIX_FMT_RGBA || opt_.out_format == AV_PIX_FMT_BGRA)
+        // Show the picture the way players will: BT.709, the matrix export tags.
+        std::snprintf(buf, sizeof buf, "[b%d]scale=in_color_matrix=bt709:in_range=tv:out_range=pc,format=%s,buffersink@out",
+                      b, av_get_pix_fmt_name(opt_.out_format));
+    else
+        std::snprintf(buf, sizeof buf, "[b%d]format=%s,buffersink@out", b, av_get_pix_fmt_name(opt_.out_format));
     desc += buf;
     g->text = desc;
 
@@ -192,15 +363,19 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
     avfilter_inout_free(&ins);
     avfilter_inout_free(&outs);
     check(ret, "parse graph " + desc);
-    check(avfilter_graph_config(g->graph, nullptr), "configure graph");
+    check(avfilter_graph_config(g->graph, nullptr), "configure graph " + desc);
 
-    for (std::size_t i = 0; i < inputs.size(); ++i) {
+    for (std::size_t i = 0; i < g->inputs.size(); ++i) {
         std::snprintf(buf, sizeof buf, "buffer@in%zu", i);
-        AVFilterContext *ctx = avfilter_graph_get_filter(g->graph, buf);
-        if (!ctx)
+        g->inputs[i].src = avfilter_graph_get_filter(g->graph, buf);
+        if (!g->inputs[i].src)
             throw AvError("lost input " + std::string(buf));
-        g->inputs.push_back(ctx);
-        g->input_clip.push_back(inputs[i].clip);
+        if (g->inputs[i].aw) {
+            std::snprintf(buf, sizeof buf, "buffer@al%zu", i);
+            g->inputs[i].alpha = avfilter_graph_get_filter(g->graph, buf);
+            if (!g->inputs[i].alpha)
+                throw AvError("lost alpha input " + std::string(buf));
+        }
     }
     g->sink = avfilter_graph_get_filter(g->graph, "buffersink@out");
     if (!g->sink)
@@ -209,11 +384,10 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
     return g;
 }
 
-Compositor::Graph *Compositor::graph_for(Micros t, const std::vector<Layer> &layers) {
-    (void)t;
+Compositor::Graph *Compositor::graph_for(const std::vector<Layer> &layers) {
     std::string key = std::to_string(project_.revision());
     for (const auto &l : layers)
-        key += "|" + std::to_string(l.clip->id);
+        key += "|" + std::to_string(l.clip->id) + (l.outgoing ? "o" : "");
     for (auto it = graphs_.begin(); it != graphs_.end(); ++it) {
         if ((*it)->key == key) {
             graphs_.splice(graphs_.begin(), graphs_, it);
@@ -221,66 +395,157 @@ Compositor::Graph *Compositor::graph_for(Micros t, const std::vector<Layer> &lay
         }
     }
     // A new revision makes every cached graph stale.
-    graphs_.remove_if([&](const std::unique_ptr<Graph> &g) {
-        return g->key.compare(0, g->key.find('|'), std::to_string(project_.revision())) != 0;
-    });
+    const std::string rev = std::to_string(project_.revision());
+    graphs_.remove_if([&](const std::unique_ptr<Graph> &g) { return g->key.compare(0, g->key.find('|'), rev) != 0; });
     auto t0 = Clock::now();
-    graphs_.push_front(build(layers, key));
+    std::unique_ptr<Graph> g;
+    try {
+        g = build(layers, key);
+    } catch (const std::exception &e) {
+        // An effect FFmpeg refused: show the picture without effects rather
+        // than nothing.
+        std::fprintf(stderr, "lunduke-video-editor: %s\n", e.what());
+        const bool had = opt_.effects;
+        opt_.effects = false;
+        try {
+            g = build(layers, key);
+        } catch (...) {
+            opt_.effects = had;
+            throw;
+        }
+        opt_.effects = had;
+    }
+    graphs_.push_front(std::move(g));
     times_.build_ms = ms_since(t0);
     while (graphs_.size() > kMaxGraphs)
         graphs_.pop_back();
     return graphs_.front().get();
 }
 
-std::string Compositor::describe(Micros t) {
-    return graph_for(t, project_.layers_at(t))->text;
-}
+std::string Compositor::describe(Micros t) { return graph_for(usable(project_.layers_at(t)))->text; }
 
 FramePtr Compositor::render(Micros t) {
     times_ = RenderTimes{};
-    const auto layers = project_.layers_at(t);
-    Graph *g = graph_for(t, layers);
+    const auto layers = usable(project_.layers_at(t));
+    Graph *g = nullptr;
+    try {
+        g = graph_for(layers);
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "lunduke-video-editor: render: %s\n", e.what());
+        FramePtr out = conform(black_.get(), cw_, ch_, opt_.out_format);
+        out->pts = t;
+        return out;
+    }
 
     auto t0 = Clock::now();
-    std::vector<const AVFrame *> frames(g->inputs.size(), nullptr);
+    std::vector<FramePtr> frames(g->inputs.size());
     for (std::size_t i = 0; i < g->inputs.size(); ++i) {
-        const int id = g->input_clip[i];
-        if (id == 0) {
-            frames[i] = black_.get();
-            continue;
+        LayerInput &in = g->inputs[i];
+        const AVFrame *f = nullptr;
+        if (in.clip == 0) {
+            f = black_.get();
+        } else {
+            const Clip &c = *project_.clip(in.clip);
+            if (in.still) {
+                try {
+                    f = still(c);
+                } catch (...) {
+                    f = nullptr;
+                }
+            } else {
+                try {
+                    f = source(c).frame_at(c.source_time(t));
+                } catch (const std::exception &e) {
+                    std::fprintf(stderr, "lunduke-video-editor: decode %s: %s\n", c.path.c_str(), e.what());
+                }
+            }
+            const LayerState st = project_.layer_state(Layer{nullptr, &c, in.outgoing}, t);
+            // Opacity for this frame.
+            const int a = int(std::lround(st.alpha * 255));
+            if (in.alpha && a != in.alpha_value) {
+                in.alpha_frame = make_frame();
+                in.alpha_frame->width = in.aw;
+                in.alpha_frame->height = in.ah;
+                in.alpha_frame->format = AV_PIX_FMT_GRAY8;
+                check(av_frame_get_buffer(in.alpha_frame.get(), 0), "alpha plane");
+                for (int y = 0; y < in.ah; ++y)
+                    std::memset(in.alpha_frame->data[0] + std::ptrdiff_t(y) * in.alpha_frame->linesize[0], a,
+                                std::size_t(in.aw));
+                in.alpha_value = a;
+            }
+            if (in.still && f && a < 255) {
+                if (a != in.still_alpha || !in.still_scaled) {
+                    in.still_scaled = make_frame();
+                    av_frame_ref(in.still_scaled.get(), f);
+                    av_frame_make_writable(in.still_scaled.get());
+                    for (int y = 0; y < f->height; ++y) {
+                        std::uint8_t *row = in.still_scaled->data[0] + std::ptrdiff_t(y) * in.still_scaled->linesize[0];
+                        for (int x = 0; x < f->width; ++x)
+                            row[4 * x + 3] = std::uint8_t((row[4 * x + 3] * a + 127) / 255);
+                    }
+                    in.still_alpha = a;
+                }
+                f = in.still_scaled.get();
+            }
+            // Text animation moves the overlay.
+            if (!in.overlay.empty()) {
+                const int x = in.x + int(std::lround(st.dx * opt_.scale));
+                const int y = in.y + int(std::lround(st.dy * opt_.scale));
+                if (x != in.sent_x || y != in.sent_y) {
+                    char v[32];
+                    std::snprintf(v, sizeof v, "%d", x);
+                    avfilter_graph_send_command(g->graph, in.overlay.c_str(), "x", v, nullptr, 0, 0);
+                    std::snprintf(v, sizeof v, "%d", y);
+                    avfilter_graph_send_command(g->graph, in.overlay.c_str(), "y", v, nullptr, 0, 0);
+                    in.sent_x = x;
+                    in.sent_y = y;
+                }
+            }
         }
-        const Clip &c = *project_.clip(id);
-        frames[i] = c.kind == ClipKind::Media ? source(c).frame_at(c.source_time(t)) : still(c);
-        if (!frames[i])
-            frames[i] = black_.get();  // unreadable file: never stall the graph
+        if (!f || f->width != in.w || f->height != in.h || f->format != in.fmt) {
+            // Missing frame or a mid-stream size change: give the graph what it was built for.
+            frames[i] = conform(f ? f : black_.get(), in.w, in.h, in.fmt);
+        } else {
+            frames[i] = ref_frame(f);
+        }
     }
     times_.decode_ms = ms_since(t0);
 
     t0 = Clock::now();
-    const std::int64_t pts = g->pts++;
-    for (std::size_t i = 0; i < g->inputs.size(); ++i) {
-        FramePtr f = ref_frame(frames[i]);
-        // A black stand-in for a broken source does not match the input size.
-        if (frames[i] == black_.get() && g->input_clip[i] != 0)
-            throw AvError("source frame missing for clip " + std::to_string(g->input_clip[i]));
-        f->pts = pts;
-        f->pict_type = AV_PICTURE_TYPE_NONE;
-        check(av_buffersrc_add_frame_flags(g->inputs[i], f.get(), 0), "push frame");
-    }
-    FramePtr out = make_frame();
-    int ret = av_buffersink_get_frame(g->sink, out.get());
-    if (ret == AVERROR(EAGAIN)) {
-        // The overlay waits for one more frame on some FFmpeg builds. Feed a
-        // repeat and take the first output.
+    auto push_all = [&](std::int64_t pts) {
         for (std::size_t i = 0; i < g->inputs.size(); ++i) {
-            FramePtr f = ref_frame(frames[i]);
-            f->pts = g->pts;
-            check(av_buffersrc_add_frame_flags(g->inputs[i], f.get(), 0), "push frame");
+            FramePtr f = ref_frame(frames[i].get());
+            f->pts = pts;
+            f->pict_type = AV_PICTURE_TYPE_NONE;
+            check(av_buffersrc_add_frame_flags(g->inputs[i].src, f.get(), AV_BUFFERSRC_FLAG_KEEP_REF), "push frame");
+            if (g->inputs[i].alpha) {
+                FramePtr a = ref_frame(g->inputs[i].alpha_frame.get());
+                a->pts = pts;
+                check(av_buffersrc_add_frame_flags(g->inputs[i].alpha, a.get(), AV_BUFFERSRC_FLAG_KEEP_REF),
+                      "push alpha");
+            }
         }
-        ++g->pts;
+    };
+    FramePtr out = make_frame();
+    int ret;
+    try {
+        push_all(g->pts++);
         ret = av_buffersink_get_frame(g->sink, out.get());
+        for (int tries = 0; ret == AVERROR(EAGAIN) && tries < 3; ++tries) {
+            // Some filters (framesync) wait for one more frame. Feed a repeat
+            // and take the first output.
+            push_all(g->pts++);
+            ret = av_buffersink_get_frame(g->sink, out.get());
+        }
+        check(ret, "pull frame");
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "lunduke-video-editor: render: %s\n", e.what());
+        // Drop the graph so the next frame builds a fresh one.
+        graphs_.remove_if([&](const std::unique_ptr<Graph> &x) { return x.get() == g; });
+        out = conform(black_.get(), cw_, ch_, opt_.out_format);
+        out->pts = t;
+        return out;
     }
-    check(ret, "pull frame");
     // Drain anything extra so the next call starts clean.
     for (FramePtr extra = make_frame(); av_buffersink_get_frame(g->sink, extra.get()) >= 0; av_frame_unref(extra.get())) {
     }
@@ -293,13 +558,18 @@ FramePtr Compositor::render(Micros t) {
 void Compositor::evict(Micros t) {
     for (auto it = sources_.begin(); it != sources_.end();) {
         const Clip *c = project_.clip(it->first);
-        const bool near = c && c->start - opt_.keep_window <= t && t <= c->end() + opt_.keep_window;
+        // A clip that fades out under the next one plays past its end.
+        Micros tail = 0;
+        if (c)
+            if (const Track *tr = project_.track_of(c->id))
+                for (const auto &k : tr->clips)
+                    if (k.transition > 0 && std::llabs(k.start - c->end()) <= project_.frame_time(1))
+                        tail = k.transition;
+        const bool near = c && c->start - opt_.keep_window <= t && t <= c->end() + opt_.keep_window + tail;
         if (near) {
             ++it;
             continue;
         }
-        // A cached graph for another segment may still name this clip; its
-        // input is refilled from a fresh decoder if that segment comes back.
         it = sources_.erase(it);
     }
     for (auto it = stills_.begin(); it != stills_.end();) {

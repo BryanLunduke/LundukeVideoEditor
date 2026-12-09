@@ -34,4 +34,10 @@ SampleFiles sample_files(const std::string &dir);
 //   A2 Music   : music at 35 %
 Project sample_project(const std::string &dir, double length = 30.0);
 
+// A demo project for screenshots and trying the editor: a few generated
+// clips (no copyrighted media), a logo, a title card and music, cut into a
+// short "desk tour" with titles, a crossfade, effects and a J-cut. Writes the
+// media and "<dir>/Desk Tour.lve"; returns the project path.
+std::string make_demo(const std::string &dir, bool verbose);
+
 }  // namespace lve

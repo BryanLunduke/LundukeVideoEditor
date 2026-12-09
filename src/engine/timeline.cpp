@@ -3,9 +3,37 @@
 #include "timeline.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <atomic>
+#include <set>
 
 namespace lve {
+
+namespace {
+
+double effect_param(const Effect &e, const char *key, double def) {
+    auto it = e.params.find(key);
+    return it == e.params.end() ? def : it->second;
+}
+
+double ease(double r) {
+    r = std::clamp(r, 0.0, 1.0);
+    return 1.0 - (1.0 - r) * (1.0 - r) * (1.0 - r);
+}
+
+std::atomic<std::uint64_t> g_revision{0};
+
+}  // namespace
+
+void Project::touch() { revision_ = ++g_revision; }
+
+const Effect *Clip::effect(const std::string &type) const {
+    for (const auto &e : effects)
+        if (e.type == type && e.enabled)
+            return &e;
+    return nullptr;
+}
 
 int Project::add_track(TrackKind kind, const std::string &name) {
     Track t;
@@ -17,6 +45,26 @@ int Project::add_track(TrackKind kind, const std::string &name) {
     return t.id;
 }
 
+bool Project::remove_track(int track_id) {
+    for (auto it = tracks.begin(); it != tracks.end(); ++it) {
+        if (it->id != track_id)
+            continue;
+        if (!it->clips.empty())
+            return false;
+        tracks.erase(it);
+        touch();
+        return true;
+    }
+    return false;
+}
+
+int Project::count_tracks(TrackKind kind) const {
+    int n = 0;
+    for (const auto &t : tracks)
+        n += t.kind == kind;
+    return n;
+}
+
 Track *Project::track(int track_id) {
     for (auto &t : tracks)
         if (t.id == track_id)
@@ -24,11 +72,11 @@ Track *Project::track(int track_id) {
     return nullptr;
 }
 
-const Track *Project::track(int track_id) const {
-    return const_cast<Project *>(this)->track(track_id);
-}
+const Track *Project::track(int track_id) const { return const_cast<Project *>(this)->track(track_id); }
 
 Clip *Project::clip(int clip_id) {
+    if (clip_id <= 0)
+        return nullptr;
     for (auto &t : tracks)
         for (auto &c : t.clips)
             if (c.id == clip_id)
@@ -36,9 +84,7 @@ Clip *Project::clip(int clip_id) {
     return nullptr;
 }
 
-const Clip *Project::clip(int clip_id) const {
-    return const_cast<Project *>(this)->clip(clip_id);
-}
+const Clip *Project::clip(int clip_id) const { return const_cast<Project *>(this)->clip(clip_id); }
 
 Track *Project::track_of(int clip_id) {
     for (auto &t : tracks)
@@ -48,11 +94,20 @@ Track *Project::track_of(int clip_id) {
     return nullptr;
 }
 
+const Track *Project::track_of(int clip_id) const { return const_cast<Project *>(this)->track_of(clip_id); }
+
+bool Project::editable(int clip_id) const {
+    const Track *t = track_of(clip_id);
+    return t && !t->locked;
+}
+
 bool Project::fits(const Track &track, const Clip &clip, int ignore_id, int ignore_id2) const {
     if (clip.start < 0 || clip.duration() <= 0)
         return false;
+    if (clip.kind == ClipKind::Media && (clip.in < 0 || (clip.source_length > 0 && clip.out > clip.source_length)))
+        return false;
     for (const auto &c : track.clips) {
-        if (c.id == ignore_id || c.id == ignore_id2)
+        if (c.id == ignore_id || c.id == ignore_id2 || c.id == clip.id)
             continue;
         if (clip.start < c.end() && c.start < clip.end())
             return false;
@@ -61,13 +116,13 @@ bool Project::fits(const Track &track, const Clip &clip, int ignore_id, int igno
 }
 
 void Project::sort_track(Track &track) {
-    std::sort(track.clips.begin(), track.clips.end(),
-              [](const Clip &a, const Clip &b) { return a.start < b.start; });
+    std::stable_sort(track.clips.begin(), track.clips.end(),
+                     [](const Clip &a, const Clip &b) { return a.start < b.start; });
 }
 
 int Project::add_clip(int track_id, Clip clip) {
     Track *t = track(track_id);
-    if (!t)
+    if (!t || t->locked)
         return 0;
     clip.id = next_id_++;
     if (!fits(*t, clip, 0, 0))
@@ -83,8 +138,16 @@ bool Project::link(int a, int b) {
     Clip *cb = clip(b);
     if (!ca || !cb || a == b)
         return false;
+    if (ca->link && ca->link != b)
+        unlink(a);
+    if (cb->link && cb->link != a)
+        unlink(b);
+    ca = clip(a);
+    cb = clip(b);
     ca->link = b;
     cb->link = a;
+    ca->pair = b;
+    cb->pair = a;
     touch();
     return true;
 }
@@ -99,44 +162,111 @@ void Project::unlink(int clip_id) {
     touch();
 }
 
-bool Project::move(int clip_id, Micros delta) {
+int Project::detach_audio(int clip_id) {
     Clip *c = clip(clip_id);
     if (!c)
+        return 0;
+    const Track *tc = track_of(clip_id);
+    int audio_id = 0;
+    if (tc->kind == TrackKind::Audio)
+        audio_id = clip_id;
+    else
+        audio_id = c->link;
+    Clip *a = clip(audio_id);
+    if (!a)
+        return 0;
+    const Track *ta = track_of(audio_id);
+    if (!ta || ta->kind != TrackKind::Audio || ta->locked)
+        return 0;
+    const Micros start = a->start, dur = a->duration();
+    const int from = ta->id;
+    // A new track if there is room, else the first other audio track with space.
+    int target = 0;
+    if (count_tracks(TrackKind::Audio) < kMaxAudioTracks) {
+        target = add_track(TrackKind::Audio, "A" + std::to_string(count_tracks(TrackKind::Audio) + 1) + " Audio");
+    } else {
+        for (const auto &t : tracks)
+            if (t.kind == TrackKind::Audio && t.id != from && !t.locked && is_free(t.id, start, dur)) {
+                target = t.id;
+                break;
+            }
+    }
+    if (!target)
+        return 0;
+    unlink(audio_id);
+    if (!move_to(audio_id, target, start, false))
+        return 0;
+    touch();
+    return audio_id;
+}
+
+bool Project::move(int clip_id, Micros delta, bool with_link) {
+    const Track *t = track_of(clip_id);
+    if (!t)
         return false;
-    Clip *p = c->link ? clip(c->link) : nullptr;
-    Track *tc = track_of(clip_id);
+    const Clip *c = clip(clip_id);
+    return move_to(clip_id, t->id, c->start + delta, with_link);
+}
+
+bool Project::move_to(int clip_id, int track_id, Micros new_start, bool with_link) {
+    Clip *c = clip(clip_id);
+    Track *from = track_of(clip_id);
+    Track *to = track(track_id);
+    if (!c || !from || !to || from->locked || to->locked)
+        return false;
+    if ((from->kind == TrackKind::Audio) != (to->kind == TrackKind::Audio))
+        return false;
+    const Micros delta = new_start - c->start;
+    Clip *p = with_link && c->link ? clip(c->link) : nullptr;
     Track *tp = p ? track_of(p->id) : nullptr;
+    if (p && tp->locked)
+        return false;
 
     Clip moved = *c;
-    moved.start += delta;
-    if (!fits(*tc, moved, c->id, p ? p->id : 0))
+    moved.start = new_start;
+    if (!fits(*to, moved, c->id, p ? p->id : 0))
         return false;
     if (p) {
         Clip pm = *p;
         pm.start += delta;
         if (!fits(*tp, pm, c->id, p->id))
             return false;
+        // The partner may be on the target track (it cannot be, kinds differ,
+        // but stay safe).
+        if (tp == to && pm.start < moved.end() && moved.start < pm.end())
+            return false;
         p->start += delta;
         sort_track(*tp);
     }
-    // sort_track may have moved c if tp == tc, so look it up again.
-    clip(clip_id)->start += delta;
-    sort_track(*tc);
+    // Remove from the old track, insert into the new one.
+    for (auto it = from->clips.begin(); it != from->clips.end(); ++it) {
+        if (it->id == clip_id) {
+            from->clips.erase(it);
+            break;
+        }
+    }
+    to->clips.push_back(moved);
+    sort_track(*to);
+    if (from != to || delta != 0) {
+        // A moved clip no longer joins its old neighbours.
+    }
     touch();
     return true;
 }
 
-bool Project::trim_in(int clip_id, Micros new_in) {
+bool Project::trim_in(int clip_id, Micros new_in, bool with_link) {
     Clip *c = clip(clip_id);
-    if (!c)
+    if (!c || !editable(clip_id))
         return false;
     const Micros delta = new_in - c->in;
-    Clip *p = c->link ? clip(c->link) : nullptr;
+    Clip *p = with_link && c->link ? clip(c->link) : nullptr;
+    if (p && !editable(p->id))
+        return false;
     auto check = [&](Clip *x) {
         Clip t = *x;
         t.in += delta;
         t.start += delta;
-        return t.in >= 0 && t.in < t.out && fits(*track_of(x->id), t, x->id, 0);
+        return t.in < t.out && fits(*track_of(x->id), t, x->id, 0);
     };
     if (!check(c) || (p && !check(p)))
         return false;
@@ -145,34 +275,83 @@ bool Project::trim_in(int clip_id, Micros new_in) {
             continue;
         x->in += delta;
         x->start += delta;
+        x->transition = std::min(x->transition, x->duration());
     }
     touch();
     return true;
 }
 
-bool Project::trim_out(int clip_id, Micros new_out) {
+bool Project::trim_out(int clip_id, Micros new_out, bool with_link, bool ripple) {
     Clip *c = clip(clip_id);
-    if (!c)
+    if (!c || !editable(clip_id))
         return false;
     const Micros delta = new_out - c->out;
-    Clip *p = c->link ? clip(c->link) : nullptr;
-    auto check = [&](Clip *x) {
-        Clip t = *x;
-        t.out += delta;
-        return t.in < t.out && fits(*track_of(x->id), t, x->id, 0);
-    };
-    if (!check(c) || (p && !check(p)))
+    if (delta == 0)
+        return true;
+    if (!ripple) {
+        Clip *p = with_link && c->link ? clip(c->link) : nullptr;
+        if (p && !editable(p->id))
+            return false;
+        auto check = [&](Clip *x) {
+            Clip t = *x;
+            t.out += delta;
+            return t.in < t.out && fits(*track_of(x->id), t, x->id, 0);
+        };
+        if (!check(c) || (p && !check(p)))
+            return false;
+        for (Clip *x : {c, p})
+            if (x)
+                x->out += delta;
+        touch();
+        return true;
+    }
+    // Ripple: work on a copy and keep it only if it is valid.
+    Project tmp = *this;
+    Clip *tc = tmp.clip(clip_id);
+    const Micros old_end = tc->end();
+    std::set<int> trimmed = {clip_id};
+    if (with_link && tc->link)
+        trimmed.insert(tc->link);
+    std::set<int> track_ids;
+    for (int id : trimmed) {
+        if (!tmp.editable(id))
+            return false;
+        track_ids.insert(tmp.track_of(id)->id);
+        Clip *x = tmp.clip(id);
+        x->out += delta;
+        if (x->duration() <= 0 || (x->kind == ClipKind::Media && x->source_length > 0 && x->out > x->source_length))
+            return false;
+    }
+    std::set<int> shift;
+    for (int tid : track_ids)
+        for (const auto &k : tmp.track(tid)->clips)
+            if (!trimmed.count(k.id) && k.start >= old_end)
+                shift.insert(k.id);
+    for (int id : std::set<int>(shift)) {
+        const Clip *k = tmp.clip(id);
+        if (k->link && !trimmed.count(k->link))
+            shift.insert(k->link);
+    }
+    for (int id : shift) {
+        if (!tmp.editable(id))
+            return false;
+        tmp.clip(id)->start += delta;
+    }
+    for (auto &t : tmp.tracks)
+        tmp.sort_track(t);
+    if (!tmp.validate().empty())
         return false;
-    for (Clip *x : {c, p})
-        if (x)
-            x->out += delta;
-    touch();
+    tmp.touch();
+    *this = std::move(tmp);
     return true;
 }
 
-int Project::split(int clip_id, Micros t) {
+int Project::split(int clip_id, Micros t, bool with_link) {
     Clip *c = clip(clip_id);
-    if (!c || !c->covers(t) || t == c->start)
+    if (!c || !c->covers(t) || t == c->start || !editable(clip_id))
+        return 0;
+    const int partner = with_link ? c->link : 0;
+    if (partner && !editable(partner))
         return 0;
     auto split_one = [&](int id) -> int {
         Clip *x = clip(id);
@@ -183,23 +362,260 @@ int Project::split(int clip_id, Micros t) {
         right.in = x->source_time(t);
         right.start = t;
         right.link = 0;
+        right.pair = 0;
+        right.transition = 0;
+        // A fade in stays on the left half, a fade out on the right half.
+        for (auto &e : right.effects)
+            if (e.type == "fade" || e.type == "afade")
+                e.params["in"] = 0;
+        for (auto &e : x->effects)
+            if (e.type == "fade" || e.type == "afade")
+                e.params["out"] = 0;
+        right.text.anim_in = TextAnim::None;
+        x->text.anim_out = TextAnim::None;
         x->out = x->source_time(t);
         Track *tr = track_of(id);
         tr->clips.push_back(right);
         sort_track(*tr);
         return right.id;
     };
-    const int partner = c->link;
+    if (!with_link && c->link)
+        unlink(clip_id);
     const int right = split_one(clip_id);
     if (partner) {
         const int right_partner = split_one(partner);
         if (right && right_partner) {
             clip(right)->link = right_partner;
             clip(right_partner)->link = right;
+            clip(right)->pair = right_partner;
+            clip(right_partner)->pair = right;
         }
     }
     touch();
     return right;
+}
+
+int Project::split_all(Micros t) {
+    std::vector<int> ids;
+    for (const auto &tr : tracks) {
+        if (tr.locked)
+            continue;
+        for (const auto &c : tr.clips)
+            if (c.covers(t) && c.start != t)
+                ids.push_back(c.id);
+    }
+    int n = 0;
+    for (int id : ids) {
+        const Clip *c = clip(id);
+        if (!c || !c->covers(t) || c->start == t)
+            continue;  // already split with its partner
+        const bool with_link = c->link && editable(c->link);
+        n += split(id, t, with_link) != 0;
+    }
+    return n;
+}
+
+bool Project::remove(int clip_id, bool with_link, bool ripple, bool *rippled) {
+    if (rippled)
+        *rippled = false;
+    Clip *c = clip(clip_id);
+    if (!c || !editable(clip_id))
+        return false;
+    std::set<int> ids = {clip_id};
+    if (with_link && c->link && editable(c->link))
+        ids.insert(c->link);
+    const Micros cut_start = c->start, cut_end = c->end();
+
+    auto erase = [](Project &p, const std::set<int> &rm) {
+        for (int id : rm) {
+            const Clip *x = p.clip(id);
+            if (x && x->link && !rm.count(x->link))
+                p.unlink(id);
+        }
+        for (auto &t : p.tracks)
+            t.clips.erase(std::remove_if(t.clips.begin(), t.clips.end(), [&](const Clip &k) { return rm.count(k.id) > 0; }),
+                          t.clips.end());
+        for (auto &t : p.tracks)
+            for (auto &k : t.clips)
+                if (k.transition > 0 && !p.previous_adjacent(k.id))
+                    k.transition = 0;
+        p.touch();
+    };
+
+    if (ripple) {
+        Project tmp = *this;
+        std::set<int> track_ids;
+        for (int id : ids)
+            track_ids.insert(tmp.track_of(id)->id);
+        erase(tmp, ids);
+        const Micros d = cut_end - cut_start;
+        std::set<int> shift;
+        for (int tid : track_ids)
+            for (const auto &k : tmp.track(tid)->clips)
+                if (k.start >= cut_end)
+                    shift.insert(k.id);
+        for (int id : std::set<int>(shift)) {
+            const Clip *k = tmp.clip(id);
+            if (k->link)
+                shift.insert(k->link);
+        }
+        bool ok = true;
+        for (int id : shift) {
+            if (!tmp.editable(id)) {
+                ok = false;
+                break;
+            }
+            tmp.clip(id)->start -= d;
+        }
+        if (ok) {
+            for (auto &t : tmp.tracks)
+                tmp.sort_track(t);
+            // Markers after the cut move with the picture.
+            for (auto &m : tmp.markers)
+                if (m.time >= cut_end)
+                    m.time -= d;
+            if (tmp.validate().empty()) {
+                *this = std::move(tmp);
+                if (rippled)
+                    *rippled = true;
+                return true;
+            }
+        }
+        // Something on a linked track is in the way: fall back to a plain delete.
+    }
+    erase(*this, ids);
+    return true;
+}
+
+const Clip *Project::previous_adjacent(int clip_id) const {
+    const Track *t = track_of(clip_id);
+    const Clip *c = clip(clip_id);
+    if (!t || !c)
+        return nullptr;
+    const Micros tol = frame_time(1);
+    const Clip *best = nullptr;
+    for (const auto &k : t->clips) {
+        if (k.id == c->id)
+            break;
+        best = &k;
+    }
+    if (best && std::llabs(best->end() - c->start) <= tol)
+        return best;
+    return nullptr;
+}
+
+Micros Project::set_transition(int clip_id, Micros length) {
+    Clip *c = clip(clip_id);
+    if (!c || !editable(clip_id))
+        return -1;
+    const Clip *prev = previous_adjacent(clip_id);
+    if (!prev && length > 0)
+        return -1;
+    Micros len = std::max<Micros>(0, length);
+    if (prev)
+        len = std::min({len, prev->duration(), c->duration()});
+    c->transition = len;
+    if (c->link) {
+        if (Clip *p = clip(c->link)) {
+            const Clip *pp = previous_adjacent(p->id);
+            p->transition = pp ? std::min({len, pp->duration(), p->duration()}) : 0;
+        }
+    }
+    touch();
+    return len;
+}
+
+bool Project::is_free(int track_id, Micros start, Micros dur, int ignore_id) const {
+    const Track *t = track(track_id);
+    if (!t || start < 0 || dur <= 0)
+        return false;
+    for (const auto &c : t->clips) {
+        if (c.id == ignore_id)
+            continue;
+        if (start < c.end() && c.start < start + dur)
+            return false;
+    }
+    return true;
+}
+
+std::vector<Micros> Project::snap_points(const std::vector<int> &exclude) const {
+    std::vector<Micros> pts = {0};
+    for (const auto &t : tracks)
+        for (const auto &c : t.clips) {
+            if (std::find(exclude.begin(), exclude.end(), c.id) != exclude.end())
+                continue;
+            pts.push_back(c.start);
+            pts.push_back(c.end());
+        }
+    for (const auto &m : markers)
+        pts.push_back(m.time);
+    if (in_point >= 0)
+        pts.push_back(in_point);
+    if (out_point >= 0)
+        pts.push_back(out_point);
+    std::sort(pts.begin(), pts.end());
+    pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
+    return pts;
+}
+
+void Project::add_marker(Micros t, const std::string &name) {
+    for (const auto &m : markers)
+        if (m.time == t)
+            return;
+    markers.push_back({t, name});
+    std::sort(markers.begin(), markers.end(), [](const Marker &a, const Marker &b) { return a.time < b.time; });
+    touch();
+}
+
+bool Project::remove_marker_near(Micros t, Micros tolerance) {
+    for (auto it = markers.begin(); it != markers.end(); ++it) {
+        if (std::llabs(it->time - t) <= tolerance) {
+            markers.erase(it);
+            touch();
+            return true;
+        }
+    }
+    return false;
+}
+
+const MediaItem *Project::media_item(const std::string &path) const {
+    for (const auto &m : media)
+        if (m.path == path)
+            return &m;
+    return nullptr;
+}
+
+void Project::add_media(const MediaItem &item) {
+    for (auto &m : media) {
+        if (m.path == item.path) {
+            m = item;
+            touch();
+            return;
+        }
+    }
+    media.push_back(item);
+    touch();
+}
+
+bool Project::media_used(const std::string &path) const {
+    for (const auto &t : tracks)
+        for (const auto &c : t.clips)
+            if (c.path == path)
+                return true;
+    return false;
+}
+
+bool Project::remove_media(const std::string &path) {
+    if (media_used(path))
+        return false;
+    for (auto it = media.begin(); it != media.end(); ++it) {
+        if (it->path == path) {
+            media.erase(it);
+            touch();
+            return true;
+        }
+    }
+    return false;
 }
 
 Micros Project::duration() const {
@@ -213,26 +629,138 @@ Micros Project::duration() const {
 std::vector<Layer> Project::layers_at(Micros t) const {
     std::vector<Layer> out;
     for (const auto &tr : tracks) {
-        if (tr.kind == TrackKind::Audio || tr.hidden)
+        if (!tr.picture() || tr.hidden)
             continue;
         for (const auto &c : tr.clips) {
-            if (c.covers(t)) {
-                out.push_back({&tr, &c});
-                break;
+            if (!c.covers(t))
+                continue;
+            if (c.transition > 0 && t < c.start + c.transition) {
+                if (const Clip *prev = previous_adjacent(c.id))
+                    out.push_back({&tr, prev, true});
             }
+            out.push_back({&tr, &c, false});
+            break;
         }
     }
     return out;
 }
 
-std::string Project::layer_key(Micros t) const {
-    std::string key = std::to_string(revision_);
-    char buf[64];
-    for (const auto &l : layers_at(t)) {
-        std::snprintf(buf, sizeof buf, "|%d", l.clip->id);
-        key += buf;
+LayerState Project::layer_state(const Layer &layer, Micros t) const {
+    LayerState s;
+    const Clip &c = *layer.clip;
+    s.alpha = std::clamp(c.xf.opacity, 0.0, 1.0);
+    if (layer.outgoing)
+        return s;
+    const double since = double(t - c.start) / kSecond;
+    const double until = double(c.end() - t) / kSecond;
+    if (const Effect *f = c.effect("fade")) {
+        const double fin = effect_param(*f, "in", 1.0);
+        const double fout = effect_param(*f, "out", 1.0);
+        if (fin > 0 && since < fin)
+            s.alpha *= std::clamp(since / fin, 0.0, 1.0);
+        if (fout > 0 && until < fout)
+            s.alpha *= std::clamp(until / fout, 0.0, 1.0);
     }
-    return key;
+    if (c.transition > 0 && t - c.start < c.transition && previous_adjacent(c.id))
+        s.alpha *= std::clamp(double(t - c.start) / double(c.transition), 0.0, 1.0);
+    if (c.kind == ClipKind::Text) {
+        const double anim = std::min(0.5, double(c.duration()) / kSecond / 3.0);
+        if (anim > 0) {
+            if (c.text.anim_in != TextAnim::None && since < anim) {
+                const double r = since / anim;
+                s.alpha *= std::clamp(r, 0.0, 1.0);
+                if (c.text.anim_in == TextAnim::SlideUp)
+                    s.dy += (1.0 - ease(r)) * 40.0;
+            }
+            if (c.text.anim_out != TextAnim::None && until < anim) {
+                const double r = until / anim;
+                s.alpha *= std::clamp(r, 0.0, 1.0);
+                if (c.text.anim_out == TextAnim::SlideUp)
+                    s.dy -= (1.0 - ease(r)) * 40.0;
+            }
+        }
+    }
+    s.alpha = std::clamp(s.alpha, 0.0, 1.0);
+    return s;
+}
+
+bool Project::needs_alpha(const Clip &c) const {
+    if (c.xf.opacity < 0.999 || c.transition > 0)
+        return true;
+    if (const Effect *f = c.effect("fade"))
+        if (effect_param(*f, "in", 1.0) > 0 || effect_param(*f, "out", 1.0) > 0)
+            return true;
+    if (c.kind == ClipKind::Text && (c.text.anim_in != TextAnim::None || c.text.anim_out != TextAnim::None))
+        return true;
+    return false;
+}
+
+bool Project::audible(const Track &track) const {
+    if (track.muted)
+        return false;
+    bool any_solo = false;
+    for (const auto &t : tracks)
+        any_solo |= t.kind == TrackKind::Audio && t.solo;
+    return !any_solo || track.solo;
+}
+
+std::string Project::validate() const {
+    std::set<int> ids;
+    char buf[160];
+    for (const auto &t : tracks) {
+        if (!ids.insert(t.id).second)
+            return "duplicate track id " + std::to_string(t.id);
+        for (std::size_t i = 0; i < t.clips.size(); ++i) {
+            const Clip &c = t.clips[i];
+            if (!ids.insert(c.id).second)
+                return "duplicate clip id " + std::to_string(c.id);
+            if (c.duration() <= 0 || c.start < 0) {
+                std::snprintf(buf, sizeof buf, "clip %d has a bad range", c.id);
+                return buf;
+            }
+            if (i > 0 && t.clips[i - 1].end() > c.start) {
+                std::snprintf(buf, sizeof buf, "clips %d and %d overlap on track %d", t.clips[i - 1].id, c.id, t.id);
+                return buf;
+            }
+            if (c.id >= next_id_)
+                return "clip id beyond next id";
+        }
+    }
+    for (const auto &t : tracks)
+        for (const auto &c : t.clips) {
+            if (!c.link)
+                continue;
+            const Clip *p = clip(c.link);
+            if (!p || p->link != c.id) {
+                std::snprintf(buf, sizeof buf, "clip %d has a broken link to %d", c.id, c.link);
+                return buf;
+            }
+        }
+    return {};
+}
+
+std::string format_time(Micros t, double fps) {
+    if (t < 0)
+        t = 0;
+    const long long total_frames = (long long)std::floor(double(t) / kSecond * fps + 1e-6);
+    const int ifps = std::max(1, int(std::lround(fps)));
+    const long long secs = total_frames / ifps;
+    const int frames = int(total_frames % ifps);
+    char buf[48];
+    std::snprintf(buf, sizeof buf, "%lld:%02lld.%02d", secs / 60, secs % 60, frames);
+    return buf;
+}
+
+std::string format_timecode(Micros t, double fps) {
+    if (t < 0)
+        t = 0;
+    const long long total_frames = (long long)std::floor(double(t) / kSecond * fps + 1e-6);
+    const int ifps = std::max(1, int(std::lround(fps)));
+    const long long secs = total_frames / ifps;
+    const int frames = int(total_frames % ifps);
+    char buf[48];
+    std::snprintf(buf, sizeof buf, "%02lld:%02lld:%02lld:%02d", secs / 3600, (secs / 60) % 60, secs % 60, frames);
+    return buf;
 }
 
 }  // namespace lve

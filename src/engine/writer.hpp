@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// An MP4 (or M4A) writer: one H.264 video stream and/or one AAC audio stream.
+// A media file writer: one video stream and/or one audio stream. The
+// container comes from the file name (.mp4, .mkv, .webm, .mp3, .flac,
+// .opus, .wav); the codecs are chosen by name.
 
 #include "av.hpp"
 
@@ -15,10 +17,15 @@ struct WriterOptions {
     AVRational fps{30, 1};
     bool video = true;
     bool audio = true;
+    std::string video_codec = "libx264";  // libx264, libvpx-vp9, libsvtav1, libaom-av1
+    std::string audio_codec = "aac";      // aac, libopus, flac, libmp3lame, pcm_s16le
+    // x264 preset name; for the others "veryfast"/"medium"/"slow" map to
+    // their own speed settings.
     std::string x264_preset = "veryfast";
     int crf = 20;
-    int gop = 60;             // 1 = all-intra (proxies)
+    int gop = 60;  // 1 = all-intra (proxies)
     int audio_bitrate = 192000;
+    int threads = 0;  // 0 = automatic
 };
 
 class Writer {
@@ -30,10 +37,16 @@ public:
 
     // pts in 1/fps units. Frame must be yuv420p at the writer size.
     void video(AVFrame *frame);
-    // fltp stereo 48 kHz, audio_frame_size() samples, pts in samples.
+    // Stereo 48 kHz in audio_format(), audio_frame_size() samples, pts in samples.
     void audio(AVFrame *frame);
-    int audio_frame_size() const { return aenc_ ? aenc_->frame_size : 1024; }
+    int audio_frame_size() const;
+    AVSampleFormat audio_format() const { return aenc_ ? aenc_->sample_fmt : AV_SAMPLE_FMT_FLTP; }
+    bool has_video() const { return venc_ != nullptr; }
+    bool has_audio() const { return aenc_ != nullptr; }
     void finish();
+
+    // Is this encoder in the FFmpeg we run on?
+    static bool encoder_available(const std::string &name);
 
 private:
     void drain(AVCodecContext *enc, AVStream *st);
@@ -45,6 +58,7 @@ private:
     AVStream *ast_ = nullptr;
     AVPacket *pkt_ = nullptr;
     bool finished_ = false;
+    bool header_ = false;
 };
 
 }  // namespace lve

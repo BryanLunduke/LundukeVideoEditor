@@ -3,6 +3,8 @@
 #include "media.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstring>
 
 namespace lve {
@@ -118,6 +120,9 @@ void VideoSource::seek(Micros t) {
 }
 
 const AVFrame *VideoSource::frame_at(Micros t) {
+    // Timeline and stream times are both rounded to microseconds; a frame
+    // due within a millisecond of t is the one on screen.
+    t += 1000;
     // Already showing it.
     if (cur_ && t >= cur_pts_ && (!next_ || t < next_pts_))
         return cur_.get();
@@ -232,8 +237,9 @@ bool AudioSource::decode_more() {
     }
 }
 
-void AudioSource::read(Micros t, int n, float *out) {
-    const std::int64_t want = av_rescale(t, kRate, kSecond);
+void AudioSource::read(Micros t, int n, float *out) { read_samples(av_rescale(t, kRate, kSecond), n, out); }
+
+void AudioSource::read_samples(std::int64_t want, int n, float *out) {
     const std::int64_t have_end = fifo_start_ + std::int64_t(fifo_.size() / 2);
     if (!positioned_ || want < fifo_start_ || want > have_end + kRate)
         seek(want);
@@ -258,6 +264,217 @@ void AudioSource::read(Micros t, int n, float *out) {
     const std::int64_t avail = std::int64_t(fifo_.size() / 2);
     const std::int64_t count = std::max<std::int64_t>(0, std::min<std::int64_t>(n - lead, avail));
     std::memcpy(out + lead * 2, fifo_.data(), sizeof(float) * std::size_t(count) * 2);
+}
+
+}  // namespace lve
+
+// ---------------------------------------------------------------- probe
+
+namespace lve {
+
+namespace {
+
+std::string codec_label(AVCodecID id) {
+    switch (id) {
+    case AV_CODEC_ID_H264:
+        return "H.264";
+    case AV_CODEC_ID_HEVC:
+        return "H.265";
+    case AV_CODEC_ID_AV1:
+        return "AV1";
+    case AV_CODEC_ID_VP9:
+        return "VP9";
+    case AV_CODEC_ID_VP8:
+        return "VP8";
+    case AV_CODEC_ID_MPEG4:
+        return "MPEG-4";
+    case AV_CODEC_ID_PRORES:
+        return "ProRes";
+    case AV_CODEC_ID_AAC:
+        return "AAC";
+    case AV_CODEC_ID_OPUS:
+        return "Opus";
+    case AV_CODEC_ID_MP3:
+        return "MP3";
+    case AV_CODEC_ID_FLAC:
+        return "FLAC";
+    case AV_CODEC_ID_VORBIS:
+        return "Vorbis";
+    case AV_CODEC_ID_PNG:
+        return "PNG";
+    case AV_CODEC_ID_MJPEG:
+        return "JPEG";
+    case AV_CODEC_ID_WEBP:
+        return "WebP";
+    default:
+        break;
+    }
+    const AVCodecDescriptor *d = avcodec_descriptor_get(id);
+    if (!d)
+        return "?";
+    std::string n = d->name;
+    if (n.rfind("pcm_", 0) == 0)
+        return "PCM";
+    for (auto &ch : n)
+        ch = char(std::toupper(static_cast<unsigned char>(ch)));
+    return n;
+}
+
+bool is_image_codec(AVCodecID id) {
+    switch (id) {
+    case AV_CODEC_ID_PNG:
+    case AV_CODEC_ID_MJPEG:
+    case AV_CODEC_ID_WEBP:
+    case AV_CODEC_ID_BMP:
+    case AV_CODEC_ID_TIFF:
+    case AV_CODEC_ID_GIF:
+    case AV_CODEC_ID_TARGA:
+    case AV_CODEC_ID_PPM:
+    case AV_CODEC_ID_PGM:
+        return true;
+    default:
+        return false;
+    }
+}
+
+std::string base_name(const std::string &path) {
+    const auto slash = path.rfind('/');
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+}  // namespace
+
+bool probe_media(const std::string &path, MediaItem &out, std::string *error) {
+    AVFormatContext *fmt = nullptr;
+    int ret = avformat_open_input(&fmt, path.c_str(), nullptr, nullptr);
+    if (ret < 0) {
+        if (error)
+            *error = av_error(ret);
+        return false;
+    }
+    ret = avformat_find_stream_info(fmt, nullptr);
+    if (ret < 0) {
+        avformat_close_input(&fmt);
+        if (error)
+            *error = av_error(ret);
+        return false;
+    }
+    MediaItem m;
+    m.path = path;
+    m.name = base_name(path);
+    const int vs = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    const int as = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+    std::string codecs;
+    if (vs >= 0) {
+        const AVStream *st = fmt->streams[vs];
+        const bool cover = st->disposition & AV_DISPOSITION_ATTACHED_PIC;
+        const std::string iname = fmt->iformat->name ? fmt->iformat->name : "";
+        const bool image = !cover && (iname.find("_pipe") != std::string::npos || iname == "image2" ||
+                                      (is_image_codec(st->codecpar->codec_id) && st->nb_frames <= 1 && as < 0));
+        if (!cover) {
+            m.has_video = true;
+            m.width = st->codecpar->width;
+            m.height = st->codecpar->height;
+            AVRational fr = st->avg_frame_rate.num > 0 ? st->avg_frame_rate : st->r_frame_rate;
+            m.fps = fr.num > 0 && fr.den > 0 ? av_q2d(fr) : 0;
+            codecs = codec_label(st->codecpar->codec_id);
+            if (image)
+                m.type = MediaType::Image;
+        }
+    }
+    if (as >= 0 && m.type != MediaType::Image) {
+        m.has_audio = true;
+        codecs += (codecs.empty() ? "" : " + ") + codec_label(fmt->streams[as]->codecpar->codec_id);
+    }
+    m.codecs = codecs;
+    if (m.type != MediaType::Image) {
+        if (!m.has_video && m.has_audio)
+            m.type = MediaType::Audio;
+        m.duration = fmt->duration > 0 ? fmt->duration : 0;
+        if (m.duration <= 0 && vs >= 0) {
+            const AVStream *st = fmt->streams[vs];
+            if (st->duration > 0)
+                m.duration = av_rescale_q(st->duration, st->time_base, AVRational{1, 1000000});
+        }
+    }
+    avformat_close_input(&fmt);
+    if (!m.has_video && !m.has_audio) {
+        if (error)
+            *error = "no picture or sound in this file";
+        return false;
+    }
+    if (m.type != MediaType::Image && m.duration <= 0) {
+        if (error)
+            *error = "the file has no length (still being written?)";
+        return false;
+    }
+    out = m;
+    return true;
+}
+
+FramePtr load_image(const std::string &path, double scale, int tw, int th) {
+    AVFormatContext *fmt = nullptr;
+    check(avformat_open_input(&fmt, path.c_str(), nullptr, nullptr), "open image " + path);
+    struct Closer {
+        AVFormatContext **f;
+        ~Closer() { avformat_close_input(f); }
+    } closer{&fmt};
+    check(avformat_find_stream_info(fmt, nullptr), "probe image");
+    const int s = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (s < 0)
+        throw AvError("no picture in " + path);
+    AVCodecContext *dec = open_decoder(fmt->streams[s], 1);
+    struct DecFree {
+        AVCodecContext **d;
+        ~DecFree() { avcodec_free_context(d); }
+    } dfree{&dec};
+    AVPacket *pkt = av_packet_alloc();
+    FramePtr f = make_frame();
+    bool got = false;
+    while (!got && av_read_frame(fmt, pkt) >= 0) {
+        if (pkt->stream_index == s && avcodec_send_packet(dec, pkt) >= 0)
+            got = avcodec_receive_frame(dec, f.get()) == 0;
+        av_packet_unref(pkt);
+    }
+    if (!got) {
+        avcodec_send_packet(dec, nullptr);
+        got = avcodec_receive_frame(dec, f.get()) == 0;
+    }
+    av_packet_free(&pkt);
+    if (!got)
+        throw AvError("cannot decode image " + path);
+    int w = tw > 0 ? tw : std::max(1, int(std::lround(f->width * scale)));
+    int h = th > 0 ? th : std::max(1, int(std::lround(f->height * scale)));
+    w = std::min(w, 8192);
+    h = std::min(h, 8192);
+    FramePtr out = make_frame();
+    out->width = w;
+    out->height = h;
+    out->format = AV_PIX_FMT_BGRA;
+    check(av_frame_get_buffer(out.get(), 0), "image frame");
+    const int flags = (w < f->width ? SWS_AREA : SWS_BICUBIC) | SWS_ACCURATE_RND;
+    SwsContext *sws = sws_getContext(f->width, f->height, AVPixelFormat(f->format), w, h, AV_PIX_FMT_BGRA, flags,
+                                     nullptr, nullptr, nullptr);
+    if (!sws)
+        throw AvError("cannot convert image " + path);
+    sws_scale(sws, f->data, f->linesize, 0, f->height, out->data, out->linesize);
+    sws_freeContext(sws);
+    // Formats without alpha come out of swscale opaque already.
+    return out;
+}
+
+bool image_size(const std::string &path, int &w, int &h) {
+    AVFormatContext *fmt = nullptr;
+    if (avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0)
+        return false;
+    bool ok = avformat_find_stream_info(fmt, nullptr) >= 0;
+    const int s = ok ? av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0) : -1;
+    if (s >= 0) {
+        w = fmt->streams[s]->codecpar->width;
+        h = fmt->streams[s]->codecpar->height;
+    }
+    avformat_close_input(&fmt);
+    return s >= 0 && w > 0 && h > 0;
 }
 
 }  // namespace lve

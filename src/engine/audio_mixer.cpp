@@ -2,28 +2,93 @@
 
 #include "audio_mixer.hpp"
 
+#include "effects.hpp"
+
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
 namespace lve {
 
 namespace {
+
 constexpr int kBlock = 1024;
+
+std::int64_t samples(Micros t) { return av_rescale(t, AudioMixer::kRate, kSecond); }
+
+void shelf(double f0, double gain_db, bool high, double &b0, double &b1, double &b2, double &a1, double &a2) {
+    const double A = std::pow(10.0, gain_db / 40.0);
+    const double w0 = 2 * M_PI * f0 / AudioMixer::kRate;
+    const double cs = std::cos(w0), sn = std::sin(w0);
+    const double alpha = sn / 2 * std::sqrt(2.0);  // S = 1
+    const double sa = 2 * std::sqrt(A) * alpha;
+    double a0;
+    if (!high) {
+        b0 = A * ((A + 1) - (A - 1) * cs + sa);
+        b1 = 2 * A * ((A - 1) - (A + 1) * cs);
+        b2 = A * ((A + 1) - (A - 1) * cs - sa);
+        a0 = (A + 1) + (A - 1) * cs + sa;
+        a1 = -2 * ((A - 1) + (A + 1) * cs);
+        a2 = (A + 1) + (A - 1) * cs - sa;
+    } else {
+        b0 = A * ((A + 1) + (A - 1) * cs + sa);
+        b1 = -2 * A * ((A - 1) + (A + 1) * cs);
+        b2 = A * ((A + 1) + (A - 1) * cs - sa);
+        a0 = (A + 1) - (A - 1) * cs + sa;
+        a1 = 2 * ((A - 1) - (A + 1) * cs);
+        a2 = (A + 1) - (A - 1) * cs - sa;
+    }
+    b0 /= a0;
+    b1 /= a0;
+    b2 /= a0;
+    a1 /= a0;
+    a2 /= a0;
 }
 
-AudioMixer::AudioMixer(const Project &project, AVSampleFormat out_format, int frame_size)
-    : project_(project), out_format_(out_format), frame_size_(frame_size) {
+void peaking(double f0, double gain_db, double q, double &b0, double &b1, double &b2, double &a1, double &a2) {
+    const double A = std::pow(10.0, gain_db / 40.0);
+    const double w0 = 2 * M_PI * f0 / AudioMixer::kRate;
+    const double alpha = std::sin(w0) / (2 * q);
+    const double a0 = 1 + alpha / A;
+    b0 = (1 + alpha * A) / a0;
+    b1 = -2 * std::cos(w0) / a0;
+    b2 = (1 - alpha * A) / a0;
+    a1 = b1;
+    a2 = (1 - alpha / A) / a0;
+}
+
+}  // namespace
+
+float AudioMixer::Biquad::run(float x, int ch) {
+    const double y = b0 * x + z1[ch];
+    z1[ch] = b1 * x - a1 * y + z2[ch];
+    z2[ch] = b2 * x - a2 * y;
+    return float(y);
+}
+
+AudioMixer::AudioMixer(const Project &project, AVSampleFormat out_format, int frame_size, const std::string &post)
+    : project_(project), out_format_(out_format), frame_size_(frame_size), post_(post) {
+    peaks_[0] = peaks_[1] = 0.f;
     build();
 }
 
 AudioMixer::~AudioMixer() { avfilter_graph_free(&graph_); }
+
+std::string AudioMixer::track_signature() const {
+    std::string s;
+    for (const auto &t : project_.tracks)
+        if (t.kind == TrackKind::Audio)
+            s += std::to_string(t.id) + ",";
+    return s;
+}
 
 void AudioMixer::build() {
     avfilter_graph_free(&graph_);
     inputs_.clear();
     input_track_.clear();
     graph_ = avfilter_graph_alloc();
+    signature_ = track_signature();
 
     std::vector<const Track *> tracks;
     for (const auto &t : project_.tracks)
@@ -32,28 +97,25 @@ void AudioMixer::build() {
 
     std::string desc;
     char buf[256];
-    for (std::size_t i = 0; i < tracks.size(); ++i) {
-        const double v = tracks[i]->muted ? 0.0 : tracks[i]->volume;
+    const std::size_t n = std::max<std::size_t>(1, tracks.size());
+    for (std::size_t i = 0; i < n; ++i) {
+        const double v = i < tracks.size() && project_.audible(*tracks[i]) ? tracks[i]->volume : 0.0;
         std::snprintf(buf, sizeof buf,
                       "abuffer@a%zu=sample_rate=%d:sample_fmt=flt:channel_layout=stereo:time_base=1/%d,"
                       "volume@v%zu=volume=%.4f:precision=float[m%zu];",
                       i, kRate, kRate, i, v, i);
         desc += buf;
     }
-    if (tracks.empty()) {
-        std::snprintf(buf, sizeof buf, "abuffer@a0=sample_rate=%d:sample_fmt=flt:channel_layout=stereo:time_base=1/%d[m0];",
-                      kRate, kRate);
-        desc += buf;
-    }
-    const std::size_t n = std::max<std::size_t>(1, tracks.size());
     for (std::size_t i = 0; i < n; ++i) {
         std::snprintf(buf, sizeof buf, "[m%zu]", i);
         desc += buf;
     }
-    std::snprintf(buf, sizeof buf,
-                  "amix=inputs=%zu:normalize=0:duration=longest:dropout_transition=0,"
-                  "aformat=sample_fmts=%s:sample_rates=%d:channel_layouts=stereo,abuffersink@out",
-                  n, av_get_sample_fmt_name(out_format_), kRate);
+    std::snprintf(buf, sizeof buf, "amix=inputs=%zu:normalize=0:duration=longest:dropout_transition=0,", n);
+    desc += buf;
+    if (!post_.empty())
+        desc += post_ + ",";
+    std::snprintf(buf, sizeof buf, "aformat=sample_fmts=%s:sample_rates=%d:channel_layouts=stereo,abuffersink@out",
+                  av_get_sample_fmt_name(out_format_), kRate);
     desc += buf;
 
     AVFilterInOut *ins = nullptr, *outs = nullptr;
@@ -73,53 +135,214 @@ void AudioMixer::build() {
 }
 
 void AudioMixer::seek(Micros t) {
-    pos_ = av_rescale(t, kRate, kSecond);
+    pos_ = samples(std::max<Micros>(0, t));
+    states_.clear();
     build();  // drops whatever amix had queued
+}
+
+void AudioMixer::project_changed() {
+    failed_.clear();  // a relinked file gets another try
+    if (track_signature() != signature_) {
+        build();
+        return;
+    }
+    for (std::size_t i = 0; i < input_track_.size(); ++i) {
+        const Track *t = project_.track(input_track_[i]);
+        if (t)
+            set_track_volume(t->id, project_.audible(*t) ? t->volume : 0.0);
+    }
 }
 
 Micros AudioMixer::position() const { return av_rescale(pos_, kSecond, kRate); }
 
 AudioSource &AudioMixer::source(const Clip &clip) {
     auto it = sources_.find(clip.id);
-    if (it != sources_.end())
-        return *it->second;
+    if (it != sources_.end() && it->second.first == clip.path)
+        return *it->second.second;
     auto src = std::make_unique<AudioSource>(clip.path);
     AudioSource &ref = *src;
-    sources_[clip.id] = std::move(src);
+    sources_[clip.id] = {clip.path, std::move(src)};
     return ref;
+}
+
+void AudioMixer::read_clip(const Clip &c, std::int64_t src, int n, float *out) {
+    auto &slot = states_[c.id];
+    if (!slot)
+        slot = std::make_unique<ClipState>();
+    ClipState &st = *slot;
+    const Effect *eq = c.effect("eq");
+    const Effect *dn = c.effect("denoise");
+    std::string key;
+    char buf[512];
+    if (eq) {
+        std::snprintf(buf, sizeof buf, "eq%.3f/%.3f/%.3f;", effect_value(*eq, "bass"), effect_value(*eq, "mid"),
+                      effect_value(*eq, "treble"));
+        key += buf;
+    }
+    if (dn) {
+        std::snprintf(buf, sizeof buf, "dn%.2f;", effect_value(*dn, "amount"));
+        key += buf;
+    }
+    const bool changed = key != st.fx_key;
+    if (changed) {
+        st.fx_key = key;
+        st.eq_on = eq != nullptr;
+        if (eq) {
+            auto &b = st.eq;
+            shelf(120, effect_value(*eq, "bass"), false, b[0].b0, b[0].b1, b[0].b2, b[0].a1, b[0].a2);
+            peaking(1000, effect_value(*eq, "mid"), 0.8, b[1].b0, b[1].b1, b[1].b2, b[1].a1, b[1].a2);
+            shelf(8000, effect_value(*eq, "treble"), true, b[2].b0, b[2].b1, b[2].b2, b[2].a1, b[2].a2);
+        }
+        avfilter_graph_free(&st.dn);
+        st.dn_in = st.dn_out = nullptr;
+        st.next_src = INT64_MIN;  // restart the filters cleanly
+    }
+    const bool continuous = src == st.next_src;
+    if (!continuous) {
+        for (auto &b : st.eq)
+            b.z1[0] = b.z1[1] = b.z2[0] = b.z2[1] = 0;
+    }
+
+    if (dn) {
+        if (!continuous || !st.dn) {
+            avfilter_graph_free(&st.dn);
+            st.dn = avfilter_graph_alloc();
+            std::snprintf(buf, sizeof buf,
+                          "abuffer@in=sample_rate=%d:sample_fmt=flt:channel_layout=stereo:time_base=1/%d,"
+                          "afftdn=nr=%.2f:nf=-40,aformat=sample_fmts=flt,abuffersink@out",
+                          kRate, kRate, effect_value(*dn, "amount"));
+            AVFilterInOut *ins = nullptr, *outs = nullptr;
+            int ret = avfilter_graph_parse_ptr(st.dn, buf, &ins, &outs, nullptr);
+            avfilter_inout_free(&ins);
+            avfilter_inout_free(&outs);
+            if (ret >= 0)
+                ret = avfilter_graph_config(st.dn, nullptr);
+            if (ret < 0) {
+                avfilter_graph_free(&st.dn);
+            } else {
+                st.dn_in = avfilter_graph_get_filter(st.dn, "abuffer@in");
+                st.dn_out = avfilter_graph_get_filter(st.dn, "abuffersink@out");
+            }
+            st.dn_fed = src;
+            st.dn_pts = 0;
+            st.dn_fifo.clear();
+        }
+    }
+    if (dn && st.dn) {
+        AudioSource &as = source(c);
+        FramePtr got = make_frame();
+        for (int guard = 0; st.dn_fifo.size() / 2 < std::size_t(n) && guard < 400; ++guard) {
+            FramePtr f = make_frame();
+            f->nb_samples = kBlock;
+            f->format = AV_SAMPLE_FMT_FLT;
+            f->sample_rate = kRate;
+            AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
+            av_channel_layout_copy(&f->ch_layout, &stereo);
+            check(av_frame_get_buffer(f.get(), 0), "denoise block");
+            as.read_samples(st.dn_fed, kBlock, reinterpret_cast<float *>(f->data[0]));
+            f->pts = st.dn_pts;
+            st.dn_pts += kBlock;
+            st.dn_fed += kBlock;
+            check(av_buffersrc_add_frame_flags(st.dn_in, f.get(), 0), "denoise push");
+            while (av_buffersink_get_frame(st.dn_out, got.get()) >= 0) {
+                const float *d = reinterpret_cast<const float *>(got->data[0]);
+                st.dn_fifo.insert(st.dn_fifo.end(), d, d + std::size_t(got->nb_samples) * 2);
+                av_frame_unref(got.get());
+            }
+        }
+        const std::size_t have = std::min(st.dn_fifo.size(), std::size_t(n) * 2);
+        std::memcpy(out, st.dn_fifo.data(), have * sizeof(float));
+        std::memset(out + have, 0, (std::size_t(n) * 2 - have) * sizeof(float));
+        st.dn_fifo.erase(st.dn_fifo.begin(), st.dn_fifo.begin() + std::ptrdiff_t(have));
+    } else {
+        source(c).read_samples(src, n, out);
+    }
+    if (st.eq_on) {
+        for (int i = 0; i < n; ++i)
+            for (int ch = 0; ch < 2; ++ch) {
+                float x = out[2 * i + ch];
+                for (auto &b : st.eq)
+                    x = b.run(x, ch);
+                out[2 * i + ch] = x;
+            }
+    }
+    st.next_src = src + n;
 }
 
 void AudioMixer::fill(const Track &track, std::int64_t at, int n, float *out) {
     std::memset(out, 0, sizeof(float) * std::size_t(n) * 2);
-    const Micros t0 = av_rescale(at, kSecond, kRate);
-    const Micros t1 = av_rescale(at + n, kSecond, kRate);
-    for (const auto &c : track.clips) {
-        if (c.end() <= t0 || c.start >= t1)
-            continue;
-        const std::int64_t cs = av_rescale(c.start, kRate, kSecond);
-        const std::int64_t ce = av_rescale(c.end(), kRate, kSecond);
+    const Micros frame = project_.frame_time(1);
+    for (std::size_t j = 0; j < track.clips.size(); ++j) {
+        const Clip &c = track.clips[j];
+        const std::int64_t cs = samples(c.start);
+        const std::int64_t ce = samples(c.end());
+        // Crossfade out under the next clip: keep playing past the out point.
+        std::int64_t tail = 0;
+        if (j + 1 < track.clips.size()) {
+            const Clip &k = track.clips[j + 1];
+            if (k.transition > 0 && std::llabs(k.start - c.end()) <= frame)
+                tail = samples(k.transition);
+        }
         const std::int64_t a = std::max(at, cs);
-        const std::int64_t b = std::min(at + n, ce);
+        const std::int64_t b = std::min(at + n, ce + tail);
         if (b <= a)
+            continue;
+        if (auto f = failed_.find(c.id); f != failed_.end() && f->second == c.path)
             continue;
         const int count = int(b - a);
         scratch_.resize(std::size_t(count) * 2);
-        const Micros src_t = c.in + av_rescale(a - cs, kSecond, kRate);
-        source(c).read(src_t, count, scratch_.data());
+        try {
+            read_clip(c, samples(c.in) + (a - cs), count, scratch_.data());
+        } catch (const std::exception &) {
+            failed_[c.id] = c.path;  // offline or unreadable: silence
+            continue;
+        }
+        // Incoming crossfade.
+        std::int64_t xin = 0;
+        if (c.transition > 0 && j > 0 && project_.previous_adjacent(c.id))
+            xin = samples(c.transition);
+        const double base = c.volume * std::pow(10.0, audio_gain_db(c) / 20.0);
+        const bool has_fade = c.effect("afade") != nullptr;
         float *dst = out + (a - at) * 2;
-        const float v = float(c.volume);
-        for (int i = 0; i < count * 2; ++i)
-            dst[i] += scratch_[std::size_t(i)] * v;
+        for (int i = 0; i < count; ++i) {
+            const std::int64_t s = a + i;
+            double g = base;
+            if (s >= ce) {
+                g *= 1.0 - double(s - ce) / double(std::max<std::int64_t>(1, tail));
+            } else if (has_fade) {
+                g *= audio_fade_gain(c, av_rescale(s - cs, kSecond, kRate));
+            }
+            if (xin > 0 && s - cs < xin)
+                g *= double(s - cs) / double(xin);
+            dst[2 * i] += float(scratch_[std::size_t(2 * i)] * g);
+            dst[2 * i + 1] += float(scratch_[std::size_t(2 * i + 1)] * g);
+        }
     }
 }
 
 FramePtr AudioMixer::next() {
     FramePtr out = make_frame();
-    for (int guard = 0; guard < 64; ++guard) {
+    for (int guard = 0; guard < 2000; ++guard) {
         int ret = av_buffersink_get_frame(sink_, out.get());
         if (ret >= 0) {
             out->pts = out_pts_;
             out_pts_ += out->nb_samples;
+            float pk[2] = {0, 0};
+            const AVSampleFormat f = AVSampleFormat(out->format);
+            if (f == AV_SAMPLE_FMT_FLT) {
+                const float *d = reinterpret_cast<const float *>(out->data[0]);
+                for (int i = 0; i < out->nb_samples; ++i)
+                    for (int ch = 0; ch < 2; ++ch)
+                        pk[ch] = std::max(pk[ch], std::fabs(d[2 * i + ch]));
+            } else if (f == AV_SAMPLE_FMT_FLTP) {
+                for (int ch = 0; ch < 2; ++ch) {
+                    const float *d = reinterpret_cast<const float *>(out->extended_data[ch]);
+                    for (int i = 0; i < out->nb_samples; ++i)
+                        pk[ch] = std::max(pk[ch], std::fabs(d[i]));
+                }
+            }
+            peaks_[0] = pk[0];
+            peaks_[1] = pk[1];
             return out;
         }
         if (ret != AVERROR(EAGAIN))

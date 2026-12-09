@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// The timeline model. Plain data plus a few edit operations, no GTK and no
+// The timeline model. Plain data plus the edit operations, no GTK and no
 // FFmpeg, so it can be tested on its own.
 //
 // Times are microseconds (int64_t). A clip plays source time [in, out) at
 // timeline time [start, start + (out - in)).
 
+#include <algorithm>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -20,24 +22,46 @@ enum class TrackKind { Video, Overlay, Audio };
 enum class ClipKind { Media, Image, Text };
 
 // Where a picture goes in the project frame. x and y are the top-left corner
-// in project pixels; scale is relative to the source size (or to the project
-// size for a full-frame clip, see Clip::fit).
+// in project pixels; scale is relative to the project width for a media clip
+// that is not full-frame, and to the image's own size for an image or text.
 struct Transform {
     double x = 0.0;
     double y = 0.0;
     double scale = 1.0;
     double opacity = 1.0;
+    double rotation = 0.0;  // degrees, clockwise
 };
 
+enum class TextAnim { None = 0, Fade = 1, SlideUp = 2 };
+
 struct TextStyle {
-    std::string text;      // first line, bold
-    std::string subtitle;  // optional second line, smaller
-    std::string font = "Sans 44";  // Pango description, from the ISO's fonts
-    std::uint32_t color = 0xffffffff;   // ARGB
+    // The first line is the title (bold); further lines are the subtitle,
+    // drawn smaller.
+    std::string text;
+    std::string font = "Sans";  // family, from the ISO's fonts
+    double size = 44;           // points at project size
+    bool bold = true;
+    bool italic = false;
+    int align = 0;  // 0 left, 1 centre, 2 right
+    std::uint32_t color = 0xffffffff;  // ARGB
+    std::uint32_t outline = 0xff000000;
+    double outline_width = 0;  // project pixels, 0 = none
+    bool shadow = true;
     bool box = true;
     std::uint32_t box_color = 0xb4141a24;
     std::uint32_t accent = 0xff4caf50;  // bar on the left edge; 0 = none
     int padding = 18;
+    TextAnim anim_in = TextAnim::Fade;
+    TextAnim anim_out = TextAnim::Fade;
+};
+
+// A filter on a clip. `type` is a key from effects.hpp; parameters missing
+// from `params` take the effect's default.
+struct Effect {
+    std::string type;
+    bool enabled = true;
+    std::map<std::string, double> params;
+    bool operator==(const Effect &o) const { return type == o.type && enabled == o.enabled && params == o.params; }
 };
 
 struct Clip {
@@ -48,17 +72,23 @@ struct Clip {
     Micros in = 0;
     Micros out = 0;
     Micros start = 0;
-    int link = 0;      // id of the linked partner (video <-> audio), 0 = none
-    bool fit = true;   // full-frame: scale the source to the project size
+    Micros source_length = 0;  // length of the media file; 0 = no limit (stills)
+    int link = 0;  // id of the linked partner (video <-> audio), 0 = none
+    int pair = 0;  // the partner it was imported with, kept after unlink (for the offset badge)
+    bool fit = true;  // full-frame: scale the source to the project size
     Transform xf;
     double volume = 1.0;  // audio clips
     TextStyle text;       // text clips
+    std::vector<Effect> effects;
+    // Crossfade from the clip before it on the same track (0 = a cut).
+    Micros transition = 0;
 
     Micros duration() const { return out - in; }
     Micros end() const { return start + duration(); }
     bool covers(Micros t) const { return t >= start && t < end(); }
     // Source time for a timeline time.
     Micros source_time(Micros t) const { return in + (t - start); }
+    const Effect *effect(const std::string &type) const;
 };
 
 struct Track {
@@ -67,18 +97,56 @@ struct Track {
     std::string name;
     double volume = 1.0;
     bool muted = false;
+    bool solo = false;
+    bool locked = false;
     bool hidden = false;
     std::vector<Clip> clips;  // sorted by start, never overlapping
+
+    bool picture() const { return kind != TrackKind::Audio; }
 };
 
 // One picture layer at a moment in time, bottom to top.
 struct Layer {
     const Track *track = nullptr;
     const Clip *clip = nullptr;
+    // The clip before a crossfade: drawn under the incoming clip, past its
+    // own out point.
+    bool outgoing = false;
+};
+
+// Per-frame state of a layer that changes without a new filter graph.
+struct LayerState {
+    double alpha = 1.0;  // opacity * fades * crossfade * text animation
+    double dx = 0, dy = 0;  // project pixels (text slide animation)
+};
+
+struct Marker {
+    Micros time = 0;
+    std::string name;
+};
+
+enum class MediaType { Video, Audio, Image };
+
+// A file in the media bin.
+struct MediaItem {
+    std::string path;
+    std::string name;
+    MediaType type = MediaType::Video;
+    Micros duration = 0;
+    int width = 0, height = 0;
+    bool has_audio = false;
+    bool has_video = false;
+    double fps = 0;
+    std::string codecs;  // "H.264 + AAC"
 };
 
 class Project {
 public:
+    Project() { touch(); }
+    static constexpr int kMaxVideoTracks = 4;
+    static constexpr int kMaxAudioTracks = 4;
+    static constexpr int kMaxOverlayTracks = 4;
+
     int width = 1920;
     int height = 1080;
     int fps_num = 30;
@@ -86,9 +154,17 @@ public:
     int sample_rate = 48000;
     // Picture tracks are drawn in vector order: the first is the bottom.
     std::vector<Track> tracks;
+    std::vector<Marker> markers;  // sorted by time
+    std::vector<MediaItem> media;
+    Micros in_point = -1;   // export range, -1 = not set
+    Micros out_point = -1;
 
     int add_track(TrackKind kind, const std::string &name);
-    // Adds a clip; returns its id, or 0 if it would overlap another clip.
+    // Removes an empty track. Returns false if it has clips.
+    bool remove_track(int track_id);
+    int count_tracks(TrackKind kind) const;
+    // Adds a clip; returns its id, or 0 if it would overlap another clip or
+    // the track is locked.
     int add_clip(int track_id, Clip clip);
 
     Track *track(int track_id);
@@ -96,43 +172,95 @@ public:
     Clip *clip(int clip_id);
     const Clip *clip(int clip_id) const;
     Track *track_of(int clip_id);
+    const Track *track_of(int clip_id) const;
+    bool editable(int clip_id) const;  // exists and its track is unlocked
 
     // Link a video clip and an audio clip so moves and trims apply to both.
     bool link(int a, int b);
     // Break the link. Afterwards each clip moves and trims on its own.
     void unlink(int clip_id);
+    // Unlink and move the audio partner of a video clip to a new audio track
+    // (or the first free one). Returns the audio clip id, or 0.
+    int detach_audio(int clip_id);
 
-    // Move a clip (and its linked partner) by delta. Fails, changing nothing,
-    // if either would overlap a neighbour or start before 0.
-    bool move(int clip_id, Micros delta);
+    // Move a clip by delta (and its linked partner, if with_link). Fails,
+    // changing nothing, if anything would overlap or start before 0.
+    bool move(int clip_id, Micros delta, bool with_link = true);
+    // Move to another track of the same kind, at a new start. The linked
+    // partner moves by the same time delta but stays on its track.
+    bool move_to(int clip_id, int track_id, Micros new_start, bool with_link = true);
     // Change a clip's in point (start moves with it so the out edge stays
     // put on the timeline). Linked partner trims by the same amount.
-    bool trim_in(int clip_id, Micros new_in);
-    bool trim_out(int clip_id, Micros new_out);
+    bool trim_in(int clip_id, Micros new_in, bool with_link = true);
+    // With ripple, later clips on the same tracks move by the change.
+    bool trim_out(int clip_id, Micros new_out, bool with_link = true, bool ripple = false);
     // Split at timeline time t. The right half gets a new id; linked pairs
     // split together and the right halves are linked to each other.
     // Returns the new id of the right half of clip_id, or 0.
-    int split(int clip_id, Micros t);
+    int split(int clip_id, Micros t, bool with_link = true);
+    // Split every clip under t on unlocked tracks. Returns how many split.
+    int split_all(Micros t);
+    // Remove a clip (and its partner if with_link). With ripple, the gap
+    // closes: later clips on the same tracks (and their partners) move left.
+    // Returns false if nothing was removed. `rippled` says if the gap closed.
+    bool remove(int clip_id, bool with_link = true, bool ripple = false, bool *rippled = nullptr);
+    // Crossfade length into this clip from the one before it (0 removes).
+    // Clamped to the shorter of the two clips; applied to the linked partner
+    // too. Returns the length set, or -1 if there is no clip right before.
+    Micros set_transition(int clip_id, Micros length);
+    // The clip right before this one on its track, ending where it starts
+    // (within one frame), or nullptr.
+    const Clip *previous_adjacent(int clip_id) const;
+
+    // Free space for a clip of length `dur` at `start` on a track.
+    bool is_free(int track_id, Micros start, Micros dur, int ignore_id = 0) const;
+    // Edges, markers and the range: what a dragged edge snaps to.
+    std::vector<Micros> snap_points(const std::vector<int> &exclude) const;
+
+    void add_marker(Micros t, const std::string &name = "");
+    bool remove_marker_near(Micros t, Micros tolerance);
+
+    // Bin.
+    const MediaItem *media_item(const std::string &path) const;
+    void add_media(const MediaItem &item);  // replaces an item with the same path
+    bool remove_media(const std::string &path);  // only when unused
+    bool media_used(const std::string &path) const;
 
     Micros duration() const;
     double fps() const { return double(fps_num) / fps_den; }
     Micros frame_time(std::int64_t frame) const { return frame * kSecond * fps_den / fps_num; }
+    std::int64_t frame_at(Micros t) const { return t * fps_num / (kSecond * fps_den); }
+    // Snap a time to the frame grid (round down).
+    Micros frame_floor(Micros t) const { return frame_time(frame_at(t)); }
 
     // Visible picture layers at t, bottom to top (Video and Overlay tracks).
     std::vector<Layer> layers_at(Micros t) const;
-    // A key that changes whenever the set of layers, or their placement,
-    // changes. Used to cache compiled filter graphs per segment.
-    std::string layer_key(Micros t) const;
+    LayerState layer_state(const Layer &layer, Micros t) const;
+    // Whether a clip's opacity can change over time or is below 1 (it then
+    // needs an alpha channel in the filter graph).
+    bool needs_alpha(const Clip &clip) const;
+    // Audio: is this track heard (mute and solo)?
+    bool audible(const Track &track) const;
 
     // Bumped by every edit, so caches know to rebuild.
     std::uint64_t revision() const { return revision_; }
-    void touch() { ++revision_; }
+    // Revisions come from one process-wide counter, so a project restored by
+    // undo never reuses a number a cache has seen for other content.
+    void touch();
+    int next_id() const { return next_id_; }
+    void set_next_id(int id) { next_id_ = std::max(next_id_, id); }
+    // Check the invariants (sorted, no overlaps, valid links). Empty = good.
+    std::string validate() const;
 
 private:
     bool fits(const Track &track, const Clip &clip, int ignore_id, int ignore_id2) const;
     void sort_track(Track &track);
     int next_id_ = 1;
-    std::uint64_t revision_ = 1;
+    std::uint64_t revision_ = 0;
 };
+
+// Seconds as "1:02.15" (minutes:seconds.frames) and timecode "00:01:02:15".
+std::string format_time(Micros t, double fps);
+std::string format_timecode(Micros t, double fps);
 
 }  // namespace lve

@@ -13,6 +13,7 @@
 #include "../engine/compositor.hpp"
 #include "../engine/exporter.hpp"
 #include "../engine/media.hpp"
+#include "../engine/project_io.hpp"
 #include "../engine/samples.hpp"
 
 #include <cairo.h>
@@ -105,6 +106,9 @@ FramePtr to_rgba(const AVFrame *f) {
     check(av_frame_get_buffer(out.get(), 0), "rgba");
     SwsContext *sws = sws_getContext(f->width, f->height, AVPixelFormat(f->format), f->width, f->height,
                                      AV_PIX_FMT_RGBA, SWS_BICUBIC, nullptr, nullptr, nullptr);
+    // HD video is BT.709, the same matrix the preview uses.
+    sws_setColorspaceDetails(sws, sws_getCoefficients(SWS_CS_ITU709), 0, sws_getCoefficients(SWS_CS_ITU709), 1, 0,
+                             1 << 16, 1 << 16);
     sws_scale(sws, f->data, f->linesize, 0, f->height, out->data, out->linesize);
     sws_freeContext(sws);
     return out;
@@ -133,6 +137,17 @@ bool exists(const std::string &p) {
     return ::stat(p.c_str(), &st) == 0;
 }
 
+// The spike keeps proxies next to the samples (sample.mp4 -> sample.proxy.mp4).
+std::string spike_proxy_path(const std::string &path) {
+    const auto dot = path.rfind('.');
+    return (dot == std::string::npos ? path : path.substr(0, dot)) + ".proxy.mp4";
+}
+
+std::string spike_proxy(const std::string &path) {
+    const std::string p = spike_proxy_path(path);
+    return exists(p) ? p : std::string();
+}
+
 int cmd_samples(const std::string &dir, double seconds) {
     ::mkdir(dir.c_str(), 0755);
     const auto t0 = Clock::now();
@@ -140,7 +155,7 @@ int cmd_samples(const std::string &dir, double seconds) {
     const auto t1 = Clock::now();
     std::printf("samples: %.1f s of media in %.1f s\n", seconds, ms(t0, t1) / 1000);
     for (const auto &src : {f.a, f.b}) {
-        const std::string proxy = Compositor::proxy_path(src);
+        const std::string proxy = spike_proxy_path(src);
         const double secs = make_proxy(src, proxy);
         std::printf("proxy: %s in %.2f s (%.1fx real time)\n", proxy.c_str(), secs, seconds / secs);
     }
@@ -179,7 +194,8 @@ int cmd_frame(const std::string &dir, double t, const std::string &out, bool hal
     Project p = sample_project(dir, samples_length(dir));
     CompositorOptions co;
     co.scale = half ? 0.5 : 1.0;
-    co.use_proxies = proxy;
+    if (proxy)
+            co.proxy_for = spike_proxy;
     Compositor c(p, co);
     FramePtr f = c.render(Micros(t * kSecond));
     save_png(f.get(), out);
@@ -205,8 +221,13 @@ int cmd_compare(const std::string &dir, const std::string &mp4, double length, d
         FramePtr er = to_rgba(e);
         const double db = psnr(prev.get(), er.get());
         std::printf("compare: frame %lld (%.2f s) PSNR %.1f dB\n", static_cast<long long>(k), t / 1e6, db);
-        if (db < min_psnr)
+        if (db < min_psnr) {
             ++bad;
+            if (const char *dump = std::getenv("LVE_COMPARE_DUMP")) {
+                save_png(prev.get(), std::string(dump) + "/preview-" + std::to_string(k) + ".png");
+                save_png(er.get(), std::string(dump) + "/export-" + std::to_string(k) + ".png");
+            }
+        }
     }
     return bad ? 1 : 0;
 }
@@ -226,7 +247,8 @@ int cmd_bench(const std::string &dir, double length) {
         Project p = sample_project(dir, length);
         CompositorOptions co;
         co.scale = m.scale;
-        co.use_proxies = m.proxy;
+        if (m.proxy)
+            co.proxy_for = spike_proxy;
         Compositor c(p, co);
         const std::int64_t n = std::int64_t(length * p.fps());
         std::vector<double> times;
@@ -248,7 +270,8 @@ int cmd_bench(const std::string &dir, double length) {
         Project p = sample_project(dir, length);
         CompositorOptions co;
         co.scale = m.scale;
-        co.use_proxies = m.proxy;
+        if (m.proxy)
+            co.proxy_for = spike_proxy;
         Compositor c(p, co);
         c.render(0);
         std::mt19937 rng(42);
@@ -269,7 +292,8 @@ int cmd_bench(const std::string &dir, double length) {
         Project p = sample_project(dir, length);
         CompositorOptions co;
         co.scale = m.scale;
-        co.use_proxies = m.proxy;
+        if (m.proxy)
+            co.proxy_for = spike_proxy;
         Compositor c(p, co);
         std::vector<double> times;
         Micros t = Micros(3.0 * kSecond);
@@ -359,7 +383,10 @@ int main(int argc, char **argv) {
                      "       lve-spike frame DIR SECONDS OUT.png [--half] [--proxy]\n"
                      "       lve-spike compare DIR OUT.mp4 [--length L] [--min-psnr DB]\n"
                      "       lve-spike bench DIR [--length L]\n"
-                     "       lve-spike graph DIR SECONDS\n");
+                     "       lve-spike graph DIR SECONDS\n"
+                     "       lve-spike demo DIR            (demo media and \"Desk Tour Pt 1.lve\")\n"
+                     "       lve-spike render PROJECT.lve SECONDS OUT.png [--scale S] [--graph]\n"
+                     "       lve-spike save DIR OUT.lve [--length L]   (the sample project as a .lve)\n");
         return 2;
     }
     const std::string cmd = argv[1];
@@ -367,6 +394,29 @@ int main(int argc, char **argv) {
     try {
         if (cmd == "samples")
             return cmd_samples(dir, std::atof(opt(argc, argv, "--seconds", "20").c_str()));
+        if (cmd == "demo") {
+            ::mkdir(dir.c_str(), 0755);
+            std::printf("%s\n", make_demo(dir, true).c_str());
+            return 0;
+        }
+        if (cmd == "render" && argc >= 5) {
+            // lve-spike render PROJECT.lve SECONDS OUT.png [--scale S]
+            Project p;
+            std::string err;
+            if (!load_project(dir, p, &err)) {
+                std::fprintf(stderr, "lve-spike: %s\n", err.c_str());
+                return 1;
+            }
+            CompositorOptions co;
+            co.scale = std::atof(opt(argc, argv, "--scale", "1").c_str());
+            Compositor c(p, co);
+            const Micros t = Micros(std::atof(argv[3]) * kSecond);
+            FramePtr f = c.render(t);
+            save_png(f.get(), argv[4]);
+            if (flag(argc, argv, "--graph"))
+                std::printf("%s\n", c.describe(t).c_str());
+            return 0;
+        }
         const double length =
             exists(sample_files(dir).a) ? std::atof(opt(argc, argv, "--length", "0").c_str()) : 0.0;
         const double L = length > 0 ? length : samples_length(dir);
@@ -378,6 +428,22 @@ int main(int argc, char **argv) {
             return cmd_compare(dir, argv[3], L, std::atof(opt(argc, argv, "--min-psnr", "30").c_str()));
         if (cmd == "bench")
             return cmd_bench(dir, L);
+        if (cmd == "save" && argc >= 4) {
+            Project p = sample_project(dir, L);
+            for (const auto &path : {sample_files(dir).a, sample_files(dir).b, sample_files(dir).music,
+                                     sample_files(dir).logo}) {
+                MediaItem m;
+                std::string err;
+                if (probe_media(path, m, &err))
+                    p.add_media(m);
+            }
+            std::string err;
+            if (!save_project(p, argv[3], &err)) {
+                std::fprintf(stderr, "lve-spike: %s\n", err.c_str());
+                return 1;
+            }
+            return 0;
+        }
         if (cmd == "graph" && argc >= 4) {
             Project p = sample_project(dir, L);
             Compositor c(p, CompositorOptions{});

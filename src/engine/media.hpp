@@ -62,6 +62,8 @@ public:
     // n stereo frames (2n floats, interleaved) starting at source time t.
     // Past the end, the rest is silence.
     void read(Micros t, int n, float *out);
+    // The same, by sample number (exact, for back-to-back reads).
+    void read_samples(std::int64_t sample, int n, float *out);
     int seeks() const { return seeks_; }
 
 private:
@@ -81,5 +83,15 @@ private:
     bool positioned_ = false;
     int seeks_ = 0;
 };
+
+// Probe a file for the media bin. Returns false (and sets error) if it is
+// not something we can use.
+bool probe_media(const std::string &path, MediaItem &out, std::string *error);
+
+// Decode a still image (PNG, JPEG, WebP, ...) to straight-alpha BGRA,
+// scaled by `scale` (or to exactly w x h when both are > 0).
+FramePtr load_image(const std::string &path, double scale, int w = 0, int h = 0);
+// Size of a still image without keeping it.
+bool image_size(const std::string &path, int &w, int &h);
 
 }  // namespace lve
