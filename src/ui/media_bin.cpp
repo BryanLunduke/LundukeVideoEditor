@@ -275,6 +275,20 @@ Gtk::Widget *MediaBin::make_tile(const MediaItem &m) {
             cr->move_to(w - bw, h - 9);
             cr->show_text(d);
         }
+        // A file that is not on this computer: red wash and a label.
+        if (!Glib::file_test(path, Glib::FILE_TEST_EXISTS)) {
+            cr->set_source_rgba(0.55, 0.08, 0.08, 0.6);
+            theme::rounded_rect(cr, 0, 0, w, h, 7);
+            cr->fill();
+            cr->select_font_face("Sans", Cairo::FONT_SLANT_NORMAL, Cairo::FONT_WEIGHT_BOLD);
+            cr->set_font_size(10);
+            Cairo::TextExtents te;
+            const std::string off = "Offline \u00b7 right-click to locate";
+            cr->get_text_extents(off, te);
+            cr->set_source_rgb(1, 1, 1);
+            cr->move_to(std::max(4.0, (w - te.x_advance) / 2), h / 2 + 4);
+            cr->show_text(off);
+        }
         // Used on the timeline: a small neon dot.
         bool used = false;
         for (const auto &t : editor_.project.tracks)
@@ -328,6 +342,12 @@ Gtk::Widget *MediaBin::make_tile(const MediaItem &m) {
     ev->add(*box);
     make_draggable(*ev, path);
     ev->signal_button_press_event().connect([this, path](GdkEventButton *e) {
+        if (e->button == 3 && e->type == GDK_BUTTON_PRESS) {
+            selected_ = path;
+            media_box_.queue_draw();
+            tile_menu(path, e);
+            return true;
+        }
         if (e->button != 1)
             return false;
         if (e->type == GDK_2BUTTON_PRESS) {
@@ -339,6 +359,33 @@ Gtk::Widget *MediaBin::make_tile(const MediaItem &m) {
         return false;
     });
     return ev;
+}
+
+void MediaBin::tile_menu(const std::string &path, GdkEventButton *e) {
+    for (auto *w : menu_.get_children())
+        menu_.remove(*w);
+    const bool missing = !Glib::file_test(path, Glib::FILE_TEST_EXISTS);
+    const bool used = editor_.project.media_used(path);
+    auto *add = Gtk::manage(new Gtk::MenuItem("_Add at Playhead", true));
+    add->signal_activate().connect([this, path] { signal_activate.emit(path); });
+    add->set_sensitive(!missing);
+    menu_.append(*add);
+    if (missing) {
+        auto *loc = Gtk::manage(new Gtk::MenuItem("_Locate File\u2026", true));
+        loc->signal_activate().connect([this, path] { signal_locate.emit(path); });
+        menu_.append(*loc);
+    }
+    menu_.append(*Gtk::manage(new Gtk::SeparatorMenuItem()));
+    auto *rm = Gtk::manage(new Gtk::MenuItem(used ? "Remove from Project (used on the timeline)" : "_Remove from Project", true));
+    rm->set_sensitive(!used);
+    if (used)
+        rm->set_tooltip_text("Delete the clips that use it first");
+    rm->signal_activate().connect([this, path] { signal_remove.emit(path); });
+    menu_.append(*rm);
+    menu_.show_all();
+    if (!menu_.get_attach_widget())
+        menu_.attach_to_widget(*this);
+    menu_.popup_at_pointer(reinterpret_cast<GdkEvent *>(e));
 }
 
 void MediaBin::rebuild() {

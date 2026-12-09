@@ -112,8 +112,10 @@ Compositor::~Compositor() {
 
 VideoSource &Compositor::source(const Clip &clip) {
     auto it = sources_.find(clip.id);
-    if (it != sources_.end())
+    if (it != sources_.end() && source_paths_[clip.id] == clip.path)
         return *it->second;
+    if (it != sources_.end())
+        sources_.erase(it);  // relinked to another file
     std::string path = clip.path;
     if (opt_.proxy_for) {
         const std::string proxy = opt_.proxy_for(clip.path);
@@ -133,6 +135,7 @@ VideoSource &Compositor::source(const Clip &clip) {
     }
     VideoSource &ref = *src;
     sources_[clip.id] = std::move(src);
+    source_paths_[clip.id] = clip.path;
     return ref;
 }
 
@@ -175,8 +178,11 @@ std::vector<Layer> Compositor::usable(const std::vector<Layer> &layers) {
     std::vector<Layer> out;
     for (const auto &l : layers) {
         const Clip &c = *l.clip;
-        if (offline_clips_.count(c.id))
-            continue;
+        if (auto off = offline_clips_.find(c.id); off != offline_clips_.end()) {
+            if (off->second == c.path)
+                continue;
+            offline_clips_.erase(off);
+        }
         try {
             if (c.kind == ClipKind::Media)
                 source(c);
@@ -184,7 +190,7 @@ std::vector<Layer> Compositor::usable(const std::vector<Layer> &layers) {
                 still(c);
             out.push_back(l);
         } catch (const std::exception &e) {
-            offline_clips_.insert(c.id);
+            offline_clips_[c.id] = c.path;
             if (!c.path.empty() && offline_paths_.insert(c.path).second)
                 std::fprintf(stderr, "lunduke-video-editor: media offline: %s (%s)\n", c.path.c_str(), e.what());
         }

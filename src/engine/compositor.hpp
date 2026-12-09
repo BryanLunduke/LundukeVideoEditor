@@ -127,9 +127,10 @@ private:
     CompositorOptions opt_;
     int cw_ = 0, ch_ = 0;
     std::map<int, std::unique_ptr<VideoSource>> sources_;
+    std::map<int, std::string> source_paths_;  // the clip path each source was opened for
     std::map<int, std::pair<std::string, FramePtr>> stills_;  // clip -> (content key, frame)
     std::map<std::string, std::pair<int, int>> image_sizes_;
-    std::set<int> offline_clips_;
+    std::map<int, std::string> offline_clips_;  // clip -> the path that failed (a relinked clip gets another try)
     std::set<std::string> offline_paths_;
     std::list<std::unique_ptr<Graph>> graphs_;  // most recent first
     FramePtr black_;

@@ -139,6 +139,15 @@ test_fill = executable(
 )
 test('fill', test_fill, timeout: 120)
 
+# Relink missing media; remove media from the bin.
+test_relink = executable(
+  'test_relink',
+  files('tests/test_relink.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('relink', test_relink, timeout: 120)
+
 test_history = executable(
   'test_history',
   files('tests/test_history.cpp'),

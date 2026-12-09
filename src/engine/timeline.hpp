@@ -283,6 +283,12 @@ public:
     void add_media(const MediaItem &item);  // replaces an item with the same path
     bool remove_media(const std::string &path);  // only when unused
     bool media_used(const std::string &path) const;
+    // Point every clip and bin item that uses `from` at `item.path` (a
+    // moved or renamed file). The bin entry takes the new file's details;
+    // clips keep their trims. Returns how many clips changed.
+    int relink(const std::string &from, const MediaItem &item);
+    // Media paths (bin and clips) that are not on this computer.
+    std::vector<std::string> missing_media() const;
 
     Micros duration() const;
     double fps() const { return double(fps_num) / fps_den; }

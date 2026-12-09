@@ -608,6 +608,55 @@ bool Project::media_used(const std::string &path) const {
     return false;
 }
 
+int Project::relink(const std::string &from, const MediaItem &item) {
+    int n = 0;
+    for (auto &t : tracks)
+        for (auto &c : t.clips)
+            if (c.path == from) {
+                c.path = item.path;
+                if (c.kind == ClipKind::Media && item.duration > 0)
+                    c.source_length = std::max(item.duration, c.out);
+                ++n;
+            }
+    bool had = false;
+    for (auto it = media.begin(); it != media.end();) {
+        if (it->path == from || it->path == item.path) {
+            if (!had) {
+                *it = item;
+                had = true;
+                ++it;
+            } else {
+                it = media.erase(it);
+            }
+        } else {
+            ++it;
+        }
+    }
+    if (!had && n > 0)
+        media.push_back(item);
+    touch();
+    return n;
+}
+
+std::vector<std::string> Project::missing_media() const {
+    std::vector<std::string> out;
+    auto add = [&](const std::string &p) {
+        if (p.empty() || std::find(out.begin(), out.end(), p) != out.end())
+            return;
+        if (FILE *f = std::fopen(p.c_str(), "rb")) {
+            std::fclose(f);
+            return;
+        }
+        out.push_back(p);
+    };
+    for (const auto &m : media)
+        add(m.path);
+    for (const auto &t : tracks)
+        for (const auto &c : t.clips)
+            add(c.path);
+    return out;
+}
+
 bool Project::remove_media(const std::string &path) {
     if (media_used(path))
         return false;

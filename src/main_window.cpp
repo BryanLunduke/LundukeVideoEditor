@@ -178,6 +178,14 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     });
     inspector_->signal_transition.connect([this](TransitionType type) { cmd_transition(type); });
     bin_->signal_activate.connect([this](const std::string &id) { place_from_bin(id); });
+    bin_->signal_locate.connect([this](const std::string &path) {
+        if (locate_media(path)) {
+            const auto rest = editor_.project.missing_media();
+            if (!rest.empty())
+                offer_relink(rest);
+        }
+    });
+    bin_->signal_remove.connect([this](const std::string &path) { cmd_remove_media(path); });
     inspector_->signal_compare.connect([this](bool on) { preview_->set_compare(on); });
     preview_->signal_fullscreen.connect([this] { cmd_fullscreen(); });
     preview_->signal_edit_text.connect([this] { inspector_->show_text_tab(); });
@@ -322,6 +330,13 @@ void MainWindow::build_actions() {
     add_action("ripple-delete", [this] { cmd_delete(true); });
     add_action("select-none", [this] { editor_.select(0); });
     add_action("select-all", [this] { cmd_select_all(); });
+    add_action("relink", [this] {
+        const auto missing = editor_.project.missing_media();
+        if (missing.empty())
+            hint("No media is missing");
+        else
+            offer_relink(missing);
+    });
     add_action("copy", [this] { cmd_copy(false); });
     add_action("cut", [this] { cmd_copy(true); });
     add_action("paste", [this] { cmd_paste(); });
@@ -456,6 +471,7 @@ void MainWindow::build_menu() {
     item(*file, "Save _As\u2026", "save-as", "<Primary><Shift>s");
     sep(*file);
     item(*file, "_Import Media\u2026", "import", "<Primary>i");
+    item(*file, "_Relink Missing Media\u2026", "relink");
     item(*file, "_Export\u2026", "export", "<Primary>e");
     sep(*file);
     item(*file, "Project Se_ttings\u2026", "project-settings");
@@ -789,16 +805,8 @@ bool MainWindow::open_project(const std::string &path) {
         message(*this, "Could not open \u201c" + Glib::path_get_basename(path) + "\u201d", error);
         return false;
     }
-    if (!missing.empty()) {
-        std::string list;
-        for (std::size_t i = 0; i < missing.size() && i < 8; ++i)
-            list += missing[i] + "\n";
-        if (missing.size() > 8)
-            list += "\u2026and " + std::to_string(missing.size() - 8) + " more\n";
-        message(*this, std::to_string(missing.size()) + " media file(s) are missing",
-                list + "\nThe clips stay on the timeline and show as offline. Put the files back and reopen the project.",
-                Gtk::MESSAGE_WARNING);
-    }
+    if (!missing.empty())
+        offer_relink(missing);
     timeline_->zoom_to_fit();
     preview_->seek(0);
     hint("Opened " + path);
@@ -1246,6 +1254,94 @@ void MainWindow::cmd_duplicate() {
     hint("Duplicated " + std::to_string(made.size()) + " clip(s)");
 }
 
+void MainWindow::offer_relink(const std::vector<std::string> &first) {
+    std::vector<std::string> missing = first;
+    while (!missing.empty()) {
+        std::string list;
+        for (std::size_t i = 0; i < missing.size() && i < 8; ++i)
+            list += Glib::path_get_basename(missing[i]) + "   (" + Glib::path_get_dirname(missing[i]) + ")\n";
+        if (missing.size() > 8)
+            list += "\u2026and " + std::to_string(missing.size() - 8) + " more\n";
+        Gtk::MessageDialog d(*this, std::to_string(missing.size()) + " media file(s) are missing", false,
+                             Gtk::MESSAGE_WARNING, Gtk::BUTTONS_NONE, true);
+        d.set_secondary_text(list + "\nLocate the first one and the others in the same folder are found too. "
+                             "Until then the clips stay on the timeline and show as offline.");
+        d.add_button("_Later", Gtk::RESPONSE_CANCEL);
+        d.add_button("_Locate\u2026", Gtk::RESPONSE_ACCEPT)->get_style_context()->add_class("suggested-action");
+        d.set_default_response(Gtk::RESPONSE_ACCEPT);
+        const int r = d.run();
+        d.hide();
+        if (r != Gtk::RESPONSE_ACCEPT || !locate_media(missing.front()))
+            return;
+        missing = editor_.project.missing_media();
+    }
+    hint("All media found");
+}
+
+bool MainWindow::locate_media(const std::string &from) {
+    const std::string name = Glib::path_get_basename(from);
+    Gtk::FileChooserDialog d(*this, "Locate \u201c" + name + "\u201d", Gtk::FILE_CHOOSER_ACTION_OPEN);
+    d.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
+    d.add_button("_Use This File", Gtk::RESPONSE_ACCEPT);
+    std::string start = Glib::path_get_dirname(from);
+    if (!Glib::file_test(start, Glib::FILE_TEST_IS_DIR))
+        start = editor_.path().empty() ? Glib::get_home_dir() : Glib::path_get_dirname(editor_.path());
+    d.set_current_folder(start);
+    if (d.run() != Gtk::RESPONSE_ACCEPT)
+        return false;
+    const std::string chosen = d.get_filename();
+    d.hide();
+    MediaItem item;
+    std::string error;
+    if (!probe_media(chosen, item, &error)) {
+        message(*this, "Can't use \u201c" + Glib::path_get_basename(chosen) + "\u201d", error);
+        return false;
+    }
+    // The same folder probably holds the other missing files too.
+    std::vector<std::pair<std::string, MediaItem>> found = {{from, item}};
+    const std::string folder = Glib::path_get_dirname(chosen);
+    for (const auto &m : editor_.project.missing_media()) {
+        if (m == from)
+            continue;
+        const std::string cand = Glib::build_filename(folder, Glib::path_get_basename(m));
+        MediaItem mi;
+        if (Glib::file_test(cand, Glib::FILE_TEST_EXISTS) && probe_media(cand, mi, nullptr))
+            found.push_back({m, mi});
+    }
+    std::string shorter;
+    editor_.edit(found.size() > 1 ? "Relink media files" : "Relink media", [&](Project &p) {
+        for (const auto &[old_path, mi] : found) {
+            for (const auto &t : p.tracks)
+                for (const auto &c : t.clips)
+                    if (c.path == old_path && c.kind == ClipKind::Media && mi.duration > 0 &&
+                        c.out > mi.duration + p.frame_time(1))
+                        shorter = mi.name;
+            p.relink(old_path, mi);
+        }
+        return true;
+    });
+    for (const auto &f : found)
+        editor_.analyzer.add(f.second);
+    std::string msg = "Relinked \u201c" + name + "\u201d";
+    if (found.size() > 1)
+        msg += " and found " + std::to_string(found.size() - 1) + " more in the same folder";
+    if (!shorter.empty())
+        msg += ". Note: \u201c" + shorter + "\u201d is shorter than before; clips past its end hold the last frame.";
+    hint(msg);
+    return true;
+}
+
+void MainWindow::cmd_remove_media(const std::string &path) {
+    if (editor_.project.media_used(path)) {
+        hint("That file is used on the timeline. Delete its clips first, then remove it from the project.");
+        return;
+    }
+    const MediaItem *m = editor_.project.media_item(path);
+    const std::string name = m ? m->name : Glib::path_get_basename(path);
+    if (editor_.edit("Remove from project", [&](Project &p) { return p.remove_media(path); }))
+        hint("Removed \u201c" + name + "\u201d from the project (the file itself is untouched)");
+}
+
 void MainWindow::cmd_select_all() {
     std::vector<int> ids;
     for (const auto &t : editor_.project.tracks)
@@ -1488,6 +1584,19 @@ void MainWindow::clip_menu(int clip, GdkEventButton *e) {
     auto *fx = Gtk::manage(new Gtk::MenuItem("_Effects", true));
     fx->set_submenu(*effects_menu());
     context_menu_.append(*fx);
+    if (const Clip *cc = editor_.project.clip(clip); cc && !cc->path.empty() &&
+                                                    !Glib::file_test(cc->path, Glib::FILE_TEST_EXISTS)) {
+        auto *loc = Gtk::manage(new Gtk::MenuItem("_Locate Missing Media\u2026", true));
+        const std::string path = cc->path;
+        loc->signal_activate().connect([this, path] {
+            if (locate_media(path)) {
+                const auto rest = editor_.project.missing_media();
+                if (!rest.empty())
+                    offer_relink(rest);
+            }
+        });
+        context_menu_.append(*loc);
+    }
     auto *props = Gtk::manage(new Gtk::MenuItem("_Properties", true));
     props->signal_activate().connect([this, clip] {
         const Clip *c = editor_.project.clip(clip);

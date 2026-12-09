@@ -20,6 +20,8 @@ public:
     void refresh();
     sigc::signal<void(std::string)> signal_activate;  // place on the timeline
     sigc::signal<void()> signal_import;
+    sigc::signal<void(std::string)> signal_locate;  // find a missing file
+    sigc::signal<void(std::string)> signal_remove;  // take it out of the project
 
 private:
     void rebuild();
@@ -41,4 +43,6 @@ private:
     std::string selected_;     // path of the selected tile
     std::map<std::string, std::pair<Glib::RefPtr<Gdk::Pixbuf>, lve::ThumbStrip>> strips_;
     sigc::connection changed_, media_;
+    Gtk::Menu menu_;
+    void tile_menu(const std::string &path, GdkEventButton *e);
 };

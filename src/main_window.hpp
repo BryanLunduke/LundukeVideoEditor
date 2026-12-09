@@ -92,6 +92,11 @@ private:
     void cmd_paste();
     void cmd_duplicate();
     void cmd_select_all();
+    // Relink missing media: ask for a file's new place, then find the other
+    // missing files in the same folder. offer_relink shows the list first.
+    void offer_relink(const std::vector<std::string> &missing);
+    bool locate_media(const std::string &path);
+    void cmd_remove_media(const std::string &path);
     void cmd_fullscreen();
     void cmd_shortcuts();
     void cmd_about();
