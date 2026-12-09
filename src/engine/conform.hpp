@@ -105,8 +105,9 @@ std::string conform_proxy_file(const std::string &path, const ConformPlan &plan,
 // Is there anything to make a conform proxy of?
 bool conform_proxy_wanted(const ConformPlan &plan);
 // Renders it (atomically). wait() is called between frames (the analyzer
-// pauses there while the preview plays).
+// pauses there while the preview plays); progress 0..1.
 bool render_conform_proxy(const std::string &path, const ConformPlan &plan, int width, const std::string &dst,
-                          const std::atomic<bool> *stop, const std::function<void()> &wait, std::string *error);
+                          const std::atomic<bool> *stop, const std::function<void()> &wait, std::string *error,
+                          const std::function<void(double)> &progress = nullptr);
 
 }  // namespace lve

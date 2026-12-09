@@ -377,7 +377,7 @@ void Analyzer::run() {
                                           if (paused_)
                                               wait_unpaused();
                                       },
-                                      &err) &&
+                                      &err, [this](double v) { progress_ = v; }) &&
                 err != "cancelled")
                 std::fprintf(stderr, "lunduke-video-editor: conform proxy for %s: %s\n", job.path.c_str(), err.c_str());
             {

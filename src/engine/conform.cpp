@@ -600,7 +600,8 @@ std::string conform_proxy_file(const std::string &path, const ConformPlan &plan,
 }
 
 bool render_conform_proxy(const std::string &path, const ConformPlan &plan, int width, const std::string &dst,
-                          const std::atomic<bool> *stop, const std::function<void()> &wait, std::string *error) {
+                          const std::atomic<bool> *stop, const std::function<void()> &wait, std::string *error,
+                          const std::function<void(double)> &progress) {
     const std::string tmp = dst.substr(0, dst.size() - 4) + ".part.mp4";
     SwsContext *sws = nullptr;
     try {
@@ -660,6 +661,8 @@ bool render_conform_proxy(const std::string &path, const ConformPlan &plan, int 
             sws_scale(sws, f->data, f->linesize, 0, f->height, pf->data, pf->linesize);
             pf->pts = k;
             writer->video(pf.get());
+            if (progress && dur > 0)
+                progress(std::min(1.0, double(t) / double(dur)));
         }
         sws_freeContext(sws);
         sws = nullptr;
