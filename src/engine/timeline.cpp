@@ -1961,17 +1961,10 @@ int Project::nest_clips(const std::vector<int> &sel, const std::string &name) {
     return s.id;
 }
 
-std::string format_time(Micros t, double fps) {
-    if (t < 0)
-        t = 0;
-    const long long total_frames = (long long)std::floor(double(t) / kSecond * fps + 1e-6);
-    const int ifps = std::max(1, int(std::lround(fps)));
-    const long long secs = total_frames / ifps;
-    const int frames = int(total_frames % ifps);
-    char buf[48];
-    std::snprintf(buf, sizeof buf, "%lld:%02lld.%02d", secs / 60, secs % 60, frames);
-    return buf;
-}
+// Review-1 V1: one time format on screen. Everything the window shows uses
+// the transport's HH:MM:SS:FF timecode (the old m:ss.ff read like hundredths
+// next to the ruler's seconds).
+std::string format_time(Micros t, double fps) { return format_timecode(t, fps); }
 
 std::string format_timecode(Micros t, double fps) {
     if (t < 0)

@@ -60,14 +60,18 @@ void rounded_rect(const Cairo::RefPtr<Cairo::Context> &cr, double x, double y, d
 
 double ease_out(double t) { return 1 - std::pow(1 - std::clamp(t, 0.0, 1.0), 3); }
 
-std::string tick_label(double secs) {
-    char buf[32];
-    const int s = int(std::floor(secs + 1e-6));
-    const int frac = int(std::lround((secs - s) * 100));
-    if (frac > 0 && frac < 100)
-        std::snprintf(buf, sizeof buf, "%d:%02d.%02d", s / 60, s % 60, frac);
+// The same HH:MM:SS[:FF] timecode as the transport (review-1 V1): frames
+// only on ticks that fall between whole seconds.
+std::string tick_label(double secs, double fps) {
+    char buf[40];
+    const int ifps = std::max(1, int(std::lround(fps)));
+    const long long total = (long long)std::llround(secs * ifps);
+    const long long s = total / ifps;
+    const int f = int(total % ifps);
+    if (f != 0)
+        std::snprintf(buf, sizeof buf, "%02lld:%02lld:%02lld:%02d", s / 3600, (s / 60) % 60, s % 60, f);
     else
-        std::snprintf(buf, sizeof buf, "%d:%02d", s / 60, s % 60);
+        std::snprintf(buf, sizeof buf, "%02lld:%02lld:%02lld", s / 3600, (s / 60) % 60, s % 60);
     return buf;
 }
 
@@ -1110,7 +1114,7 @@ void TimelineView::draw_ruler(const Cairo::RefPtr<Cairo::Context> &cr, int w) {
             cr->line_to(xm, kRuler);
         }
         cr->stroke();
-        auto layout = canvas_.create_pango_layout(tick_label(s));
+        auto layout = canvas_.create_pango_layout(tick_label(s, p.fps()));
         layout->set_font_description(fd);
         cr->move_to(x + 4, kRuler - 22);
         cr->set_source_rgb(0.72, 0.76, 0.82);
