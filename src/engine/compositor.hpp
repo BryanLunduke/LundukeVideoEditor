@@ -121,6 +121,14 @@ private:
         std::uint32_t dip_rgb = 0;
         int dip_x = 0, dip_y = 0;
         FramePtr solid;
+        // Zoom keyframes (P5). built_zoom: the zoom baked into the graph.
+        // zoom_live: the scale filter `scaler` is resized per frame instead,
+        // from the unzoomed placement base_*; sent_w/h is its size now.
+        double built_zoom = 1.0;
+        bool zoom_live = false;
+        std::string scaler;
+        int base_x = 0, base_y = 0, base_w = 0, base_h = 0;
+        int sent_w = 0, sent_h = 0;
     };
     struct Graph {
         AVFilterGraph *graph = nullptr;

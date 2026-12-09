@@ -570,14 +570,40 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
                 std::snprintf(buf, sizeof buf, "scale=%d:%d", pl.w, pl.h);
                 parts.push_back(buf);
             }
+            in.built_zoom = zoom;
         } else {
             pl = place_picture(project_, c, sw, sh, sar, opt_.scale, true);
+            const Placement unzoomed = pl;
             zoomed(pl);
-            // The scale also brings full-range sources to limited range;
-            // the matrix, gamut and HDR conversion follow (FW1).
-            std::snprintf(buf, sizeof buf, "scale=%d:%d:%s,setsar=1", pl.w, pl.h, range_args(in.tags).c_str());
-            parts.push_back(buf);
             const std::string cs = to_working(in.tags, work_);
+            // Animated zoom on a plain picture (no colour conversion, grade,
+            // LUT, effects, alpha plane or rotation after the scale): the
+            // graph is built once and each frame resizes the scale and
+            // moves the overlay with commands, instead of a new graph per
+            // frame (review-1 P5). Anything else rebuilds when the zoom
+            // changes, as before.
+            const Track *ztr = project_.track_of(c.id);
+            in.zoom_live = c.has_keys("scale") && !in.outgoing && !project_.needs_alpha(c) && !rotated(c) &&
+                           cs.empty() &&
+                           (!opt_.effects || (c.effects.empty() && grade_filter(c.grade, work_).empty() &&
+                                              (!ztr || ztr->lut.empty())));
+            in.built_zoom = zoom;
+            if (in.zoom_live) {
+                in.base_x = unzoomed.x;
+                in.base_y = unzoomed.y;
+                in.base_w = unzoomed.w;
+                in.base_h = unzoomed.h;
+                in.sent_w = pl.w;
+                in.sent_h = pl.h;
+                in.scaler = "scale@z" + si;
+                std::snprintf(buf, sizeof buf, "%s=%d:%d:%s,setsar=1", in.scaler.c_str(), pl.w, pl.h,
+                              range_args(in.tags).c_str());
+            } else {
+                // The scale also brings full-range sources to limited range;
+                // the matrix, gamut and HDR conversion follow (FW1).
+                std::snprintf(buf, sizeof buf, "scale=%d:%d:%s,setsar=1", pl.w, pl.h, range_args(in.tags).c_str());
+            }
+            parts.push_back(buf);
             if (!cs.empty())
                 parts.push_back(cs);
             if (opt_.effects) {
@@ -593,7 +619,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             // size) is cut to what shows, so the overlay and padding never
             // reach outside the frame. Not one that moves: the overlay
             // brings the hidden part in as it goes.
-            if (!rotated(c) && !c.has_keys("x") && !c.has_keys("y") &&
+            if (!rotated(c) && !c.has_keys("x") && !c.has_keys("y") && !in.zoom_live &&
                 (pl.x < 0 || pl.y < 0 || pl.x + pl.w > cw_ || pl.y + pl.h > ch_)) {
                 const int vx = std::max(0, -pl.x) & ~1, vy = std::max(0, -pl.y) & ~1;
                 const int vw = (std::min(pl.w, cw_ - pl.x) - vx) & ~1, vh = (std::min(pl.h, ch_ - pl.y) - vy) & ~1;
@@ -739,13 +765,26 @@ double Compositor::zoom_of(const Clip &c) const {
 
 Compositor::Graph *Compositor::graph_for(const std::vector<Layer> &layers) {
     std::string key = std::to_string(project_.revision());
-    for (const auto &l : layers) {
+    for (const auto &l : layers)
         key += "|" + std::to_string(l.clip->id) + (l.outgoing ? "o" : "");
-        if (l.clip->has_keys("scale"))
-            key += "z" + std::to_string(std::lround(zoom_of(*l.clip) * 500));
-    }
+    // A layer whose zoom is baked into the graph needs a graph built at this
+    // zoom; live-zoom layers follow it with commands (see render()).
+    auto zoom_ok = [&](const Graph &g) {
+        for (const auto &in : g.inputs) {
+            if (in.zoom_live || in.adjust || in.dip_for || in.clip == 0 || in.outgoing)
+                continue;
+            const Clip &c = clip_of(in.clip);
+            if (c.has_keys("scale") && zoom_of(c) != in.built_zoom)
+                return false;
+        }
+        return true;
+    };
     for (auto it = graphs_.begin(); it != graphs_.end(); ++it) {
         if ((*it)->key == key) {
+            if (!zoom_ok(**it)) {
+                graphs_.erase(it);
+                break;
+            }
             graphs_.splice(graphs_.begin(), graphs_, it);
             return graphs_.front().get();
         }
@@ -890,6 +929,22 @@ FramePtr Compositor::render(Micros t) {
                     in.still_key = key;
                 }
                 f = in.still_scaled.get();
+            }
+            // Live zoom (P5): resize the scale and keep the picture centred.
+            if (in.zoom_live && !in.scaler.empty()) {
+                const double z = zoom_of(c);
+                const int w = std::max(2, even(in.base_w * z)), h = std::max(2, even(in.base_h * z));
+                if (w != in.sent_w || h != in.sent_h) {
+                    char v[32];
+                    std::snprintf(v, sizeof v, "%d", w);
+                    avfilter_graph_send_command(g->graph, in.scaler.c_str(), "w", v, nullptr, 0, 0);
+                    std::snprintf(v, sizeof v, "%d", h);
+                    avfilter_graph_send_command(g->graph, in.scaler.c_str(), "h", v, nullptr, 0, 0);
+                    in.sent_w = w;
+                    in.sent_h = h;
+                }
+                in.x = in.base_x - (w - in.base_w) / 2;
+                in.y = in.base_y - (h - in.base_h) / 2;
             }
             // Text animation moves the overlay.
             if (!in.overlay.empty()) {
