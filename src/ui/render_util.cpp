@@ -4,6 +4,7 @@
 #include "../engine/compositor.hpp"
 #include "../engine/overlay_render.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -40,7 +41,7 @@ const std::vector<std::string> &title_presets() {
     return v;
 }
 
-Clip title_preset(const std::string &preset, const Project &p, Micros t) {
+Clip title_preset(const std::string &preset, const Project &p, Micros t, double text_scale) {
     Clip c;
     c.kind = ClipKind::Text;
     c.fit = false;
@@ -72,6 +73,8 @@ Clip title_preset(const std::string &preset, const Project &p, Micros t) {
         s.text = "Name Here\nTitle or topic";
         s.anim_in = TextAnim::SlideUp;
     }
+    if (text_scale != 1.0)
+        s.size = std::max(1.0, std::round(s.size * text_scale));
     c.name = s.text.substr(0, s.text.find('\n'));
     int w = 0, h = 0;
     text_size(s, 1.0, w, h);
@@ -88,19 +91,35 @@ Clip title_preset(const std::string &preset, const Project &p, Micros t) {
     return c;
 }
 
-Glib::RefPtr<Gdk::Pixbuf> title_preview(const std::string &name, int width) {
-    static std::map<std::pair<std::string, int>, Glib::RefPtr<Gdk::Pixbuf>> cache;
-    auto key = std::make_pair(name, width);
+Glib::RefPtr<Gdk::Pixbuf> title_preview(const std::string &name, int width, int height) {
+    static std::map<std::pair<std::string, std::pair<int, int>>, Glib::RefPtr<Gdk::Pixbuf>> cache;
+    auto key = std::make_pair(name, std::make_pair(width, height));
     auto it = cache.find(key);
     if (it != cache.end())
         return it->second;
     Project p;
-    // A half-size frame, so the text in a small tile is readable (a 36 px
-    // caption in 1080p would be two pixels tall at tile size).
-    p.width = 1280;
-    p.height = 720;
+    // A small frame, so the text in a tile about 130 px wide is readable (a
+    // 36 px caption in 1080p would be two pixels tall at tile size). The
+    // small presets also get larger text here, or they are a smudge.
+    // The frame takes the tile's shape, so a title near the bottom edge is
+    // not cut off when the tile is wider than 16:9.
+    p.width = 960;
+    p.height = 540;
+    if (width > 0 && height > 0)
+        p.height = std::clamp(int(std::lround(960.0 * height / width / 2)) * 2, 360, 720);
     const int tr = p.add_track(TrackKind::Overlay, "Titles");
-    Clip c = title_preset(name, p, 0);
+    const double boost = name == "Caption"       ? 1.8
+                         : name == "Lower third" ? 1.15
+                         : name == "End slate"   ? 0.8
+                                                 : 1.0;
+    Clip c = title_preset(name, p, 0, boost);
+    {
+        // Keep the whole title inside the small frame.
+        int tw = 0, th = 0;
+        text_size(c.text, 1.0, tw, th);
+        c.xf.y = std::max(0.0, std::min(c.xf.y, std::floor(p.height * 0.90 - th)));
+        c.xf.x = std::max(0.0, std::min(c.xf.x, std::floor(p.width - tw - 4.0)));
+    }
     p.add_clip(tr, c);
     // Mid-clip, after the animation in.
     auto pb = frame_pixbuf(p, 2 * kSecond, width);

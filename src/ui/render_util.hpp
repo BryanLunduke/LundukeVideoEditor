@@ -19,9 +19,11 @@ Glib::RefPtr<Gdk::Pixbuf> frame_pixbuf(const lve::Project &p, lve::Micros t, int
 
 const std::vector<std::string> &title_presets();
 // A text clip for preset `name`, placed for the project's size, starting at t.
-lve::Clip title_preset(const std::string &name, const lve::Project &p, lve::Micros t);
+// text_scale enlarges the text (gallery previews only; 1.0 for real titles).
+lve::Clip title_preset(const std::string &name, const lve::Project &p, lve::Micros t, double text_scale = 1.0);
 // A preview of a title preset on a dark backdrop, `width` pixels wide.
-Glib::RefPtr<Gdk::Pixbuf> title_preview(const std::string &name, int width);
+// A preview of a title preset for a gallery tile WIDTH x HEIGHT (HEIGHT 0: 16:9).
+Glib::RefPtr<Gdk::Pixbuf> title_preview(const std::string &name, int width, int height = 0);
 
 // Title looks for the Text card: name, and how they change a style.
 struct TitleLook {

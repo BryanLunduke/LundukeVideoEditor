@@ -381,8 +381,9 @@ void MediaBin::build_titles() {
             theme::rounded_rect(cr, 0.5, 0.5, w - 1, h - 1, 7);
             cr->save();
             cr->clip();
-            if (auto pb = ui::title_preview(name, int(w))) {
+            if (auto pb = ui::title_preview(name, int(w), int(h))) {
                 const double s = std::max(w / pb->get_width(), h / pb->get_height());
+                cr->translate((w - pb->get_width() * s) / 2, (h - pb->get_height() * s) / 2);
                 cr->scale(s, s);
                 Gdk::Cairo::set_source_pixbuf(cr, pb, 0, 0);
                 cr->paint();
