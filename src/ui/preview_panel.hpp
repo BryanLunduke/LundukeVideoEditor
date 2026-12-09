@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+// The middle of Layout A: the preview picture with on-picture handles for
+// text, images and picture-in-picture, the transport, quality, monitor
+// volume, fullscreen and the level meters.
+
+#include "../editor.hpp"
+#include "../preview/preview_area.hpp"
+#include "../preview/preview_engine.hpp"
+
+#include <gtkmm.h>
+
+#include <chrono>
+#include <map>
+#include <memory>
+
+class PreviewPanel : public Gtk::Box {
+public:
+    explicit PreviewPanel(Editor &editor);
+    ~PreviewPanel() override;
+
+    lve::PreviewEngine &engine() { return *engine_; }
+    PreviewArea &area() { return area_; }
+
+    void toggle_play();
+    void play(double speed);
+    void pause();
+    // J/K/L: L faster forward, J faster backward, K pause.
+    void shuttle(int dir);
+    void step(int frames);
+    void seek(lve::Micros t);
+    void set_quality(const std::string &id);  // "full", "half", "quarter"
+    std::string quality() const { return quality_.get_active_id(); }
+    void set_compare(bool on);
+    void set_safe_area(bool on);
+
+    sigc::signal<void()> signal_fullscreen;
+    sigc::signal<void()> signal_edit_text;  // double-click a text clip
+
+    // Measurements (bench and status bar).
+    double last_seek_ms() const { return last_seek_ms_; }
+    double last_edit_ms() const { return last_edit_ms_; }
+    std::function<void()> on_seek_shown, on_edit_shown;
+
+private:
+    struct Box {
+        double x = 0, y = 0, w = 0, h = 0;
+    };
+    void on_frame();
+    void on_drawn();
+    void update_time();
+    void update_play_button();
+    bool tick();
+    bool picture_rect(double &x, double &y, double &w, double &h) const;
+    bool clip_box(const lve::Clip &c, Box &out);
+    int hit(double wx, double wy, int *corner);
+    bool on_overlay_draw(const Cairo::RefPtr<Cairo::Context> &cr);
+    bool on_press(GdkEventButton *e);
+    bool on_motion(GdkEventMotion *e);
+    bool on_release(GdkEventButton *e);
+    bool on_meter_draw(const Cairo::RefPtr<Cairo::Context> &cr);
+
+    Editor &editor_;
+    std::unique_ptr<lve::PreviewEngine> engine_;
+    Glib::Dispatcher frame_ready_;
+    Gtk::Overlay overlay_;
+    PreviewArea area_;
+    Gtk::DrawingArea handles_;
+    Gtk::DrawingArea meters_;
+    Gtk::Box picture_row_{Gtk::ORIENTATION_HORIZONTAL};
+    Gtk::Box bar_{Gtk::ORIENTATION_HORIZONTAL, 4};
+    Gtk::Label time_;
+    Gtk::Button *start_ = nullptr, *back_ = nullptr, *play_ = nullptr, *fwd_ = nullptr, *end_ = nullptr,
+                *full_ = nullptr;
+    Gtk::ComboBoxText quality_;
+    Gtk::Scale volume_{Gtk::ORIENTATION_HORIZONTAL};
+    Gtk::Label speed_;
+    sigc::connection tick_;
+
+    std::map<std::string, std::pair<int, int>> image_sizes_;
+    bool compare_ = false;
+    bool safe_area_ = true;
+
+    // On-picture drag.
+    int drag_clip_ = 0;
+    int drag_corner_ = -1;  // -1 move, 0..3 resize from that corner
+    double press_x_ = 0, press_y_ = 0;
+    lve::Transform drag_base_;
+    Box drag_box_;
+    bool dragging_ = false;
+
+    std::uint64_t shown_seek_ = 0;
+    std::chrono::steady_clock::time_point seek_time_{}, edit_time_{};
+    bool edit_pending_ = false;
+    double last_seek_ms_ = 0, last_edit_ms_ = 0;
+    float peak_hold_[2] = {0, 0};
+};

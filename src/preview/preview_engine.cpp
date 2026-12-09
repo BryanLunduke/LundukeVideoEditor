@@ -2,13 +2,26 @@
 
 #include "preview_engine.hpp"
 
-#include <cstdio>
+#include "../engine/audio_mixer.hpp"
+#include "audio_output.hpp"
+
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <deque>
 
 namespace lve {
 
 using Clock = std::chrono::steady_clock;
+
+namespace {
+
+std::int64_t now_us() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+}
+
+}  // namespace
 
 PreviewEngine::PreviewEngine(Project &project, std::mutex &project_mutex)
     : project_(project), project_mutex_(project_mutex) {
@@ -16,6 +29,7 @@ PreviewEngine::PreviewEngine(Project &project, std::mutex &project_mutex)
 }
 
 PreviewEngine::~PreviewEngine() {
+    stop_audio();
     {
         std::lock_guard<std::mutex> lock(mutex_);
         quit_ = true;
@@ -24,32 +38,100 @@ PreviewEngine::~PreviewEngine() {
     thread_.join();
 }
 
-void PreviewEngine::set_quality(double scale, bool proxies) {
+void PreviewEngine::set_quality(double scale) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         scale_ = scale;
-        proxies_ = proxies;
-        quality_changed_ = true;
+        rebuild_ = true;
         dirty_ = true;
     }
     cv_.notify_all();
 }
 
-void PreviewEngine::play() {
-    playing_ = true;
-    seek(position_);
+void PreviewEngine::set_proxy_lookup(std::function<std::string(const std::string &)> fn) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    proxy_for_ = std::move(fn);
+    rebuild_ = true;
+    dirty_ = true;
 }
 
-void PreviewEngine::pause() { playing_ = false; }
+void PreviewEngine::media_changed() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        rebuild_ = true;
+        dirty_ = true;
+    }
+    cv_.notify_all();
+}
+
+void PreviewEngine::set_compare(bool on) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        compare_ = on;
+        dirty_ = true;
+    }
+    cv_.notify_all();
+}
+
+std::string PreviewEngine::sound_error() {
+    std::lock_guard<std::mutex> lock(error_mutex_);
+    return sound_error_;
+}
+
+void PreviewEngine::stop_audio() {
+    audio_stop_ = true;
+    if (audio_thread_.joinable())
+        audio_thread_.join();
+    audio_running_ = false;
+    meters_[0] = meters_[1] = 0.f;
+}
+
+void PreviewEngine::play(double speed) {
+    stop_audio();
+    const Micros start = position_;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        speed_ = speed;
+        playing_ = true;
+        ++play_session_;
+        ended_ = false;
+    }
+    if (std::fabs(speed - 1.0) < 1e-6 && !uncapped_) {
+        audio_stop_ = false;
+        audio_clock_ = start;
+        audio_clock_wall_ = 0;
+        audio_running_ = true;
+        audio_thread_ = std::thread([this, start] { audio_run(start); });
+    }
+    cv_.notify_all();
+}
+
+void PreviewEngine::pause() {
+    playing_ = false;
+    stop_audio();
+    cv_.notify_all();
+}
 
 std::uint64_t PreviewEngine::seek(Micros t) {
     std::uint64_t id;
+    t = std::max<Micros>(0, t);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         seek_pending_ = true;
-        seek_target_ = std::max<Micros>(0, t);
+        seek_target_ = t;
         id = ++seek_id_;
         seek_time_ = Clock::now();
+        ++play_session_;
+    }
+    position_ = t;
+    if (playing_ && audio_running_) {
+        // Sound restarts at the new place.
+        stop_audio();
+        audio_stop_ = false;
+        audio_clock_ = t;
+        audio_clock_wall_ = 0;
+        audio_running_ = true;
+        audio_thread_ = std::thread([this, t] { audio_run(t); });
     }
     cv_.notify_all();
     return id;
@@ -93,30 +175,108 @@ void PreviewEngine::publish(PreviewFrame f) {
         notify_();
 }
 
+void PreviewEngine::audio_run(Micros start) {
+    Project snap;
+    {
+        std::lock_guard<std::mutex> lock(project_mutex_);
+        snap = project_;
+    }
+    std::unique_ptr<AudioMixer> mixer;
+    try {
+        mixer = std::make_unique<AudioMixer>(snap, AV_SAMPLE_FMT_FLT, 1024);
+        mixer->seek(start);
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "preview audio: %s\n", e.what());
+        audio_running_ = false;
+        return;
+    }
+    AudioOutput out;
+    std::string err;
+    bool device = out.open(&err);
+    sound_ok_ = device;
+    if (!device) {
+        std::lock_guard<std::mutex> lock(error_mutex_);
+        sound_error_ = err;
+    }
+    const Micros duration = snap.duration();
+    const std::int64_t wall0 = now_us();
+    std::int64_t written = 0;
+    std::vector<float> buf;
+    while (!audio_stop_) {
+        {
+            std::lock_guard<std::mutex> lock(project_mutex_);
+            if (project_.revision() != snap.revision()) {
+                snap = project_;
+                mixer->project_changed();
+            }
+        }
+        FramePtr f;
+        try {
+            f = mixer->next();
+        } catch (const std::exception &e) {
+            std::fprintf(stderr, "preview audio: %s\n", e.what());
+            break;
+        }
+        const int n = f->nb_samples;
+        const float vol = monitor_volume_;
+        buf.assign(reinterpret_cast<const float *>(f->data[0]), reinterpret_cast<const float *>(f->data[0]) + 2 * n);
+        if (vol < 0.999f)
+            for (auto &s : buf)
+                s *= vol;
+        meters_[0] = mixer->peak(0) * vol;
+        meters_[1] = mixer->peak(1) * vol;
+        if (device && !out.write(buf.data(), n)) {
+            device = false;
+            sound_ok_ = false;
+        }
+        written += n;
+        std::int64_t played;
+        if (device) {
+            played = out.played();
+        } else {
+            // No sound card: pace by the wall clock.
+            const std::int64_t due = wall0 + av_rescale(written, kSecond, AudioMixer::kRate);
+            const std::int64_t wait = due - now_us() - 20000;
+            if (wait > 0)
+                std::this_thread::sleep_for(std::chrono::microseconds(wait));
+            played = std::min(written, av_rescale(now_us() - wall0, AudioMixer::kRate, kSecond));
+        }
+        audio_clock_ = start + av_rescale(played, kSecond, AudioMixer::kRate);
+        audio_clock_wall_ = now_us();
+        if (start + av_rescale(written, kSecond, AudioMixer::kRate) > duration + kSecond / 4)
+            break;
+    }
+    out.close();
+    meters_[0] = meters_[1] = 0.f;
+    audio_running_ = false;
+}
+
 void PreviewEngine::run() {
     std::deque<Clock::time_point> recent;
     Clock::time_point play_wall{};
     Micros play_base = 0;
-    std::int64_t last_frame = -1;
-    bool was_playing = false;
+    std::int64_t last_frame = INT64_MIN;
+    std::uint64_t session = 0;
 
     for (;;) {
-        bool do_seek = false, do_dirty = false, rebuild = false;
+        bool do_seek = false, do_dirty = false, rebuild = false, compare;
         Micros target = 0;
         std::uint64_t sid = 0;
         Clock::time_point stime{};
         double scale;
-        bool proxies;
+        std::function<std::string(const std::string &)> proxy_for;
+        std::uint64_t cur_session;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             cv_.wait_for(lock, std::chrono::milliseconds(playing_ ? 2 : 200),
                          [&] { return quit_ || seek_pending_ || dirty_ || playing_; });
             if (quit_)
                 return;
-            rebuild = quality_changed_;
-            quality_changed_ = false;
+            rebuild = rebuild_;
+            rebuild_ = false;
             scale = scale_;
-            proxies = proxies_;
+            proxy_for = proxy_for_;
+            compare = compare_;
             if (seek_pending_) {
                 do_seek = true;
                 seek_pending_ = false;
@@ -126,6 +286,7 @@ void PreviewEngine::run() {
             }
             do_dirty = dirty_;
             dirty_ = false;
+            cur_session = play_session_;
         }
 
         {
@@ -136,67 +297,102 @@ void PreviewEngine::run() {
         if (rebuild || !comp_) {
             CompositorOptions co;
             co.scale = scale;
-            co.use_proxies = proxies;
             co.out_format = AV_PIX_FMT_RGBA;
+            co.fast_scaling = true;
+            if (scale < 0.99)
+                co.proxy_for = proxy_for;
             comp_ = std::make_unique<Compositor>(snapshot_, co);
+            co.effects = false;
+            before_ = std::make_unique<Compositor>(snapshot_, co);
         }
         const Micros duration = snapshot_.duration();
-        const Micros frame_us = snapshot_.frame_time(1);
+        const Micros frame_us = std::max<Micros>(1, snapshot_.frame_time(1));
+        const double speed = speed_;
 
         Micros t;
         PreviewFrame out;
+        bool stop_now = false;
         if (do_seek) {
             t = std::min(target, std::max<Micros>(0, duration - frame_us));
             out.seek_id = sid;
             out.seek_requested = stime;
             play_wall = Clock::now();
             play_base = t;
+            session = cur_session;
+            last_frame = INT64_MIN;
         } else if (playing_) {
-            if (!was_playing) {
+            if (session != cur_session) {
+                session = cur_session;
                 play_wall = Clock::now();
                 play_base = position_;
+                last_frame = INT64_MIN;
             }
             std::int64_t k;
             if (uncapped_) {
-                k = last_frame + 1;
+                k = last_frame == INT64_MIN ? play_base / frame_us : last_frame + 1;
             } else {
-                const Micros now = play_base + std::chrono::duration_cast<std::chrono::microseconds>(
-                                                   Clock::now() - play_wall)
-                                                   .count();
-                k = now / frame_us;
+                Micros now;
+                if (audio_running_ && audio_clock_wall_ != 0) {
+                    // The sound card's clock, smoothed between its updates.
+                    now = audio_clock_ + std::min<std::int64_t>(40000, now_us() - audio_clock_wall_);
+                } else {
+                    const double el = std::chrono::duration<double, std::micro>(Clock::now() - play_wall).count();
+                    now = play_base + Micros(el * speed);
+                }
+                k = now >= 0 ? now / frame_us : -1;
                 if (k == last_frame) {
                     // Too early for the next frame: wait for it, or for a seek.
-                    was_playing = true;
-                    const Micros wait = std::max<Micros>(500, (k + 1) * frame_us - now);
+                    const Micros wait = std::max<Micros>(500, speed > 0 ? (k + 1) * frame_us - now : 2000);
                     std::unique_lock<std::mutex> lock(mutex_);
-                    cv_.wait_for(lock, std::chrono::microseconds(wait),
-                                 [&] { return quit_ || seek_pending_ || dirty_ || quality_changed_; });
+                    cv_.wait_for(lock, std::chrono::microseconds(std::min<Micros>(wait, 20000)),
+                                 [&] { return quit_ || seek_pending_ || dirty_ || rebuild_; });
                     continue;
                 }
-                if (last_frame >= 0 && k > last_frame + 1) {
+                if (last_frame != INT64_MIN && std::llabs(k - last_frame) > 1) {
                     std::lock_guard<std::mutex> lock(frame_mutex_);
-                    stats_.skipped += k - last_frame - 1;
+                    stats_.skipped += std::llabs(k - last_frame) - 1;
                 }
             }
-            t = snapshot_.frame_time(k);
+            t = k * frame_us;
             if (t >= duration) {
-                // Loop, so a benchmark can run longer than the project.
+                if (uncapped_) {
+                    // Loop, so a benchmark can run longer than the project.
+                    t = 0;
+                    play_wall = Clock::now();
+                    play_base = 0;
+                    last_frame = INT64_MIN;
+                } else {
+                    t = std::max<Micros>(0, duration - frame_us);
+                    stop_now = true;
+                }
+            } else if (t < 0) {
                 t = 0;
-                play_wall = Clock::now();
-                play_base = 0;
-                last_frame = -1;
+                stop_now = true;
             }
         } else if (do_dirty) {
             t = position_;
         } else {
-            was_playing = false;
             continue;
         }
-        was_playing = playing_;
 
         const auto r0 = Clock::now();
         try {
             out.frame = comp_->render(t);
+            if (compare && !playing_ && out.frame) {
+                FramePtr b = before_->render(t);
+                if (b && b->width == out.frame->width && b->height == out.frame->height) {
+                    // Left half: before the effects.
+                    av_frame_make_writable(out.frame.get());
+                    const int half = out.frame->width / 2;
+                    for (int y = 0; y < out.frame->height; ++y) {
+                        std::uint8_t *dst = out.frame->data[0] + std::ptrdiff_t(y) * out.frame->linesize[0];
+                        const std::uint8_t *src = b->data[0] + std::ptrdiff_t(y) * b->linesize[0];
+                        std::memcpy(dst, src, std::size_t(half) * 4);
+                        // A thin line down the middle.
+                        std::memset(dst + std::size_t(half) * 4, 255, 4 * std::min(2, out.frame->width - half));
+                    }
+                }
+            }
         } catch (const std::exception &e) {
             std::fprintf(stderr, "preview: %s\n", e.what());
             continue;
@@ -206,6 +402,10 @@ void PreviewEngine::run() {
         out.time = t;
         position_ = t;
         last_frame = t / frame_us;
+        if (stop_now) {
+            playing_ = false;
+            ended_ = true;
+        }
 
         recent.push_back(r1);
         while (!recent.empty() && r1 - recent.front() > std::chrono::seconds(1))

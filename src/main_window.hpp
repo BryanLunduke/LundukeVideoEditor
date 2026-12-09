@@ -1,107 +1,124 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-#include "engine/timeline.hpp"
-#include "preview/preview_area.hpp"
-#include "preview/preview_engine.hpp"
-#include "preview/timeline_view.hpp"
+// Layout A (Classic), as approved in docs/PROPOSAL.md: media bin on the
+// left, preview in the middle, inspector on the right, full-width timeline
+// below, menus and a toolbar on top, a status bar at the bottom.
+
+#include "editor.hpp"
+#include "ui/export_dialog.hpp"
+#include "ui/inspector.hpp"
+#include "ui/media_bin.hpp"
+#include "ui/preview_panel.hpp"
+#include "ui/timeline_view.hpp"
 
 #include <gtkmm.h>
 
 #include <chrono>
+#include <cstdio>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <vector>
 
-// Engine spike options (lunduke-video-editor --spike DIR ...). Not a user
-// feature: they load the generated sample project into Layout A.
-struct SpikeOptions {
-    std::string dir;          // empty: plain skeleton window
-    std::string quality = "half";
-    bool proxies = false;
-    double start = 0;
-    bool play = false;
-    std::string bench_out;    // non-empty: run the scripted GUI bench, then quit
+struct WindowOptions {
+    std::string open;       // project to open at start
+    std::string bench_out;  // non-empty: run the scripted GUI bench, then quit
+    std::string quality;    // initial preview quality ("" = half)
+    bool no_recovery = false;
 };
 
-// Layout A (Classic), as approved in docs/PROPOSAL.md: media bin on the left,
-// preview in the middle, inspector on the right, full-width timeline below.
 class MainWindow : public Gtk::ApplicationWindow {
 public:
-    explicit MainWindow(SpikeOptions spike = {});
+    explicit MainWindow(WindowOptions options = {});
     ~MainWindow() override;
 
+    bool open_project(const std::string &path);
+
+protected:
+    bool on_key_press_event(GdkEventKey *e) override;
+    bool on_delete_event(GdkEventAny *e) override;
+
 private:
+    void build_actions();
     void build_menu();
-    void show_about();
-    void build_skeleton();
-    void build_spike();
-    void on_frame_ready();
-    void on_drawn();
-    bool update_stats();
-    void set_quality_from_ui();
-    void toggle_play();
-    void seek(lve::Micros t);
+    void build_toolbar();
+    void build_timeline_bar();
+    Gtk::Menu *effects_menu();
+    void add_action(const std::string &name, const sigc::slot<void()> &fn);
+    void enable(const std::string &name, bool on);
+    void update_title();
+    void update_actions();
+    void update_status();
+    void hint(const std::string &text);
+    void rebuild_recent();
+
+    // Commands.
+    bool confirm_discard();  // false: the user cancelled
+    void cmd_new();
+    void cmd_open();
+    bool cmd_save();
+    bool cmd_save_as();
+    void cmd_import();
+    void cmd_export();
+    void cmd_project_settings();
+    void cmd_split();
+    void cmd_delete(bool ripple);
+    void cmd_toggle_link();
+    void cmd_detach_audio();
+    void cmd_crossfade(bool on);
+    void cmd_add_text(const std::string &preset);
+    void cmd_add_track(lve::TrackKind kind);
+    void cmd_remove_empty_tracks();
+    void cmd_marker();
+    void cmd_set_in(bool in);
+    void cmd_nudge(int frames);
+    void cmd_fullscreen();
+    void cmd_shortcuts();
+    void cmd_about();
+    void import_files(const std::vector<std::string> &files, lve::Micros at, int track, bool place);
+    void place_from_bin(const std::string &id);
+    void clip_menu(int clip, GdkEventButton *e);
+    void check_recovery();
+    bool autosave_tick();
+
+    // Bench.
     void bench_step();
     void bench_log(const char *fmt, ...);
 
-    SpikeOptions spike_;
+    WindowOptions opt_;
+    Editor editor_;
+    Glib::RefPtr<Gio::SimpleActionGroup> actions_;
     Gtk::Box root_{Gtk::ORIENTATION_VERTICAL};
     Gtk::MenuBar menubar_;
+    Gtk::Box toolbar_{Gtk::ORIENTATION_HORIZONTAL, 4};
+    Gtk::Label project_label_;
     Gtk::Paned vertical_{Gtk::ORIENTATION_VERTICAL};
     Gtk::Paned top_left_{Gtk::ORIENTATION_HORIZONTAL};
     Gtk::Paned top_right_{Gtk::ORIENTATION_HORIZONTAL};
-    Gtk::Frame media_frame_;
-    Gtk::Frame preview_frame_;
-    Gtk::Frame inspector_frame_;
-    Gtk::Frame timeline_frame_;
-    Gtk::Label media_label_;
-    Gtk::Label preview_label_;
-    Gtk::Label inspector_label_;
-    Gtk::Label timeline_label_;
-    Gtk::Statusbar status_;
-
-    // Spike.
-    lve::Project project_;
-    std::mutex project_mutex_;
-    std::unique_ptr<lve::PreviewEngine> engine_;
-    std::unique_ptr<PreviewArea> area_;
+    std::unique_ptr<MediaBin> bin_;
+    std::unique_ptr<PreviewPanel> preview_;
+    std::unique_ptr<Inspector> inspector_;
     std::unique_ptr<TimelineView> timeline_;
-    Glib::Dispatcher frame_ready_;
-    Gtk::Box preview_box_{Gtk::ORIENTATION_VERTICAL};
-    Gtk::Box transport_{Gtk::ORIENTATION_HORIZONTAL, 4};
-    Gtk::Button play_button_;
-    Gtk::Button start_button_;
-    Gtk::Label time_label_;
-    Gtk::ComboBoxText quality_combo_;
-    Gtk::CheckButton proxy_check_{"Proxies"};
-    Gtk::Box inspector_box_{Gtk::ORIENTATION_VERTICAL, 6};
-    Gtk::Scale pip_opacity_{Gtk::ORIENTATION_HORIZONTAL};
-    Gtk::Scale music_volume_{Gtk::ORIENTATION_HORIZONTAL};
-    Gtk::Entry title_entry_;
-    Gtk::Label stats_label_;
-    Gtk::ListBox media_list_;
-    Gtk::ScrolledWindow media_scroll_;
-    int pip_clip_ = 0;
-    int title_clip_ = 0;
-    int music_track_ = 0;
+    Gtk::Box timeline_box_{Gtk::ORIENTATION_VERTICAL};
+    Gtk::Box timeline_bar_{Gtk::ORIENTATION_HORIZONTAL, 2};
+    Gtk::ToggleButton *tool_select_ = nullptr, *tool_razor_ = nullptr, *snap_ = nullptr, *ripple_ = nullptr,
+                      *link_ = nullptr;
+    Gtk::Scale zoom_{Gtk::ORIENTATION_HORIZONTAL};
+    Gtk::Box status_{Gtk::ORIENTATION_HORIZONTAL, 8};
+    Gtk::Label status_left_, status_right_;
+    Gtk::Menu recent_menu_;
+    Gtk::Menu context_menu_;
+    std::unique_ptr<ExportDialog> export_;
+    std::unique_ptr<Gtk::Window> fullscreen_;
+    sigc::connection autosave_, status_timer_;
+    bool syncing_zoom_ = false;
+    bool closing_ = false;
 
-    // The frame on screen and the seek it answered.
-    std::uint64_t shown_seek_id_ = 0;
-    std::chrono::steady_clock::time_point shown_seek_time_{};
-    double last_screen_seek_ms_ = 0;
-    std::chrono::steady_clock::time_point edit_time_{};
-    bool edit_pending_ = false;
-    double last_edit_ms_ = 0;
-
-    // Scripted bench.
     int bench_phase_ = -1;
     int bench_tick_ = 0;
-    long bench_displayed0_ = 0;
-    long bench_rendered0_ = 0;
-    long bench_skipped0_ = 0;
+    long bench_displayed0_ = 0, bench_rendered0_ = 0, bench_skipped0_ = 0;
     std::chrono::steady_clock::time_point bench_t0_{};
     std::vector<double> bench_samples_;
     FILE *bench_file_ = nullptr;
+    int bench_clip_ = 0;
 };
