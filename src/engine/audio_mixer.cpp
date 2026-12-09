@@ -341,12 +341,17 @@ void AudioMixer::fill(const Track &track, std::int64_t at, int n, float *out) {
         std::int64_t xin = 0;
         if (c.transition > 0 && j > 0 && project_.previous_adjacent(c.id))
             xin = samples(c.transition);
-        const double base = c.volume * std::pow(10.0, audio_gain_db(c) / 20.0);
+        const double db = std::pow(10.0, audio_gain_db(c) / 20.0);
+        const double base = c.volume * db;
+        const bool keyed = c.has_keys("volume");
         const bool has_fade = c.effect("afade") != nullptr;
         float *dst = out + (a - at) * 2;
+        double kg = base;  // volume keyframes, looked up every 32 samples
         for (int i = 0; i < count; ++i) {
             const std::int64_t s = a + i;
-            double g = base;
+            if (keyed && (i & 31) == 0)
+                kg = std::max(0.0, c.key_value("volume", c.start + av_rescale(s - cs, kSecond, kRate), c.volume)) * db;
+            double g = kg;
             if (s >= ce) {
                 g *= 1.0 - double(s - ce) / double(std::max<std::int64_t>(1, tail));
             } else if (has_fade) {

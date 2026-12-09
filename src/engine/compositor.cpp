@@ -223,7 +223,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
     std::string desc;
     char buf[640];
     const Clip *base = layers.empty() ? nullptr : layers.front().clip;
-    const bool media_base = base && base->kind == ClipKind::Media && base->fit && !rotated(*base) &&
+    const bool media_base = base && base->kind == ClipKind::Media && base->fit && !rotated(*base) && !base->moves() &&
                             (layers.front().outgoing || !project_.needs_alpha(*base));
     if (!media_base) {
         LayerInput bg;
@@ -340,6 +340,18 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             parts.push_back(buf);
         }
         Placement pl;
+        const double zoom = in.outgoing ? 1.0 : zoom_of(c);
+        // Zoom keyframes scale the placed picture about its centre.
+        auto zoomed = [&](Placement &q) {
+            if (zoom == 1.0)
+                return false;
+            const int w = std::max(2, even(q.w * zoom)), h = std::max(2, even(q.h * zoom));
+            q.x -= (w - q.w) / 2;
+            q.y -= (h - q.h) / 2;
+            q.w = w;
+            q.h = h;
+            return true;
+        };
         if (in.still) {
             // Stills are drawn at their final size already.
             pl.w = sw;
@@ -351,14 +363,21 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
                 pl.x = int(std::lround(c.xf.x * opt_.scale)) + crop_x;
                 pl.y = int(std::lround(c.xf.y * opt_.scale)) + crop_y;
             }
+            if (zoomed(pl)) {
+                std::snprintf(buf, sizeof buf, "scale=%d:%d", pl.w, pl.h);
+                parts.push_back(buf);
+            }
         } else {
             pl = place_picture(project_, c, sw, sh, sar, opt_.scale, true);
+            zoomed(pl);
             std::snprintf(buf, sizeof buf, "scale=%d:%d,setsar=1", pl.w, pl.h);
             parts.push_back(buf);
             // A picture that spills past the frame (Fill, or a big custom
             // size) is cut to what shows, so the overlay and padding never
-            // reach outside the frame.
-            if (!rotated(c) && (pl.x < 0 || pl.y < 0 || pl.x + pl.w > cw_ || pl.y + pl.h > ch_)) {
+            // reach outside the frame. Not one that moves: the overlay
+            // brings the hidden part in as it goes.
+            if (!rotated(c) && !c.has_keys("x") && !c.has_keys("y") &&
+                (pl.x < 0 || pl.y < 0 || pl.x + pl.w > cw_ || pl.y + pl.h > ch_)) {
                 const int vx = std::max(0, -pl.x) & ~1, vy = std::max(0, -pl.y) & ~1;
                 const int vw = (std::min(pl.w, cw_ - pl.x) - vx) & ~1, vh = (std::min(pl.h, ch_ - pl.y) - vy) & ~1;
                 if (vw >= 2 && vh >= 2) {
@@ -475,10 +494,20 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
     return g;
 }
 
+double Compositor::zoom_of(const Clip &c) const {
+    if (!c.has_keys("scale"))
+        return 1.0;
+    const double z = std::clamp(c.key_value("scale", now_, 1.0), 0.05, 10.0);
+    return std::round(z * 500) / 500;
+}
+
 Compositor::Graph *Compositor::graph_for(const std::vector<Layer> &layers) {
     std::string key = std::to_string(project_.revision());
-    for (const auto &l : layers)
+    for (const auto &l : layers) {
         key += "|" + std::to_string(l.clip->id) + (l.outgoing ? "o" : "");
+        if (l.clip->has_keys("scale"))
+            key += "z" + std::to_string(std::lround(zoom_of(*l.clip) * 500));
+    }
     for (auto it = graphs_.begin(); it != graphs_.end(); ++it) {
         if ((*it)->key == key) {
             graphs_.splice(graphs_.begin(), graphs_, it);
@@ -513,10 +542,14 @@ Compositor::Graph *Compositor::graph_for(const std::vector<Layer> &layers) {
     return graphs_.front().get();
 }
 
-std::string Compositor::describe(Micros t) { return graph_for(usable(project_.layers_at(t)))->text; }
+std::string Compositor::describe(Micros t) {
+    now_ = t;
+    return graph_for(usable(project_.layers_at(t)))->text;
+}
 
 FramePtr Compositor::render(Micros t) {
     times_ = RenderTimes{};
+    now_ = t;
     const auto layers = usable(project_.layers_at(t));
     Graph *g = nullptr;
     try {

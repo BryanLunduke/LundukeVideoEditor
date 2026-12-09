@@ -26,6 +26,71 @@ std::atomic<std::uint64_t> g_revision{0};
 
 }  // namespace
 
+const std::vector<std::string> &key_properties() {
+    static const std::vector<std::string> props = {"opacity", "x", "y", "scale", "volume"};
+    return props;
+}
+
+double Clip::rest_value(const std::string &prop) const {
+    if (prop == "opacity")
+        return xf.opacity;
+    if (prop == "scale")
+        return 1.0;
+    if (prop == "volume")
+        return volume;
+    return 0.0;  // x, y offsets
+}
+
+double Clip::key_value(const std::string &prop, Micros t, double dflt) const {
+    auto it = keys.find(prop);
+    if (it == keys.end() || it->second.empty())
+        return dflt;
+    const auto &k = it->second;
+    const Micros s = key_time(t);
+    if (s <= k.front().t)
+        return k.front().v;
+    if (s >= k.back().t)
+        return k.back().v;
+    for (std::size_t i = 1; i < k.size(); ++i)
+        if (s < k[i].t) {
+            const double r = double(s - k[i - 1].t) / double(std::max<Micros>(1, k[i].t - k[i - 1].t));
+            return k[i - 1].v + (k[i].v - k[i - 1].v) * r;
+        }
+    return k.back().v;
+}
+
+void Clip::set_key(const std::string &prop, Micros t, double v, Micros tolerance) {
+    auto &k = keys[prop];
+    const Micros s = key_time(t);
+    const Micros tol = source_span(tolerance);
+    for (auto &x : k)
+        if (std::llabs(x.t - s) <= tol) {
+            x.v = v;
+            return;
+        }
+    k.push_back({s, v});
+    std::sort(k.begin(), k.end(), [](const Key &a, const Key &b) { return a.t < b.t; });
+}
+
+bool Clip::remove_key(const std::string &prop, Micros t, Micros tolerance) {
+    auto it = keys.find(prop);
+    if (it == keys.end())
+        return false;
+    auto &k = it->second;
+    const Micros s = key_time(t);
+    const Micros tol = source_span(tolerance);
+    auto best = k.end();
+    for (auto x = k.begin(); x != k.end(); ++x)
+        if (std::llabs(x->t - s) <= tol && (best == k.end() || std::llabs(x->t - s) < std::llabs(best->t - s)))
+            best = x;
+    if (best == k.end())
+        return false;
+    k.erase(best);
+    if (k.empty())
+        keys.erase(it);
+    return true;
+}
+
 void Project::touch() { revision_ = ++g_revision; }
 
 const Effect *Clip::effect(const std::string &type) const {
@@ -631,6 +696,11 @@ int Project::freeze_frame(int clip_id, Micros t, Micros length) {
     f.pair = 0;
     f.transition = 0;
     f.name = src->name + " (freeze)";
+    // Keyframed values hold where they were at the frozen moment.
+    for (auto &kv : f.keys) {
+        const double v = src->key_value(kv.first, src->start, src->rest_value(kv.first));  // its frozen moment
+        kv.second = {Key{f.in, v}};
+    }
     // A still has no sound and no fades of its own.
     f.effects.erase(std::remove_if(f.effects.begin(), f.effects.end(),
                                    [](const Effect &e) { return e.type == "fade" || e.type == "afade"; }),
@@ -861,7 +931,9 @@ std::vector<Layer> Project::layers_at(Micros t) const {
 LayerState Project::layer_state(const Layer &layer, Micros t) const {
     LayerState s;
     const Clip &c = *layer.clip;
-    s.alpha = std::clamp(c.xf.opacity, 0.0, 1.0);
+    s.alpha = std::clamp(c.key_value("opacity", t, c.xf.opacity), 0.0, 1.0);
+    s.dx = c.key_value("x", t, 0.0);
+    s.dy = c.key_value("y", t, 0.0);
     if (layer.outgoing)
         return s;
     const double since = double(t - c.start) / kSecond;
@@ -963,6 +1035,8 @@ bool transition_from_key(const std::string &key, TransitionType &out) {
 
 bool Project::needs_alpha(const Clip &c) const {
     if (c.xf.opacity < 0.999 || (c.transition > 0 && c.transition_type != TransitionType::Slide))
+        return true;
+    if (c.has_keys("opacity"))
         return true;
     if (const Effect *f = c.effect("fade"))
         if (effect_param(*f, "in", 1.0) > 0 || effect_param(*f, "out", 1.0) > 0)

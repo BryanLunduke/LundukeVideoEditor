@@ -81,6 +81,20 @@ struct Effect {
     bool operator==(const Effect &o) const { return type == o.type && enabled == o.enabled && params == o.params; }
 };
 
+// A keyframe: a value at a point in the clip's own source time, so trims,
+// splits and speed changes keep keys on the same moment of the footage.
+struct Key {
+    Micros t = 0;
+    double v = 0;
+    bool operator==(const Key &o) const { return t == o.t && v == o.v; }
+};
+
+// Keyframed properties: "opacity" (0..1), "x" and "y" (offset in project
+// pixels from where the clip rests), "scale" (zoom around the centre, 1 =
+// as placed) and "volume" (gain, 1 = 100 %). Values between keys are
+// linear; before the first and after the last they hold.
+const std::vector<std::string> &key_properties();
+
 struct Clip {
     int id = 0;
     ClipKind kind = ClipKind::Media;
@@ -109,6 +123,8 @@ struct Clip {
     double speed = 1.0;
     // A freeze frame: hold the frame at `in` for this long (0 = a normal clip).
     Micros hold = 0;
+    // Keyframes per property, sorted by time.
+    std::map<std::string, std::vector<Key>> keys;
 
     Micros duration() const {
         if (hold > 0)
@@ -131,6 +147,28 @@ struct Clip {
     Micros source_span(Micros timeline) const {
         return speed == 1.0 ? timeline : Micros(std::llround(double(timeline) * speed));
     }
+    // Key time for a timeline time (freeze frames run from `in` at 1x).
+    Micros key_time(Micros t) const { return hold > 0 ? in + (t - start) : source_time(t); }
+    // Timeline time of a key time.
+    Micros key_to_timeline(Micros k) const {
+        if (hold > 0 || speed == 1.0)
+            return start + (k - in);
+        return start + Micros(std::llround(double(k - in) / speed));
+    }
+    bool has_keys(const std::string &prop) const {
+        auto it = keys.find(prop);
+        return it != keys.end() && !it->second.empty();
+    }
+    // A position or zoom keyframe: the picture moves.
+    bool moves() const { return has_keys("x") || has_keys("y") || has_keys("scale"); }
+    // The value of `prop` at timeline time t; `dflt` with no keys.
+    double key_value(const std::string &prop, Micros t, double dflt) const;
+    // Set (or replace, within `tolerance`) a key at timeline time t.
+    void set_key(const std::string &prop, Micros t, double v, Micros tolerance);
+    // Remove the key nearest timeline time t, within `tolerance`.
+    bool remove_key(const std::string &prop, Micros t, Micros tolerance);
+    // The un-keyed value of a property (what it is with no keys).
+    double rest_value(const std::string &prop) const;
     const Effect *effect(const std::string &type) const;
 };
 

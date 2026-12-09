@@ -157,6 +157,15 @@ test_speed = executable(
 )
 test('speed', test_speed, timeout: 180)
 
+# Keyframes: opacity, position, zoom, volume.
+test_keyframes = executable(
+  'test_keyframes',
+  files('tests/test_keyframes.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('keyframes', test_keyframes, timeout: 180)
+
 test_history = executable(
   'test_history',
   files('tests/test_history.cpp'),

@@ -137,6 +137,10 @@ private:
     SwsContext *conform_sws_ = nullptr;
     RenderTimes times_;
     int graphs_built_ = 0;
+    Micros now_ = 0;  // the time being rendered (zoom keyframes)
+    // A clip's zoom keyframe value now, in steps of 0.2 % (graphs are
+    // rebuilt as it changes).
+    double zoom_of(const Clip &c) const;
 };
 
 }  // namespace lve

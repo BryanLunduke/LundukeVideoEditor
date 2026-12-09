@@ -76,6 +76,8 @@ Inspector::Inspector(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8), e
     editor_.signal_playhead.connect([this](bool) {
         if (stack_.get_visible_child_name() == "effects")
             sync_gallery();
+        else
+            sync_anim();
     });
     stack_.property_visible_child_name().signal_changed().connect([this] { sync_gallery(); });
     // sync() shows and hides these; keep the window's show_all() off them.
@@ -87,6 +89,180 @@ Inspector::Inspector(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8), e
     }
     text_tab_->set_no_show_all(true);
     sync();
+}
+
+void Inspector::key_edit(const std::string &prop, const std::string &label,
+                         const std::function<bool(Clip &, Micros)> &fn) {
+    if (syncing_)
+        return;
+    const int id = editor_.selected();
+    const Clip *c = editor_.project.clip(id);
+    if (!c)
+        return;
+    // Keys go at the playhead, kept inside the clip.
+    const Micros t = std::clamp(editor_.project.frame_floor(editor_.playhead()), c->start,
+                                std::max(c->start, c->end() - editor_.project.frame_time(1)));
+    editor_.edit(label, [&](Project &p) {
+        Clip *cl = p.clip(id);
+        if (!cl || !p.editable(id) || !fn(*cl, t))
+            return false;
+        p.touch();
+        return true;
+    }, label + "#" + prop + std::to_string(id) + "@" + std::to_string(t));
+}
+
+void Inspector::build_anim_card() {
+    auto &b = anim_card_.body();
+    anim_note_.set_xalign(0);
+    anim_note_.set_line_wrap(true);
+    anim_note_.set_max_width_chars(16);
+    anim_note_.get_style_context()->add_class("dim-label");
+    anim_note_.set_text("Press \u25c7 to add a keyframe at the playhead. Change the value at another moment and it "
+                        "glides between them.");
+    b.pack_start(anim_note_, Gtk::PACK_SHRINK);
+    auto *grid = Gtk::manage(new Gtk::Grid());
+    grid->set_column_spacing(4);
+    grid->set_row_spacing(4);
+    struct Def {
+        const char *prop, *name, *unit;
+        double lo, hi, step, factor;
+    };
+    const Def defs[] = {{"opacity", "Opacity", "%", 0, 100, 1, 100},
+                        {"x", "Move X", "px", -8000, 8000, 1, 1},
+                        {"y", "Move Y", "px", -8000, 8000, 1, 1},
+                        {"scale", "Zoom", "%", 5, 1000, 1, 100},
+                        {"volume", "Volume", "%", 0, 200, 1, 100}};
+    int row = 0;
+    for (const Def &d : defs) {
+        KeyRow r;
+        r.prop = d.prop;
+        r.factor = d.factor;
+        r.diamond = Gtk::manage(new Gtk::Button("\u25c7"));
+        r.diamond->get_style_context()->add_class("ghost");
+        r.diamond->set_relief(Gtk::RELIEF_NONE);
+        r.label = Gtk::manage(new Gtk::Label(d.name));
+        r.label->set_xalign(0);
+        r.label->set_hexpand(true);
+        r.value = spin(d.lo, d.hi, d.step, 0);
+        r.value->set_tooltip_text(std::string(d.name) + " (" + d.unit + ") at the playhead");
+        r.prev = Gtk::manage(new Gtk::Button("\u2039"));
+        r.next = Gtk::manage(new Gtk::Button("\u203a"));
+        r.clear = Gtk::manage(new Gtk::Button("\u00d7"));
+        for (Gtk::Button *x : {r.prev, r.next, r.clear}) {
+            x->get_style_context()->add_class("ghost");
+            x->set_relief(Gtk::RELIEF_NONE);
+        }
+        r.prev->set_tooltip_text("Go to the previous keyframe");
+        r.next->set_tooltip_text("Go to the next keyframe");
+        r.clear->set_tooltip_text(std::string("Remove all ") + d.name + " keyframes");
+        const std::string prop = d.prop, name = d.name;
+        const double factor = d.factor;
+        r.diamond->signal_clicked().connect([this, prop, name] {
+            const Clip *c = editor_.project.clip(editor_.selected());
+            if (!c)
+                return;
+            const Micros tol = editor_.project.frame_time(1) / 2;
+            key_edit(prop, "Keyframe", [prop, tol](Clip &cl, Micros t) {
+                if (cl.remove_key(prop, t, tol))
+                    return true;
+                cl.set_key(prop, t, cl.key_value(prop, t, cl.rest_value(prop)), tol);
+                return true;
+            });
+        });
+        r.value->signal_value_changed().connect([this, prop, name, factor, r] {
+            const double v = r.value->get_value() / factor;
+            const Micros tol = editor_.project.frame_time(1) / 2;
+            key_edit(prop, name, [prop, v, tol](Clip &cl, Micros t) {
+                if (!cl.has_keys(prop)) {
+                    // No keys yet: the value is the clip's resting value.
+                    if (prop == "opacity")
+                        cl.xf.opacity = v;
+                    else if (prop == "volume")
+                        cl.volume = v;
+                    else
+                        cl.set_key(prop, t, v, tol);  // moving or zooming starts animating
+                    return true;
+                }
+                cl.set_key(prop, t, v, tol);
+                return true;
+            });
+        });
+        auto jump = [this, prop](int dir) {
+            const Clip *c = editor_.project.clip(editor_.selected());
+            if (!c || !c->has_keys(prop))
+                return;
+            const Micros now = editor_.playhead();
+            Micros best = -1;
+            for (const Key &k : c->keys.at(prop)) {
+                const Micros t = c->key_to_timeline(k.t);
+                if (t < c->start || t > c->end())
+                    continue;
+                if (dir > 0 && t > now + 1000 && (best < 0 || t < best))
+                    best = t;
+                if (dir < 0 && t < now - 1000 && (best < 0 || t > best))
+                    best = t;
+            }
+            if (best >= 0)
+                editor_.set_playhead(best);
+        };
+        r.prev->signal_clicked().connect([jump] { jump(-1); });
+        r.next->signal_clicked().connect([jump] { jump(1); });
+        r.clear->signal_clicked().connect([this, prop, name] {
+            key_edit(prop, "Remove keyframes", [prop](Clip &cl, Micros) { return cl.keys.erase(prop) > 0; });
+        });
+        grid->attach(*r.diamond, 0, row, 1, 1);
+        grid->attach(*r.label, 1, row, 1, 1);
+        grid->attach(*r.value, 2, row, 1, 1);
+        grid->attach(*r.prev, 3, row, 1, 1);
+        grid->attach(*r.next, 4, row, 1, 1);
+        grid->attach(*r.clear, 5, row, 1, 1);
+        key_rows_.push_back(r);
+        ++row;
+    }
+    b.pack_start(*grid, Gtk::PACK_SHRINK);
+    clip_box_.pack_start(anim_card_, Gtk::PACK_SHRINK);
+}
+
+void Inspector::sync_anim() {
+    const Project &p = editor_.project;
+    const Clip *c = p.clip(editor_.selected());
+    if (!c)
+        return;
+    const bool old = syncing_;
+    syncing_ = true;
+    const Track *t = p.track_of(c->id);
+    const bool audio = t && t->kind == TrackKind::Audio;
+    const Micros now = std::clamp(editor_.playhead(), c->start, std::max(c->start, c->end() - 1));
+    const Micros tol = p.frame_time(1) / 2;
+    bool any = false;
+    for (auto &r : key_rows_) {
+        const bool fits = r.prop == "volume" ? audio : !audio;
+        r.diamond->set_visible(fits);
+        r.label->set_visible(fits);
+        r.value->set_visible(fits);
+        const bool keyed = c->has_keys(r.prop);
+        any = any || keyed;
+        r.prev->set_visible(fits && keyed);
+        r.next->set_visible(fits && keyed);
+        r.clear->set_visible(fits && keyed);
+        bool on_key = false;
+        if (keyed)
+            for (const Key &k : c->keys.at(r.prop))
+                if (std::llabs(c->key_to_timeline(k.t) - now) <= tol)
+                    on_key = true;
+        r.diamond->set_label(on_key ? "\u25c6" : "\u25c7");
+        r.diamond->set_tooltip_text(on_key ? "Remove the keyframe at the playhead"
+                                           : "Add a keyframe at the playhead");
+        if (on_key)
+            r.diamond->get_style_context()->add_class("lve-key-on");
+        else
+            r.diamond->get_style_context()->remove_class("lve-key-on");
+        r.value->set_value(c->key_value(r.prop, now, c->rest_value(r.prop)) * r.factor);
+    }
+    anim_note_.set_text(any ? "Values glide between keyframes. Change a value here to set one at the playhead."
+                            : "Press \u25c7 to add a keyframe at the playhead. Change the value at another moment "
+                              "and it glides between them.");
+    syncing_ = old;
 }
 
 void Inspector::show_page(const std::string &id) {
@@ -289,6 +465,7 @@ void Inspector::build_clip_tab() {
     freeze_btn_->signal_clicked().connect([this] { signal_freeze.emit(); });
     spb.pack_start(*freeze_btn_, Gtk::PACK_SHRINK);
     clip_box_.pack_start(speed_card_, Gtk::PACK_SHRINK);
+    build_anim_card();
 
     // Sound.
     auto &ab = sound_card_.body();
@@ -759,6 +936,12 @@ void Inspector::sync() {
         rot_->set_value(c->xf.rotation);
         opacity_.set_value(c->xf.opacity * 100);
 
+        anim_card_.set_visible(true);
+        sync_anim();
+        // Animated opacity / volume: the plain controls would only change
+        // the resting value nobody sees; point at the Animate card instead.
+        opacity_.set_sensitive(!c->has_keys("opacity"));
+        volume_.set_sensitive(!c->has_keys("volume"));
         const bool timed = c->kind == ClipKind::Media;
         speed_card_.set_visible(timed);
         speed_.set_visible(c->hold == 0);
@@ -792,7 +975,7 @@ void Inspector::sync() {
         xfade_->set_sensitive(c->transition > 0);
         start_note_.set_text(prev ? "From \u201c" + prev->name + "\u201d"
                                   : "Put this clip right after another one to use a transition.");
-        for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{&name_, &size_card_, &speed_card_, &sound_card_})
+        for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{&name_, &size_card_, &speed_card_, &anim_card_, &sound_card_})
             w->set_sensitive(!locked);
     }
 

@@ -5,6 +5,7 @@
 #include <glib.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -129,7 +130,7 @@ std::string relative_path(const std::string &path, const std::string &base_dir) 
 int project_format_needed(const Project &p) {
     for (const auto &t : p.tracks)
         for (const auto &c : t.clips)
-            if (c.speed != 1.0 || c.hold > 0)
+            if (c.speed != 1.0 || c.hold > 0 || !c.keys.empty())
                 return 2;
     return 1;
 }
@@ -176,6 +177,9 @@ std::string project_to_xml(const Project &p, const std::string &base) {
                      attr_i("anim-in", int(s.anim_in)) + attr_i("anim-out", int(s.anim_out)) + ">" + esc(s.text) +
                      "</text>\n";
             }
+            for (const auto &kv : c.keys)
+                for (const Key &k : kv.second)
+                    x += "      <key" + attr("p", kv.first) + attr_i("t", k.t) + attr("v", k.v) + "/>\n";
             for (const auto &e : c.effects) {
                 x += "      <effect" + attr("type", e.type) + attr_i("enabled", e.enabled) + ">";
                 for (const auto &kv : e.params)
@@ -378,6 +382,22 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
         e.enabled = get_i(n, v, "enabled", 1) != 0;
         st.clip->effects.push_back(e);
         st.effect = &st.clip->effects.back();
+    } else if (std::strcmp(el, "key") == 0 && st.clip) {
+        const std::string prop = get_s(n, v, "p");
+        const auto &props = key_properties();
+        auto &k = st.clip->keys[prop];
+        if (std::find(props.begin(), props.end(), prop) == props.end() || k.size() >= 10000) {
+            st.clip->keys.erase(prop);
+            if (std::find(props.begin(), props.end(), prop) == props.end())
+                return;  // a property this version does not know
+            g_set_error(err, G_MARKUP_ERROR, G_MARKUP_ERROR_INVALID_CONTENT, "too many keyframes on a clip");
+            return;
+        }
+        const double val = get_d(n, v, "v", 0);
+        if (!std::isfinite(val))
+            return;
+        k.push_back({get_i(n, v, "t", 0), val});
+        std::stable_sort(k.begin(), k.end(), [](const Key &a, const Key &b) { return a.t < b.t; });
     } else if (std::strcmp(el, "param") == 0 && st.effect) {
         st.effect->params[get_s(n, v, "name")] = get_d(n, v, "value", 0);
     }
