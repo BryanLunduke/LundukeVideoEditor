@@ -5,6 +5,7 @@
 #include "../engine/overlay_render.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -91,9 +92,9 @@ Clip title_preset(const std::string &preset, const Project &p, Micros t, double 
     return c;
 }
 
-Glib::RefPtr<Gdk::Pixbuf> title_preview(const std::string &name, int width, int height) {
-    static std::map<std::pair<std::string, std::pair<int, int>>, Glib::RefPtr<Gdk::Pixbuf>> cache;
-    auto key = std::make_pair(name, std::make_pair(width, height));
+Glib::RefPtr<Gdk::Pixbuf> title_preview(const std::string &name, int width, int height, int step) {
+    static std::map<std::pair<std::string, std::array<int, 3>>, Glib::RefPtr<Gdk::Pixbuf>> cache;
+    auto key = std::make_pair(name, std::array<int, 3>{width, height, step});
     auto it = cache.find(key);
     if (it != cache.end())
         return it->second;
@@ -122,7 +123,9 @@ Glib::RefPtr<Gdk::Pixbuf> title_preview(const std::string &name, int width, int 
     }
     p.add_clip(tr, c);
     // Mid-clip, after the animation in.
-    auto pb = frame_pixbuf(p, 2 * kSecond, width);
+    // Settled: mid-clip. A hover step: through the half-second animation in.
+    const Micros at = step < 0 ? 2 * kSecond : Micros(std::min(step, 7) * kSecond * 0.6 / 7);
+    auto pb = frame_pixbuf(p, at, width);
     if (pb) {
         // A dusk backdrop instead of black, so boxes and outlines show.
         auto bg = Gdk::Pixbuf::create(Gdk::COLORSPACE_RGB, true, 8, pb->get_width(), pb->get_height());

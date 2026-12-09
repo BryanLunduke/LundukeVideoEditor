@@ -23,7 +23,8 @@ const std::vector<std::string> &title_presets();
 lve::Clip title_preset(const std::string &name, const lve::Project &p, lve::Micros t, double text_scale = 1.0);
 // A preview of a title preset on a dark backdrop, `width` pixels wide.
 // A preview of a title preset for a gallery tile WIDTH x HEIGHT (HEIGHT 0: 16:9).
-Glib::RefPtr<Gdk::Pixbuf> title_preview(const std::string &name, int width, int height = 0);
+// STEP 0..7 shows the animation in (hover scrub); -1 is the settled title.
+Glib::RefPtr<Gdk::Pixbuf> title_preview(const std::string &name, int width, int height = 0, int step = -1);
 
 // Title looks for the Text card: name, and how they change a style.
 struct TitleLook {

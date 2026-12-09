@@ -376,12 +376,26 @@ void MediaBin::build_titles() {
         auto *box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 3));
         auto *img = Gtk::manage(new Gtk::DrawingArea());
         img->set_size_request(kTileW, kTileH);
-        img->signal_draw().connect([img, name](const Cairo::RefPtr<Cairo::Context> &cr) {
+        // Move the pointer across a tile to play the title's animation in.
+        img->add_events(Gdk::POINTER_MOTION_MASK | Gdk::LEAVE_NOTIFY_MASK);
+        auto hover = std::make_shared<double>(-1);
+        img->signal_motion_notify_event().connect([img, hover](GdkEventMotion *e) {
+            *hover = std::clamp(e->x / std::max(1, img->get_allocated_width()), 0.0, 0.999);
+            img->queue_draw();
+            return false;
+        });
+        img->signal_leave_notify_event().connect([img, hover](GdkEventCrossing *) {
+            *hover = -1;
+            img->queue_draw();
+            return false;
+        });
+        img->signal_draw().connect([img, name, hover](const Cairo::RefPtr<Cairo::Context> &cr) {
             const double w = img->get_allocated_width(), h = img->get_allocated_height();
             theme::rounded_rect(cr, 0.5, 0.5, w - 1, h - 1, 7);
             cr->save();
             cr->clip();
-            if (auto pb = ui::title_preview(name, int(w), int(h))) {
+            const int step = *hover >= 0 ? int(*hover * 8) : -1;
+            if (auto pb = ui::title_preview(name, int(w), int(h), step)) {
                 const double s = std::max(w / pb->get_width(), h / pb->get_height());
                 cr->translate((w - pb->get_width() * s) / 2, (h - pb->get_height() * s) / 2);
                 cr->scale(s, s);

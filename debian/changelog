@@ -24,6 +24,8 @@ lunduke-video-editor (0.2.0~ui-1) UNRELEASED; urgency=medium
     - Subtle motion: the selection ring fades in, the playhead glides on a
       ruler click and filmstrips fade in when ready (off with reduced
       motion).
+    - Titles gallery: move the pointer across a tile to play the title's
+      animation in.
     - Fixes: Undo is available as soon as a drag ends; readable Titles
       gallery previews.
 
