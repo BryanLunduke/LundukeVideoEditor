@@ -30,7 +30,8 @@ public:
 
     // Zoom: pixels per second.
     double zoom() const { return pps_; }
-    void set_zoom(double pps, double anchor_seconds = -1);
+    // Animated (about 150 ms) unless animate is false or animations are off.
+    void set_zoom(double pps, double anchor_seconds = -1, bool animate = true);
     void zoom_to_fit();
     void ensure_visible(lve::Micros t);
     // Time under the pointer last seen (for drops and menus).
@@ -43,6 +44,10 @@ public:
     sigc::signal<void(std::vector<std::string>, lve::Micros, int)> signal_drop;  // files, time, track
     sigc::signal<void(double)> signal_zoom_changed;
     sigc::signal<void(std::string)> signal_hint;  // status text
+    // A title or transition dragged from the bin: id ("title:<preset>",
+    // "transition:<type>"), time, track, and for transitions the clip whose
+    // cut it landed on (0 if none).
+    sigc::signal<void(std::string, lve::Micros, int, int)> signal_item_drop;
 
     static constexpr const char *kMediaTarget = "LVE_MEDIA_PATH";
 
@@ -81,6 +86,11 @@ private:
     void apply_drag(double x, int y, guint state);
     Glib::RefPtr<Gdk::Pixbuf> thumbs_for(const std::string &path, lve::ThumbStrip &info);
     void update_scroll();
+    void apply_zoom(double pps, double anchor);
+    int cut_clip_near(double x, int y) const;
+    void draw_empty(const Cairo::RefPtr<Cairo::Context> &cr, int w, int h);
+    void rename_marker(std::size_t index, double x);
+    int marker_flag_at(double x, double y) const;
 
     Editor &editor_;
     Tool tool_ = Tool::Select;
@@ -122,6 +132,22 @@ private:
     int hover_edge_ = 0;
     int drop_track_ = 0;
     lve::Micros drop_time_ = -1;
+
+    // Zoom animation and the settle ring after a drop.
+    double zoom_from_ = 0, zoom_to_ = 0, zoom_anchor_ = 0;
+    gint64 zoom_t0_ = 0;
+    guint zoom_tick_ = 0;
+    int settle_clip_ = 0;
+    gint64 settle_t0_ = 0;
+    guint settle_tick_ = 0;
+    lve::Micros drag_orig_start_ = -1;
+    int drag_orig_track_ = 0;
+    std::string drag_bubble_;
+    std::string drop_item_;  // payload of a bin drag over the canvas
+    Gtk::Popover marker_pop_;
+    Gtk::Entry marker_entry_;
+    int marker_index_ = -1;
+    std::vector<std::pair<double, double>> marker_flags_;  // x, width of each drawn flag
 
     std::map<std::string, std::pair<Glib::RefPtr<Gdk::Pixbuf>, lve::ThumbStrip>> thumbs_;
     std::map<std::string, std::shared_ptr<const std::vector<std::uint8_t>>> peaks_;

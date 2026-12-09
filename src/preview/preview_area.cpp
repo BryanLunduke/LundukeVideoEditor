@@ -102,7 +102,7 @@ bool PreviewArea::on_render(const Glib::RefPtr<Gdk::GLContext> &) {
     const int w = get_allocated_width() * sf;
     const int h = get_allocated_height() * sf;
     glViewport(0, 0, w, h);
-    glClearColor(0, 0, 0, 1);
+    glClearColor(0.055f, 0.062f, 0.074f, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     if (!program_)
         return true;

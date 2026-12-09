@@ -16,6 +16,7 @@ public:
     void show_text_tab() { set_current_page(1); }
     void show_effects_tab() { set_current_page(2); }
     sigc::signal<void(bool)> signal_compare;  // Before / After
+    sigc::signal<void(lve::TransitionType)> signal_transition;  // "Starts with" picked
     // Add an effect to the selected clip (menus use it too).
     void add_effect(const std::string &type);
 
