@@ -73,7 +73,8 @@ private:
     // Commands.
     bool confirm_discard();
     bool confirm_quit();  // export running, then unsaved changes
-    bool quit_when_exported_ = false;  // false: the user cancelled
+    bool quit_when_exported_ = false;
+    Gtk::MenuItem *speed_menu_ = nullptr, *transition_menu_ = nullptr;  // U4  // false: the user cancelled
     void cmd_new();
     void cmd_open();
     bool cmd_save();

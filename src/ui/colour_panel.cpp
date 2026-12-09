@@ -660,6 +660,8 @@ void ColourPanel::interp_change(const std::string &label, const std::function<bo
     });
 }
 
+bool ColourPanel::has_copied_grade() { return g_have_clipboard; }
+
 void ColourPanel::copy_grade() {
     const Clip *c = editor_.project.clip(editor_.selected());
     if (!c)

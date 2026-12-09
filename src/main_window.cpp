@@ -468,7 +468,10 @@ void MainWindow::build_actions() {
     add_action("no-crossfade", [this] { cmd_crossfade(false); });
     add_action("add-text", [this] { cmd_add_text("Lower third"); });
     add_action("add-adjustment", [this] { cmd_add_adjustment(); });
-    add_action("copy-grade", [this] { inspector_->colour().copy_grade(); });
+    add_action("copy-grade", [this] {
+        inspector_->colour().copy_grade();
+        update_actions();  // Paste Grade has something now
+    });
     add_action("paste-grade", [this] { inspector_->colour().paste_grade(); });
     add_action("reset-grade", [this] { inspector_->colour().reset_grade(); });
     add_action("colour-tab", [this] { inspector_->show_colour_tab(); });
@@ -645,6 +648,7 @@ void MainWindow::build_menu() {
     auto *clip = top(menubar_, "_Clip");
     {
         auto *sp = Gtk::manage(new Gtk::MenuItem("Spee_d", true));
+        speed_menu_ = sp;
         auto *sm = Gtk::manage(new Gtk::Menu());
         sp->set_submenu(*sm);
         item(*sm, "25 % (Slow motion)", "speed-25");
@@ -668,6 +672,7 @@ void MainWindow::build_menu() {
     item(*clip, "Re_place with Source Clip", "replace-clip");
     sep(*clip);
     auto *trans = Gtk::manage(new Gtk::MenuItem("_Transition In", true));
+    transition_menu_ = trans;
     auto *tm = Gtk::manage(new Gtk::Menu());
     trans->set_submenu(*tm);
     item(*tm, "_Crossfade", "crossfade");
@@ -1014,6 +1019,18 @@ void MainWindow::update_actions() {
     const bool can_trans = editable && p.previous_adjacent(id);
     for (const char *a : {"crossfade", "dip-black", "dip-white", "wipe", "slide"})
         enable(a, can_trans);
+    // U4: the submenus and the colour items follow the selection too.
+    if (transition_menu_)
+        transition_menu_->set_sensitive(can_trans);
+    if (speed_menu_)
+        speed_menu_->set_sensitive(timed && c->hold == 0);
+    const Track *ctr = c ? p.track_of(id) : nullptr;
+    const bool gradeable = c && c->kind != ClipKind::Text && ctr && ctr->picture();
+    const bool many = editor_.selection().size() > 1;
+    enable("colour-tab", gradeable);
+    enable("copy-grade", gradeable);
+    enable("paste-grade", ColourPanel::has_copied_grade() && ((gradeable && editable) || many));
+    enable("reset-grade", (gradeable && editable) || many);
     enable("no-crossfade", editable && c->transition > 0);
     enable("reset-placement", editable && c->kind != ClipKind::Text && p.track_of(id)->picture());
     enable("export", p.duration() > 0);

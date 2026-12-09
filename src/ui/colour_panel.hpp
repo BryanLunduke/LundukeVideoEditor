@@ -69,6 +69,7 @@ public:
     void sync();
     // Copy / paste / reset the selected clip's grade (menus use them too).
     void copy_grade();
+    static bool has_copied_grade();  // something for Paste Grade
     void paste_grade();
     void reset_grade();
 
