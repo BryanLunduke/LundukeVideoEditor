@@ -43,6 +43,9 @@ bool AudioOutput::open(std::string *error) {
     av_dict_set(&opts, "name", "Lunduke Video Editor", 0);
     av_dict_set(&opts, "stream_name", "Preview", 0);
     av_dict_set(&opts, "buffer_duration", "80", 0);  // ms: low latency, no crackle
+    // Start playing as soon as data arrives instead of waiting for the
+    // server's pre-buffer (which can delay the start by a second).
+    av_dict_set(&opts, "prebuf", "1", 0);
     ret = avformat_write_header(ctx_, &opts);
     av_dict_free(&opts);
     if (ret < 0) {

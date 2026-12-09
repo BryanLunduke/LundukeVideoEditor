@@ -51,7 +51,7 @@ Gtk::SpinButton *Inspector::spin(double lo, double hi, double step, int digits) 
     auto adj = Gtk::Adjustment::create(lo, lo, hi, step, step * 10, 0);
     auto *s = Gtk::manage(new Gtk::SpinButton(adj, step, digits));
     s->set_numeric(true);
-    s->set_width_chars(6);
+    s->set_width_chars(5);
     return s;
 }
 
@@ -233,7 +233,7 @@ void Inspector::build_clip_tab() {
     clip_box_.pack_start(*xrow, Gtk::PACK_SHRINK);
 
     auto *sc = Gtk::manage(new Gtk::ScrolledWindow());
-    sc->set_policy(Gtk::POLICY_NEVER, Gtk::POLICY_AUTOMATIC);
+    sc->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
     sc->add(clip_box_);
     append_page(*sc, "Clip");
 }
@@ -457,7 +457,7 @@ void Inspector::build_text_tab() {
 
     text_box_.pack_start(text_controls_, Gtk::PACK_SHRINK);
     auto *sc = Gtk::manage(new Gtk::ScrolledWindow());
-    sc->set_policy(Gtk::POLICY_NEVER, Gtk::POLICY_AUTOMATIC);
+    sc->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
     sc->add(text_box_);
     append_page(*sc, "Text");
 }
@@ -475,7 +475,7 @@ void Inspector::build_effects_tab() {
     compare_.signal_toggled().connect([this] { signal_compare.emit(compare_.get_active()); });
     row->pack_end(compare_, Gtk::PACK_SHRINK);
     fx_box_.pack_start(*row, Gtk::PACK_SHRINK);
-    fx_scroll_.set_policy(Gtk::POLICY_NEVER, Gtk::POLICY_AUTOMATIC);
+    fx_scroll_.set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
     fx_scroll_.add(fx_list_);
     fx_box_.pack_start(fx_scroll_, Gtk::PACK_EXPAND_WIDGET);
     append_page(fx_box_, "Effects");
@@ -560,6 +560,7 @@ void Inspector::sync() {
         for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{&name_, &picture_box_, &audio_box_, &linked_})
             w->set_sensitive(!locked);
         linked_.set_sensitive(!locked && (c->link != 0 || (c->pair && p.clip(c->pair))));
+        linked_.set_visible(c->kind == ClipKind::Media);
     }
 
     const bool text = c && c->kind == ClipKind::Text;

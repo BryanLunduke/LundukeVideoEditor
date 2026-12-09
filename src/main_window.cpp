@@ -174,9 +174,15 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     update_title();
     update_actions();
     update_status();
-    vertical_.set_position(520);
-    top_left_.set_position(270);
-    top_right_.set_position(1440 - 270 - 330);
+    // Pane sizes follow the window the first time it is laid out.
+    signal_size_allocate().connect([this](Gtk::Allocation &a) {
+        if (panes_set_ || a.get_width() < 600)
+            return;
+        panes_set_ = true;
+        top_left_.set_position(260);
+        top_right_.set_position(std::max(300, a.get_width() - 260 - 330));
+        vertical_.set_position(int(a.get_height() * 0.50));
+    });
 
     autosave_ = Glib::signal_timeout().connect_seconds(sigc::mem_fun(*this, &MainWindow::autosave_tick), 60);
     status_timer_ = Glib::signal_timeout().connect_seconds(

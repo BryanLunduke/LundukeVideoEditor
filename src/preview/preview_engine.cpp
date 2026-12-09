@@ -28,10 +28,25 @@ std::int64_t now_us() {
 PreviewEngine::PreviewEngine(Project &project, std::mutex &project_mutex)
     : project_(project), project_mutex_(project_mutex) {
     thread_ = std::thread([this] { run(); });
+    warm_thread_ = std::thread([this] {
+        std::string err;
+        if (!out_.open(&err)) {
+            out_failed_ = true;
+            sound_ok_ = false;
+            std::lock_guard<std::mutex> lock(error_mutex_);
+            sound_error_ = err;
+            return;
+        }
+        // 0.1 s of silence gets the server's stream running.
+        std::vector<float> silence(2 * 4800, 0.f);
+        out_.write(silence.data(), 4800);
+    });
 }
 
 PreviewEngine::~PreviewEngine() {
     stop_audio();
+    if (warm_thread_.joinable())
+        warm_thread_.join();
     {
         std::lock_guard<std::mutex> lock(mutex_);
         quit_ = true;
@@ -192,14 +207,22 @@ void PreviewEngine::audio_run(Micros start) {
         audio_running_ = false;
         return;
     }
-    AudioOutput out;
-    std::string err;
-    bool device = out.open(&err);
-    sound_ok_ = device;
-    if (!device) {
-        std::lock_guard<std::mutex> lock(error_mutex_);
-        sound_error_ = err;
+    if (warm_thread_.joinable())
+        warm_thread_.join();
+    AudioOutput &out = out_;
+    bool device = out.is_open() && !out_failed_;
+    if (!device && !out_failed_) {
+        std::string err;
+        device = out.open(&err);
+        if (!device) {
+            out_failed_ = true;
+            std::lock_guard<std::mutex> lock(error_mutex_);
+            sound_error_ = err;
+        }
     }
+    sound_ok_ = device;
+    // What was written before this run (still in the buffer or heard).
+    const std::int64_t base_written = out.written();
     const Micros duration = snap.duration();
     const std::int64_t wall0 = now_us();
     const bool debug = g_getenv("LVE_DEBUG_AUDIO") != nullptr;
@@ -235,7 +258,7 @@ void PreviewEngine::audio_run(Micros start) {
         written += n;
         std::int64_t played;
         if (device) {
-            played = out.played();
+            played = std::max<std::int64_t>(0, out.played() - base_written);
         } else {
             // No sound card: pace by the wall clock.
             const std::int64_t due = wall0 + av_rescale(written, kSecond, AudioMixer::kRate);
@@ -252,7 +275,7 @@ void PreviewEngine::audio_run(Micros start) {
         if (start + av_rescale(written, kSecond, AudioMixer::kRate) > duration + kSecond / 4)
             break;
     }
-    out.close();
+    // The stream stays open for the next play.
     meters_[0] = meters_[1] = 0.f;
     audio_running_ = false;
 }

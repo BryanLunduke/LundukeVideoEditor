@@ -113,6 +113,7 @@ private:
     sigc::connection autosave_, status_timer_;
     bool syncing_zoom_ = false;
     bool closing_ = false;
+    bool panes_set_ = false;
 
     int bench_phase_ = -1;
     int bench_tick_ = 0;

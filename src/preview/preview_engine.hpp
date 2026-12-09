@@ -10,6 +10,7 @@
 // always wins over playback.
 
 #include "../engine/compositor.hpp"
+#include "audio_output.hpp"
 #include "../engine/timeline.hpp"
 
 #include <atomic>
@@ -111,7 +112,14 @@ private:
     std::atomic<Micros> position_{0};
     std::uint64_t play_session_ = 0;
 
-    // Audio.
+    // Audio. One sound stream for the whole session: a new PulseAudio
+    // stream can take a second or two to start, a running one resumes at
+    // once. It is opened (and warmed up with a moment of silence) in the
+    // background when the engine starts; only one audio thread uses it at
+    // a time.
+    AudioOutput out_;
+    bool out_failed_ = false;
+    std::thread warm_thread_;
     std::thread audio_thread_;
     std::atomic<bool> audio_stop_{false};
     std::atomic<bool> audio_running_{false};

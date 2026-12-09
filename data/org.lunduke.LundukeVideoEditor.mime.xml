@@ -4,7 +4,7 @@
     <comment>Lunduke Video Editor project</comment>
     <sub-class-of type="application/xml"/>
     <glob pattern="*.lve"/>
-    <root-XML localName="lve"/>
+    <root-XML namespaceURI="" localName="lve"/>
     <icon name="org.lunduke.LundukeVideoEditor"/>
   </mime-type>
 </mime-info>
