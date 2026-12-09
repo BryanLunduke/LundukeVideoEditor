@@ -481,6 +481,10 @@ void PreviewEngine::run() {
         out.render_ms = std::chrono::duration<double, std::milli>(r1 - r0).count();
         out.time = t;
         position_ = t;
+        // Open the next clip before its cut (review-1 P4). Not in the
+        // uncapped bench mode, which measures raw rendering.
+        if (playing_ && speed > 0 && !stop_now && !uncapped_)
+            comp_->preroll(t, kSecond + kSecond / 2);
         last_frame = preview_frame_at(snapshot_, t);
         if (stop_now) {
             playing_ = false;

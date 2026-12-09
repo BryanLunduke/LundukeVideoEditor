@@ -28,6 +28,9 @@
 #include <functional>
 #include <list>
 #include <map>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
 #include <memory>
 #include <set>
 #include <string>
@@ -91,6 +94,10 @@ public:
     const RenderTimes &last_times() const { return times_; }
     int graphs_built() const { return graphs_built_; }
     std::size_t open_decoders() const { return sources_.size(); }
+    // While playing forward: open the next clip that starts within `ahead`
+    // of t on a helper thread, so its cut doesn't stall (P4). Cheap to call
+    // every frame.
+    void preroll(Micros t, Micros ahead);
     // Paths that could not be read.
     const std::set<std::string> &offline() const { return offline_paths_; }
     // The filter graph text for the segment at t (for logs and tests).
@@ -169,6 +176,40 @@ private:
         bool cache_used = false;
     };
     std::map<int, PlanInfo> plans_;  // FW11, per open source
+    // Opening a media clip's frames (see open_source), and the preroll
+    // thread that does it ahead of a cut (P4).
+    struct Opener {
+        std::function<std::string(const std::string &)> proxy_for;
+        std::function<std::string(const std::string &, const ConformPlan &)> conform_proxy_for;
+        int threads = 0;
+    };
+    struct Opened {
+        std::unique_ptr<FrameSource> src;
+        std::string key;
+        bool has_plan = false;
+        PlanInfo info;
+    };
+    struct Prepared {
+        std::string path;
+        Opened opened;
+    };
+    struct PrepJob {
+        Clip clip;
+        double fps = 0;
+        Opener op;
+    };
+    Opener opener() const;
+    static Opened open_source(const Clip &clip, double project_fps, const Opener &op);
+    void install(int id, Opened &&o);
+    bool take_prepared(const Clip &clip);
+    void prep_run();
+    void stop_preroll();
+    std::mutex prep_mutex_;
+    std::condition_variable prep_cv_;
+    std::thread prep_thread_;
+    std::unique_ptr<PrepJob> prep_job_;
+    std::map<int, Prepared> prepared_;
+    bool prep_quit_ = false;
     std::map<int, std::pair<std::string, FramePtr>> stills_;  // clip -> (content key, frame)
     std::map<std::string, std::pair<int, int>> image_sizes_;
     std::map<int, std::string> offline_clips_;  // clip -> the path that failed (a relinked clip gets another try)

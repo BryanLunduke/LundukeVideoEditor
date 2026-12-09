@@ -12,6 +12,7 @@
 #include <glib/gstdio.h>
 #include <map>
 #include <mutex>
+#include <thread>
 
 #include <algorithm>
 #include <chrono>
@@ -141,6 +142,7 @@ Compositor::Compositor(const Project &project, CompositorOptions options) : proj
 }
 
 Compositor::~Compositor() {
+    stop_preroll();
     graphs_.clear();
     sws_freeContext(conform_sws_);
 }
@@ -231,9 +233,41 @@ FrameSource &Compositor::source(const Clip &clip) {
             return *it->second;
         sources_.erase(it);  // relinked to another file, or new conform settings
     }
-    int threads = opt_.decoder_threads;
+    // P4: a source the preroll thread opened ahead of this cut.
+    if (take_prepared(clip))
+        return *sources_[clip.id];
+    Opened o = open_source(clip, project_.fps(), opener());
+    FrameSource &ref = *o.src;
+    install(clip.id, std::move(o));
+    return ref;
+}
+
+void Compositor::install(int id, Opened &&o) {
+    sources_[id] = std::move(o.src);
+    source_paths_[id] = o.key;
+    if (o.has_plan)
+        plans_[id] = o.info;
+    else
+        plans_.erase(id);
+}
+
+Compositor::Opener Compositor::opener() const {
+    Opener op;
+    op.proxy_for = opt_.proxy_for;
+    op.conform_proxy_for = opt_.conform_proxy_for;
+    op.threads = opt_.decoder_threads;
     if (const char *env = std::getenv("LVE_DECODER_THREADS"))
-        threads = std::atoi(env);
+        op.threads = std::atoi(env);
+    return op;
+}
+
+// Open a media clip's frames: its conformed proxy or cache, a conform of the
+// original, its proxy, or the original. Touches no compositor state, so the
+// preroll thread can run it (P4).
+Compositor::Opened Compositor::open_source(const Clip &clip, double project_fps, const Opener &op) {
+    const int threads = op.threads;
+    auto plan_key = [&](const ConformPlan &pl) { return clip.path + "|" + pl.filters + "|" + pl.cache; };
+    Opened out;
     // The original's scan type and rate decide the plan (a proxy is
     // progressive and may be at another size). They come from a probe cache
     // when this file was opened before: opening and probing the full-size
@@ -255,22 +289,19 @@ FrameSource &Compositor::source(const Clip &clip) {
         store_probe(pkey, field_order, fps);
     } catch (const std::exception &) {
         // The original is offline: a proxy still plays, as it is.
-        const std::string proxy = opt_.proxy_for ? opt_.proxy_for(clip.path) : std::string();
+        const std::string proxy = op.proxy_for ? op.proxy_for(clip.path) : std::string();
         if (proxy.empty())
             throw;
-        auto src = std::make_unique<VideoSource>(proxy, threads);
-        FrameSource &ref = *src;
-        sources_[clip.id] = std::move(src);
-        source_paths_[clip.id] = clip.path + "|offline";
-        plans_.erase(clip.id);
-        return ref;
+        out.src = std::make_unique<VideoSource>(proxy, threads);
+        out.key = clip.path + "|offline";
+        return out;
     }
-    const ConformPlan plan = conform_plan(clip, field_order, fps, project_.fps());
+    const ConformPlan plan = conform_plan(clip, field_order, fps, project_fps);
     PlanInfo info{plan, field_order, fps, false};
     std::unique_ptr<FrameSource> src;
     // Fix 6: a conformed clip's own proxy (made from the conformed frames).
-    if (opt_.conform_proxy_for && conform_proxy_wanted(plan)) {
-        const std::string px = opt_.conform_proxy_for(clip.path, plan);
+    if (op.conform_proxy_for && conform_proxy_wanted(plan)) {
+        const std::string px = op.conform_proxy_for(clip.path, plan);
         if (!px.empty()) {
             try {
                 src = std::make_unique<VideoSource>(px, threads);
@@ -293,8 +324,8 @@ FrameSource &Compositor::source(const Clip &clip) {
     }
     if (!src) {
         std::string path = clip.path;
-        if (opt_.proxy_for) {
-            const std::string proxy = opt_.proxy_for(clip.path);
+        if (op.proxy_for) {
+            const std::string proxy = op.proxy_for(clip.path);
             if (!proxy.empty())
                 path = proxy;
         }
@@ -310,12 +341,103 @@ FrameSource &Compositor::source(const Clip &clip) {
             }
         }
     }
-    FrameSource &ref = *src;
-    sources_[clip.id] = std::move(src);
-    source_paths_[clip.id] = plan_key(plan);
-    plans_[clip.id] = info;
-    return ref;
+    out.src = std::move(src);
+    out.key = plan_key(plan);
+    out.has_plan = true;
+    out.info = info;
+    return out;
 }
+
+// ---------------------------------------------------------------- preroll (P4)
+
+// Open the next clip's source on a helper thread about a second before the
+// cut, and decode its first frame, so the render thread doesn't stall on
+// the open and the seek into a long-GOP original when the cut arrives.
+void Compositor::preroll(Micros t, Micros ahead) {
+    std::lock_guard<std::mutex> lock(prep_mutex_);
+    if (prep_job_)
+        return;  // one at a time
+    const Clip *next = nullptr;
+    for (const auto &tr : project_.tracks) {
+        if (!tr.picture() || tr.hidden)
+            continue;
+        for (const auto &c : tr.clips) {
+            if (c.start <= t || c.start > t + ahead)
+                continue;
+            if (c.kind != ClipKind::Media || c.path.empty() || sequence_of(c.path) || sources_.count(c.id) ||
+                prepared_.count(c.id) || offline_clips_.count(c.id))
+                continue;
+            if (!next || c.start < next->start)
+                next = &c;
+        }
+    }
+    if (!next)
+        return;
+    prep_job_ = std::make_unique<PrepJob>(PrepJob{*next, project_.fps(), opener()});
+    if (!prep_thread_.joinable())
+        prep_thread_ = std::thread([this] { prep_run(); });
+    prep_cv_.notify_all();
+}
+
+void Compositor::prep_run() {
+    std::unique_lock<std::mutex> lock(prep_mutex_);
+    for (;;) {
+        prep_cv_.wait(lock, [&] { return prep_quit_ || prep_job_; });
+        if (prep_quit_)
+            return;
+        const PrepJob job = *prep_job_;
+        lock.unlock();
+        Opened o;
+        try {
+            o = open_source(job.clip, job.fps, job.op);
+            o.src->frame_at(job.clip.source_time(job.clip.start));
+        } catch (const std::exception &) {
+            o.src.reset();  // the render thread opens it (and reports why) itself
+        }
+        lock.lock();
+        if (o.src) {
+            Prepared pr;
+            pr.path = job.clip.path;
+            pr.opened = std::move(o);
+            prepared_[job.clip.id] = std::move(pr);
+        }
+        prep_job_.reset();
+    }
+}
+
+bool Compositor::take_prepared(const Clip &clip) {
+    Opened o;
+    {
+        std::lock_guard<std::mutex> lock(prep_mutex_);
+        auto it = prepared_.find(clip.id);
+        if (it == prepared_.end())
+            return false;
+        Prepared pr = std::move(it->second);
+        prepared_.erase(it);
+        if (pr.path != clip.path)
+            return false;
+        o = std::move(pr.opened);
+    }
+    // Still what source() would open now (conform settings unchanged)?
+    if (o.has_plan) {
+        const ConformPlan plan = conform_plan(clip, o.info.field_order, o.info.fps, project_.fps());
+        if (plan.filters != o.info.plan.filters || plan.cache != o.info.plan.cache)
+            return false;
+    }
+    install(clip.id, std::move(o));
+    return true;
+}
+
+void Compositor::stop_preroll() {
+    {
+        std::lock_guard<std::mutex> lock(prep_mutex_);
+        prep_quit_ = true;
+    }
+    prep_cv_.notify_all();
+    if (prep_thread_.joinable())
+        prep_thread_.join();
+}
+
 
 const AVFrame *Compositor::still(const Clip &clip) {
     std::string key;
@@ -1038,6 +1160,16 @@ void Compositor::evict(Micros t) {
             continue;
         }
         it = sources_.erase(it);
+    }
+    {
+        std::lock_guard<std::mutex> lock(prep_mutex_);
+        for (auto it = prepared_.begin(); it != prepared_.end();) {
+            const Clip *c = project_.clip(it->first);
+            if (c && c->start - opt_.keep_window <= t && t <= c->end() + opt_.keep_window)
+                ++it;
+            else
+                it = prepared_.erase(it);
+        }
     }
     for (auto it = stills_.begin(); it != stills_.end();) {
         const Clip *c = project_.clip(it->first);
