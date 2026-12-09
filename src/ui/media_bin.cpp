@@ -118,7 +118,7 @@ MediaBin::MediaBin(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 6), edi
     titles_scroll_.add(titles_box_);
     transitions_scroll_.add(transitions_box_);
     for (auto *sc : {&media_scroll_, &titles_scroll_, &transitions_scroll_})
-        sc->set_policy(Gtk::POLICY_EXTERNAL, Gtk::POLICY_AUTOMATIC);
+        sc->set_policy(Gtk::POLICY_NEVER, Gtk::POLICY_AUTOMATIC);
     media_page_.pack_start(media_scroll_, Gtk::PACK_EXPAND_WIDGET);
 
     // Empty state.

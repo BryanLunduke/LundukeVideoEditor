@@ -38,7 +38,7 @@ Gtk::Label *row_label(const std::string &t) {
 
 Gtk::ScrolledWindow *scroller(Gtk::Widget &child) {
     auto *sc = Gtk::manage(new Gtk::ScrolledWindow());
-    sc->set_policy(Gtk::POLICY_EXTERNAL, Gtk::POLICY_AUTOMATIC);
+    sc->set_policy(Gtk::POLICY_NEVER, Gtk::POLICY_AUTOMATIC);
     sc->add(child);
     return sc;
 }
@@ -217,14 +217,18 @@ void Inspector::build_clip_tab() {
     y_ = spin(-8000, 8000, 1, 0);
     scale_ = spin(1, 800, 1, 0);
     rot_ = spin(-360, 360, 1, 0);
+    // Labels above the fields, two per row, so the card fits a narrow panel.
+    xf_grid_.set_row_spacing(2);
+    xf_grid_.set_column_spacing(10);
+    xf_grid_.set_column_homogeneous(true);
     xf_grid_.attach(*row_label("X"), 0, 0);
-    xf_grid_.attach(*x_, 1, 0);
-    xf_grid_.attach(*row_label("Y"), 2, 0);
-    xf_grid_.attach(*y_, 3, 0);
-    xf_grid_.attach(*row_label("Size %"), 0, 1);
-    xf_grid_.attach(*scale_, 1, 1);
-    xf_grid_.attach(*row_label("Turn \u00b0"), 2, 1);
-    xf_grid_.attach(*rot_, 3, 1);
+    xf_grid_.attach(*row_label("Y"), 1, 0);
+    xf_grid_.attach(*x_, 0, 1);
+    xf_grid_.attach(*y_, 1, 1);
+    xf_grid_.attach(*row_label("Size %"), 0, 2);
+    xf_grid_.attach(*row_label("Turn \u00b0"), 1, 2);
+    xf_grid_.attach(*scale_, 0, 3);
+    xf_grid_.attach(*rot_, 1, 3);
     sb.pack_start(xf_grid_, Gtk::PACK_SHRINK);
     x_->signal_value_changed().connect([this] {
         const double v = x_->get_value();
@@ -627,7 +631,7 @@ void Inspector::build_effects_tab() {
     fx_box_.pack_start(*cap_label("ADD AN EFFECT"), Gtk::PACK_SHRINK);
     gallery_.set_selection_mode(Gtk::SELECTION_NONE);
     gallery_.set_homogeneous(true);
-    gallery_.set_min_children_per_line(3);
+    gallery_.set_min_children_per_line(2);
     gallery_.set_max_children_per_line(3);
     gallery_.set_row_spacing(8);
     gallery_.set_column_spacing(6);
