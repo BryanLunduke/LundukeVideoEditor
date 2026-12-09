@@ -727,7 +727,7 @@ void MainWindow::build_menu() {
     item(*view, "_Zebras (95 IRE)", "zebras");
     item(*view, "False _Colour", "false-colour");
     sep(*view);
-    item(*view, "_Focus Mode (preview and timeline)", "focus-mode", "Tab");
+    item(*view, "_Focus Mode (preview and timeline)", "focus-mode", "<Primary><Shift>f");
     item(*view, "Full_screen Preview", "fullscreen", "F11");
 
     auto *help = top(menubar_, "_Help");
@@ -3049,10 +3049,7 @@ bool MainWindow::on_key_press_event(GdkEventKey *e) {
         show_shortcuts(!shortcuts_.get_visible());
         return true;
     }
-    if (!mods && e->keyval == GDK_KEY_Tab) {
-        set_focus_mode(!focus_mode_);
-        return true;
-    }
+    // Tab is GTK's focus navigation; Focus Mode is Ctrl+Shift+F (review-1 B5).
     // FW6: the source monitor's own keys while it has the focus.
     if (source_ && source_->get_visible()) {
         Gtk::Widget *f = get_focus();
@@ -3243,7 +3240,7 @@ void MainWindow::build_overlays() {
     const std::vector<std::vector<std::pair<const char *, const char *>>> groups = {
         {{"Space", "Play / pause"}, {"J K L", "Shuttle back / stop / forward"}, {"\u2190 \u2192", "One frame (Shift: 10)"},
          {"\u2191 \u2193", "Previous / next cut"}, {"Home End", "Start / end"}, {"I O", "In / out point"},
-         {"M", "Add a marker"}, {", .", "Insert / overwrite from source"}, {"Shift F", "Match frame"}, {"F11", "Fullscreen preview"}, {"Tab", "Focus mode"}},
+         {"M", "Add a marker"}, {", .", "Insert / overwrite from source"}, {"Shift F", "Match frame"}, {"F11", "Fullscreen preview"}, {"Ctrl Shift F", "Focus mode"}},
         {{"S", "Split at the playhead"}, {"F", "Freeze frame (2 s hold)"}, {"Shift C", "Add a caption at the playhead"}, {"Del", "Delete clip"}, {"Shift Del", "Delete and close the gap"},
          {"V C R", "Select / razor / trim tool"}, {"+ \u2212", "Trim by frames (trim tool)"}, {"N", "Snapping on / off"}, {"Alt \u2190 \u2192", "Nudge the clip"},
          {"T", "Add a title"}, {"= - \\", "Zoom in / out / fit"}, {"Ctrl L", "Link / unlink audio"}},
@@ -3502,7 +3499,7 @@ void MainWindow::set_focus_mode(bool on) {
         get_style_context()->add_class("focus-mode");
     else
         get_style_context()->remove_class("focus-mode");
-    hint(on ? "Focus mode: just the preview and the timeline. Tab brings the panels back." : "");
+    hint(on ? "Focus mode: just the preview and the timeline. Ctrl+Shift+F brings the panels back." : "");
 }
 
 void MainWindow::restore_layout() {

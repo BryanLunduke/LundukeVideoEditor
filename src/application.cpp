@@ -85,6 +85,7 @@ void App::install_accels() {
     set_accels_for_action("win.import", {"<Primary>i"});
     set_accels_for_action("win.export", {"<Primary>e"});
     set_accels_for_action("win.scopes", {"<Primary><Shift>u"});
+    set_accels_for_action("win.focus-mode", {"<Primary><Shift>f"});
     set_accels_for_action("win.copy-grade", {"<Primary><Alt>c"});
     set_accels_for_action("win.paste-grade", {"<Primary><Alt>v"});
     set_accels_for_action("win.undo", {"<Primary>z"});

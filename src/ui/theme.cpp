@@ -204,6 +204,12 @@ entry placeholder, entry .placeholder { color: alpha(@lve_dim, 0.8); }
 .swatch { min-width: 20px; min-height: 20px; padding: 0; border-radius: 10px; border: 2px solid alpha(#000, 0.5); }
 .swatch:checked { border-color: #ffffff; }
 .focus-mode .lve-toolbar { opacity: 0.6; }
+
+/* Keyboard focus ring (review-1 B5). GTK only draws it after Tab or arrow
+   navigation, never for mouse clicks. */
+*:focus { outline-color: alpha(@lve_accent_hi, 0.85); outline-style: solid; outline-width: 2px; outline-offset: -2px; }
+button:focus, .tbtn:focus, checkbutton:focus check, radiobutton:focus radio, switch:focus, scale:focus slider { outline-offset: 1px; }
+entry:focus, spinbutton:focus-within, textview:focus { outline-width: 0; }
 )CSS";
 
 }  // namespace
