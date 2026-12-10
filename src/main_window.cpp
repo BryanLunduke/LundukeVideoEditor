@@ -3582,17 +3582,26 @@ void MainWindow::restore_layout() {
     const int w = get_allocated_width(), h = get_allocated_height();
     top_left_.set_position(app_settings::get_int("bin-width", 250));
     top_right_.set_position(std::max(300, app_settings::get_int("preview-width", w - 250 - 380)));
-    vertical_.set_position(std::clamp(app_settings::get_int("top-height", default_top_height()), 200, std::max(200, h - 180)));
+    const int saved_top = app_settings::get_int("top-height", -1);
+    vertical_.set_position(std::clamp(saved_top >= 0 ? saved_top : int(h * 0.52), 200, std::max(200, h - 180)));
+    if (saved_top < 0) {
+        // Nothing saved: once the panes have their real size, make room for
+        // the timeline's tracks (review-1 V3).
+        Glib::signal_idle().connect_once([this] {
+            const int vh = vertical_.get_allocated_height();
+            if (vh > 400)
+                vertical_.set_position(default_top_height(vh));
+        });
+    }
 }
 
 // Review-1 V3: by default the timeline is tall enough for V1 and A1 in
-// full (the top keeps at least 300 px for the preview).
-int MainWindow::default_top_height() {
-    const int h = get_allocated_height();
+// full (the top keeps at least 220 px for the preview).
+int MainWindow::default_top_height(int h) {
     int bar_min = 0, bar_nat = 0;
     timeline_bar_.get_preferred_height(bar_min, bar_nat);
     const int need = bar_nat + timeline_->height_to_first_audio() + 6;
-    return std::max(std::min(int(h * 0.52), h - need), std::min(300, int(h * 0.52)));
+    return std::max(std::min(int(h * 0.52), h - need), std::min(220, int(h * 0.52)));
 }
 
 void MainWindow::save_layout() {
@@ -3608,7 +3617,7 @@ void MainWindow::reset_divider(Gtk::Paned &p) {
     else if (&p == &top_right_)
         p.set_position(std::max(300, top_right_.get_allocated_width() - 380));
     else
-        p.set_position(default_top_height());
+        p.set_position(default_top_height(vertical_.get_allocated_height()));
     (void)w;
     (void)h;
     hint("Divider reset");

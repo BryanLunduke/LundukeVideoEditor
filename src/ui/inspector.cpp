@@ -939,7 +939,9 @@ void Inspector::sync() {
         clip_info_.set_text(info);
         clip_info_.set_visible(!info.empty());
         const double fps = p.fps();
-        clip_times_.set_text("Starts " + format_time(c->start, fps) + "   \u00b7   Length " + format_time(c->duration(), fps));
+        // Two short lines: HH:MM:SS:FF is longer than the old m:ss.ff, and one
+        // line made the inspector (and the window) too wide for 1366 px.
+        clip_times_.set_text("Starts " + format_time(c->start, fps) + "\nLength " + format_time(c->duration(), fps));
 
         const bool caption = t->captions;
         size_card_.set_visible(!audio && !caption);
