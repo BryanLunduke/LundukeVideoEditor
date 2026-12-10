@@ -107,7 +107,11 @@ void setup_layout(PangoLayout *layout, const TextStyle &style, const Geometry &g
 Geometry measure(const TextStyle &style, double scale) {
     Geometry g;
     g.desc = pango_font_description_from_string(style.font.empty() ? "Sans" : style.font.c_str());
-    pango_font_description_set_size(g.desc, std::max(1, int(std::lround(style.size * scale * PANGO_SCALE))));
+    // Defence in depth for review-1 B6: files are clamped to 4-1000 on load;
+    // an API caller past that would make cairo fail (and leak) in its own
+    // font code, so the same bound applies here.
+    const double pt = std::clamp(style.size, 1.0, 1000.0);
+    pango_font_description_set_size(g.desc, std::max(1, int(std::lround(pt * scale * PANGO_SCALE))));
     pango_font_description_set_style(g.desc, style.italic ? PANGO_STYLE_ITALIC : PANGO_STYLE_NORMAL);
     g.markup = style.text.empty() ? std::string(" ") : text_markup(style);
     g.wrap = style.wrap > 0 ? std::max(1, int(std::lround(style.wrap * scale))) : 0;

@@ -86,13 +86,11 @@ int main() {
         s.size = 1000;
         FramePtr f = render_text(s, 1.0);
         CHECK(f && f->width > 0 && f->height > 0);
-        // Far past the bound (an API caller, not a file): it may fail, but
-        // must not leak (LSan) or crash.
+        // Far past the bound (an API caller, not a file): drawn at the
+        // bound, no failure, no leak (LSan).
         s.size = 100000;
-        try {
-            FramePtr g = render_text(s, 1.0);
-        } catch (const std::exception &) {
-        }
+        FramePtr g = render_text(s, 1.0);
+        CHECK(g && g->width == f->width && g->height == f->height);
     }
 
     // B4: a Writer that can't open its file throws and frees its encoders.
