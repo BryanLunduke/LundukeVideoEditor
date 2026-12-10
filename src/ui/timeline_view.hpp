@@ -218,6 +218,7 @@ private:
     Glib::RefPtr<Gtk::GestureZoom> pinch_;  // touchpad pinch zooms like Ctrl+scroll
     double pinch_base_ = 0;
     std::map<std::string, std::pair<Cairo::RefPtr<Cairo::Surface>, lve::ThumbStrip>> thumbs_;
+    std::size_t thumbs_bytes_ = 0;  // decoded size of thumbs_, capped at 64 MB
     std::map<std::string, std::shared_ptr<const std::vector<std::uint8_t>>> peaks_;
     sigc::connection playhead_conn_, changed_conn_, media_conn_, selection_conn_;
     sigc::connection focus_conn_;

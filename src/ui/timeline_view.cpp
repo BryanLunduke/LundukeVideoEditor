@@ -176,6 +176,7 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
     });
     media_conn_ = editor_.signal_media.connect([this] {
         thumbs_.clear();
+        thumbs_bytes_ = 0;
         peaks_.clear();
         offline_.clear();
         redraw();
@@ -774,6 +775,16 @@ Cairo::RefPtr<Cairo::Surface> TimelineView::thumbs_for(const std::string &path, 
             pb.clear();
         }
     }
+    // Bounded: a strip is at most ~8 MB (121 frames of 128x128 ARGB), but a
+    // project can name hundreds of files. Past 64 MB, start over; the strips
+    // in use are decoded again from their PNGs on the next draw.
+    constexpr std::size_t kThumbBudget = std::size_t(64) << 20;
+    const std::size_t bytes = std::size_t(std::max(0, strip.count)) * std::size_t(std::max(0, strip.w)) * std::size_t(std::max(0, strip.h)) * 4;
+    if (thumbs_bytes_ + bytes > kThumbBudget) {
+        thumbs_.clear();
+        thumbs_bytes_ = 0;
+    }
+    thumbs_bytes_ += bytes;
     thumbs_[path] = {pb, strip};
     info = strip;
     if (pb && !thumb_ready_.count(path)) {

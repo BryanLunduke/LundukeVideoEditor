@@ -3,6 +3,11 @@
 #include "compositor.hpp"
 #include "nested.hpp"
 
+#include <cstdlib>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+
 #include "conform.hpp"
 
 #include "grade.hpp"
@@ -357,6 +362,11 @@ void Compositor::preroll(Micros t, Micros ahead) {
     std::lock_guard<std::mutex> lock(prep_mutex_);
     if (prep_job_)
         return;  // one at a time
+    // Each prepared source holds a decoder (frame threads and buffers, tens
+    // of MB at 1080p), so never more than a couple ahead of the playhead,
+    // however dense the cuts are (review-1 P4, memory follow-up).
+    if (prepared_.size() >= kMaxPrepared)
+        return;
     const Clip *next = nullptr;
     for (const auto &tr : project_.tracks) {
         if (!tr.picture() || tr.hidden)
@@ -402,6 +412,14 @@ void Compositor::prep_run() {
             prepared_[job.clip.id] = std::move(pr);
         }
         prep_job_.reset();
+        lock.unlock();
+#ifdef __GLIBC__
+        // Opening a decoder allocates and frees many large buffers; give the
+        // free ones back from this helper thread (never the render thread),
+        // so playback with preroll does not ratchet the resident size up.
+        malloc_trim(0);
+#endif
+        lock.lock();
     }
 }
 

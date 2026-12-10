@@ -218,6 +218,7 @@ private:
     std::thread prep_thread_;
     std::unique_ptr<PrepJob> prep_job_;
     std::map<int, Prepared> prepared_;
+    static constexpr std::size_t kMaxPrepared = 4;
     bool prep_quit_ = false;
     std::map<int, std::pair<std::string, FramePtr>> stills_;  // clip -> (content key, frame)
     std::map<std::string, std::pair<int, int>> image_sizes_;
