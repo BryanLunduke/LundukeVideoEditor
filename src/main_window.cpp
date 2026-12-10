@@ -3587,11 +3587,13 @@ void MainWindow::restore_layout() {
     if (saved_top < 0) {
         // Nothing saved: once the panes have their real size, make room for
         // the timeline's tracks (review-1 V3).
-        Glib::signal_idle().connect_once([this] {
-            const int vh = vertical_.get_allocated_height();
-            if (vh > 400)
-                vertical_.set_position(default_top_height(vh));
-        });
+        Glib::signal_timeout().connect_once(
+            [this] {
+                const int vh = vertical_.get_allocated_height();
+                if (vh > 400)
+                    vertical_.set_position(default_top_height(vh));
+            },
+            250);
     }
 }
 
