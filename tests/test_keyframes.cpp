@@ -174,6 +174,52 @@ int main() {
         std::printf("graphs for a 1 s zoom: %d\n", comp.graphs_built() - before);
     }
 
+    // ---- Live zoom (review-1 P5): a zooming video layer is resized with
+    // commands on one graph, and every frame matches a graph built at that
+    // zoom. Base layer (Ken Burns on the main track) and a picture-in-picture.
+    {
+        const std::string vid = dir + "/zoom.mp4";
+        testmedia::make_video(vid, 128, 72, 30, 30, [](int n, int x, int y) { return (x * 3 + y * 5 + n * 7) % 256; });
+        for (int pip = 0; pip < 2; ++pip) {
+            Project p;
+            p.width = 128;
+            p.height = 72;
+            const int v = p.add_track(TrackKind::Video, "Video 1");
+            const int ov = p.add_track(TrackKind::Overlay, "Overlay 1");
+            Clip m = media(vid, 0, S, 0, S);
+            if (pip) {
+                m.fit = false;
+                m.xf.scale = 0.5;
+                m.xf.x = 20;
+                m.xf.y = 10;
+            }
+            const int c = p.add_clip(pip ? ov : v, m);
+            p.clip(c)->set_key("scale", 0, 0.6, 1000);
+            p.clip(c)->set_key("scale", S, 1.8, 1000);
+            Compositor live(p, o);
+            double worst = 0;
+            for (int k = 0; k < 30; ++k) {
+                const Micros t = p.frame_time(k);
+                FramePtr a = live.render(t);
+                Compositor fresh(p, o);
+                FramePtr b = fresh.render(t);
+                CHECK(a && b && a->width == b->width && a->height == b->height);
+                if (!a || !b)
+                    continue;
+                double sum = 0;
+                for (int y = 0; y < a->height; ++y)
+                    for (int x = 0; x < a->width; ++x)
+                        sum += std::abs(int(a->data[0][y * a->linesize[0] + x]) - int(b->data[0][y * b->linesize[0] + x]));
+                worst = std::max(worst, sum / (a->width * a->height));
+            }
+            std::printf("live zoom (%s): %d graphs for 30 frames, worst mean luma diff %.3f\n", pip ? "pip" : "base",
+                        live.graphs_built(), worst);
+            CHECK(live.graphs_built() <= 2);
+            CHECK(worst < 1.0);
+        }
+        g_remove(vid.c_str());
+    }
+
     // ---- Volume.
     const std::string wav = dir + "/tone.wav";
     testmedia::make_audio(wav, 2.0, [](std::int64_t i) { return float(0.5 * std::sin(2 * M_PI * 440 * i / 48000.0)); });

@@ -34,6 +34,9 @@ struct Lut3D {
 bool load_cube(const std::string &path, Lut3D &out, std::string *error);
 // A loaded LUT, cached by path and modification time (thread safe).
 std::shared_ptr<const Lut3D> cached_cube(const std::string &path, std::string *error = nullptr);
+// The LUTs held by cached_cube: the most recently used few (review-1 M3).
+constexpr std::size_t kCubeCacheSize = 8;
+std::size_t cube_cache_entries();
 
 // The grade's colour transform for one full-range RGB value (0..1).
 void grade_rgb(const Grade &g, const Lut3D *lut, double rgb[3]);

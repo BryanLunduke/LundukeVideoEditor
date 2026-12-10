@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "preview_engine.hpp"
+#include "frame_clock.hpp"
 
 #include <glib.h>
 
@@ -145,6 +146,7 @@ void PreviewEngine::play(double speed) {
         audio_clock_ = start;
         audio_clock_wall_ = 0;
         audio_running_ = true;
+        audio_seek_ = false;
         audio_thread_ = std::thread([this, start] { audio_run(start); });
     }
     cv_.notify_all();
@@ -169,13 +171,12 @@ std::uint64_t PreviewEngine::seek(Micros t) {
     }
     position_ = t;
     if (playing_ && audio_running_) {
-        // Sound restarts at the new place.
-        stop_audio();
-        audio_stop_ = false;
-        audio_clock_ = t;
+        // Sound carries on from the new place: the running thread seeks its
+        // mixer (no new thread, no reopening every source).
         audio_clock_wall_ = 0;
-        audio_running_ = true;
-        audio_thread_ = std::thread([this, t] { audio_run(t); });
+        audio_clock_ = t;
+        audio_seek_to_ = t;
+        audio_seek_ = true;
     }
     cv_.notify_all();
     return id;
@@ -250,9 +251,9 @@ void PreviewEngine::audio_run(Micros start) {
     }
     sound_ok_ = device;
     // What was written before this run (still in the buffer or heard).
-    const std::int64_t base_written = out.written();
+    std::int64_t base_written = out.written();
     const Micros duration = snap.duration();
-    const std::int64_t wall0 = now_us();
+    std::int64_t wall0 = now_us();
     const bool debug = g_getenv("LVE_DEBUG_AUDIO") != nullptr;
     std::int64_t written = 0;
     std::vector<float> buf;
@@ -263,6 +264,20 @@ void PreviewEngine::audio_run(Micros start) {
                 snap = project_;
                 mixer->project_changed();
             }
+        }
+        if (audio_seek_.exchange(false)) {
+            start = audio_seek_to_;
+            try {
+                mixer->seek(start);
+            } catch (const std::exception &e) {
+                std::fprintf(stderr, "preview audio: %s\n", e.what());
+                break;
+            }
+            // Count from here, as a fresh run would.
+            base_written = out.written();
+            wall0 = now_us();
+            written = 0;
+            audio_clock_ = start;
         }
         FramePtr f;
         try {
@@ -296,12 +311,14 @@ void PreviewEngine::audio_run(Micros start) {
                 std::this_thread::sleep_for(std::chrono::microseconds(wait));
             played = std::min(written, av_rescale(now_us() - wall0, AudioMixer::kRate, kSecond));
         }
+        if (audio_seek_)
+            continue;  // a newer place is waiting; don't report the old one
         audio_clock_ = start + av_rescale(played, kSecond, AudioMixer::kRate);
         audio_clock_wall_ = now_us();
         if (debug && (written / n) % 47 == 0)
             std::fprintf(stderr, "audio: wall %.2f written %.2f played %.2f\n", (now_us() - wall0) / 1e6,
                          double(written) / AudioMixer::kRate, double(played) / AudioMixer::kRate);
-        if (start + av_rescale(written, kSecond, AudioMixer::kRate) > duration + kSecond / 4)
+        if (start + av_rescale(written, kSecond, AudioMixer::kRate) > duration + kSecond / 4 && !audio_seek_)
             break;
     }
     // The stream stays open for the next play.
@@ -404,7 +421,7 @@ void PreviewEngine::run() {
             }
             std::int64_t k;
             if (uncapped_) {
-                k = last_frame == INT64_MIN ? play_base / frame_us : last_frame + 1;
+                k = last_frame == INT64_MIN ? preview_frame_at(snapshot_, play_base) : last_frame + 1;
             } else {
                 Micros now;
                 if (audio_running_ && audio_clock_wall_ != 0) {
@@ -418,10 +435,11 @@ void PreviewEngine::run() {
                     const double el = std::chrono::duration<double, std::micro>(Clock::now() - play_wall).count();
                     now = play_base + Micros(el * speed);
                 }
-                k = now >= 0 ? now / frame_us : -1;
+                k = preview_frame_at(snapshot_, now);
                 if (k == last_frame) {
                     // Too early for the next frame: wait for it, or for a seek.
-                    const Micros wait = std::max<Micros>(500, speed > 0 ? (k + 1) * frame_us - now : 2000);
+                    const Micros wait =
+                        std::max<Micros>(500, speed > 0 ? preview_frame_time(snapshot_, k + 1) - now : 2000);
                     std::unique_lock<std::mutex> lock(mutex_);
                     cv_.wait_for(lock, std::chrono::microseconds(std::min<Micros>(wait, 20000)),
                                  [&] { return quit_ || seek_pending_ || dirty_ || rebuild_; });
@@ -432,7 +450,7 @@ void PreviewEngine::run() {
                     stats_.skipped += std::llabs(k - last_frame) - 1;
                 }
             }
-            t = k * frame_us;
+            t = preview_frame_time(snapshot_, k);
             if (t >= duration) {
                 if (uncapped_) {
                     // Loop, so a benchmark can run longer than the project.
@@ -479,7 +497,11 @@ void PreviewEngine::run() {
         out.render_ms = std::chrono::duration<double, std::milli>(r1 - r0).count();
         out.time = t;
         position_ = t;
-        last_frame = t / frame_us;
+        // Open the next clip before its cut (review-1 P4). Not in the
+        // uncapped bench mode, which measures raw rendering.
+        if (playing_ && speed > 0 && !stop_now && !uncapped_)
+            comp_->preroll(t, kSecond + kSecond / 2);
+        last_frame = preview_frame_at(snapshot_, t);
         if (stop_now) {
             playing_ = false;
             ended_ = true;

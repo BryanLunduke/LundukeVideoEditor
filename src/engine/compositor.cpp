@@ -3,12 +3,21 @@
 #include "compositor.hpp"
 #include "nested.hpp"
 
+#include <cstdlib>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+
 #include "conform.hpp"
 
 #include "grade.hpp"
 #include "overlay_render.hpp"
 
 #include <glib.h>
+#include <glib/gstdio.h>
+#include <map>
+#include <mutex>
+#include <thread>
 
 #include <algorithm>
 #include <chrono>
@@ -138,6 +147,7 @@ Compositor::Compositor(const Project &project, CompositorOptions options) : proj
 }
 
 Compositor::~Compositor() {
+    stop_preroll();
     graphs_.clear();
     sws_freeContext(conform_sws_);
 }
@@ -159,6 +169,44 @@ ColourTags Compositor::layer_colour(const Clip &c, FrameSource &src) const {
     return interpret_colour(resolve_colour(src.colour(), src.width(), src.height(), src.pix_fmt()), c.interp.space,
                             c.interp.range);
 }
+
+namespace {
+
+// Scan type and frame rate per file (path, size and modification time), for
+// the whole process: every compositor (preview, before/after, export) shares
+// it, so a file is probed once.
+std::mutex probe_mutex;
+std::map<std::string, std::pair<int, double>> probe_cache;
+
+std::string probe_key(const std::string &path) {
+    GStatBuf st;
+    if (path.empty() || g_stat(path.c_str(), &st) != 0)
+        return {};
+    return path + "|" + std::to_string(std::int64_t(st.st_size)) + "|" + std::to_string(std::int64_t(st.st_mtime));
+}
+
+bool lookup_probe(const std::string &key, int &field_order, double &fps) {
+    if (key.empty())
+        return false;
+    std::lock_guard<std::mutex> lock(probe_mutex);
+    auto it = probe_cache.find(key);
+    if (it == probe_cache.end())
+        return false;
+    field_order = it->second.first;
+    fps = it->second.second;
+    return true;
+}
+
+void store_probe(const std::string &key, int field_order, double fps) {
+    if (key.empty())
+        return;
+    std::lock_guard<std::mutex> lock(probe_mutex);
+    if (probe_cache.size() > 4096)
+        probe_cache.clear();
+    probe_cache[key] = {field_order, fps};
+}
+
+}  // namespace
 
 FrameSource &Compositor::source(const Clip &clip) {
     // FW8: a nested sequence renders itself.
@@ -190,35 +238,75 @@ FrameSource &Compositor::source(const Clip &clip) {
             return *it->second;
         sources_.erase(it);  // relinked to another file, or new conform settings
     }
-    int threads = opt_.decoder_threads;
+    // P4: a source the preroll thread opened ahead of this cut.
+    if (take_prepared(clip))
+        return *sources_[clip.id];
+    Opened o = open_source(clip, project_.fps(), opener());
+    FrameSource &ref = *o.src;
+    install(clip.id, std::move(o));
+    return ref;
+}
+
+void Compositor::install(int id, Opened &&o) {
+    sources_[id] = std::move(o.src);
+    source_paths_[id] = o.key;
+    if (o.has_plan)
+        plans_[id] = o.info;
+    else
+        plans_.erase(id);
+}
+
+Compositor::Opener Compositor::opener() const {
+    Opener op;
+    op.proxy_for = opt_.proxy_for;
+    op.conform_proxy_for = opt_.conform_proxy_for;
+    op.threads = opt_.decoder_threads;
     if (const char *env = std::getenv("LVE_DECODER_THREADS"))
-        threads = std::atoi(env);
+        op.threads = std::atoi(env);
+    return op;
+}
+
+// Open a media clip's frames: its conformed proxy or cache, a conform of the
+// original, its proxy, or the original. Touches no compositor state, so the
+// preroll thread can run it (P4).
+Compositor::Opened Compositor::open_source(const Clip &clip, double project_fps, const Opener &op) {
+    const int threads = op.threads;
+    auto plan_key = [&](const ConformPlan &pl) { return clip.path + "|" + pl.filters + "|" + pl.cache; };
+    Opened out;
     // The original's scan type and rate decide the plan (a proxy is
-    // progressive and may be at another size).
+    // progressive and may be at another size). They come from a probe cache
+    // when this file was opened before: opening and probing the full-size
+    // original on every seek and cut, only to then read the proxy, was most
+    // of a proxy seek (review-1 P3).
     std::unique_ptr<VideoSource> original;
-    try {
-        original = std::make_unique<VideoSource>(clip.path, threads);
+    auto open_original = [&] {
+        if (!original)
+            original = std::make_unique<VideoSource>(clip.path, threads);
+    };
+    int field_order = 0;
+    double fps = 0;
+    const std::string pkey = probe_key(clip.path);
+    if (!lookup_probe(pkey, field_order, fps)) try {
+        open_original();
+        field_order = original->field_order();
+        const AVRational fr = original->frame_rate();
+        fps = fr.num > 0 ? av_q2d(fr) : 0;
+        store_probe(pkey, field_order, fps);
     } catch (const std::exception &) {
         // The original is offline: a proxy still plays, as it is.
-        const std::string proxy = opt_.proxy_for ? opt_.proxy_for(clip.path) : std::string();
+        const std::string proxy = op.proxy_for ? op.proxy_for(clip.path) : std::string();
         if (proxy.empty())
             throw;
-        auto src = std::make_unique<VideoSource>(proxy, threads);
-        FrameSource &ref = *src;
-        sources_[clip.id] = std::move(src);
-        source_paths_[clip.id] = clip.path + "|offline";
-        plans_.erase(clip.id);
-        return ref;
+        out.src = std::make_unique<VideoSource>(proxy, threads);
+        out.key = clip.path + "|offline";
+        return out;
     }
-    const int field_order = original->field_order();
-    const AVRational fr = original->frame_rate();
-    const double fps = fr.num > 0 ? av_q2d(fr) : 0;
-    const ConformPlan plan = conform_plan(clip, field_order, fps, project_.fps());
+    const ConformPlan plan = conform_plan(clip, field_order, fps, project_fps);
     PlanInfo info{plan, field_order, fps, false};
     std::unique_ptr<FrameSource> src;
     // Fix 6: a conformed clip's own proxy (made from the conformed frames).
-    if (opt_.conform_proxy_for && conform_proxy_wanted(plan)) {
-        const std::string px = opt_.conform_proxy_for(clip.path, plan);
+    if (op.conform_proxy_for && conform_proxy_wanted(plan)) {
+        const std::string px = op.conform_proxy_for(clip.path, plan);
         if (!px.empty()) {
             try {
                 src = std::make_unique<VideoSource>(px, threads);
@@ -236,31 +324,138 @@ FrameSource &Compositor::source(const Clip &clip) {
     }
     if (!src && !plan.filters.empty()) {
         // Conformed clips read the original: a proxy has lost the fields.
+        open_original();
         src = std::make_unique<ConformSource>(std::move(original), plan.filters);
     }
     if (!src) {
         std::string path = clip.path;
-        if (opt_.proxy_for) {
-            const std::string proxy = opt_.proxy_for(clip.path);
+        if (op.proxy_for) {
+            const std::string proxy = op.proxy_for(clip.path);
             if (!proxy.empty())
                 path = proxy;
         }
         if (path == clip.path) {
+            open_original();
             src = std::move(original);
         } else {
             try {
                 src = std::make_unique<VideoSource>(path, threads);
             } catch (const std::exception &) {
+                open_original();
                 src = std::move(original);  // broken proxy: use the original
             }
         }
     }
-    FrameSource &ref = *src;
-    sources_[clip.id] = std::move(src);
-    source_paths_[clip.id] = plan_key(plan);
-    plans_[clip.id] = info;
-    return ref;
+    out.src = std::move(src);
+    out.key = plan_key(plan);
+    out.has_plan = true;
+    out.info = info;
+    return out;
 }
+
+// ---------------------------------------------------------------- preroll (P4)
+
+// Open the next clip's source on a helper thread about a second before the
+// cut, and decode its first frame, so the render thread doesn't stall on
+// the open and the seek into a long-GOP original when the cut arrives.
+void Compositor::preroll(Micros t, Micros ahead) {
+    std::lock_guard<std::mutex> lock(prep_mutex_);
+    if (prep_job_)
+        return;  // one at a time
+    // Each prepared source holds a decoder (frame threads and buffers, tens
+    // of MB at 1080p), so never more than a couple ahead of the playhead,
+    // however dense the cuts are (review-1 P4, memory follow-up).
+    if (prepared_.size() >= kMaxPrepared)
+        return;
+    const Clip *next = nullptr;
+    for (const auto &tr : project_.tracks) {
+        if (!tr.picture() || tr.hidden)
+            continue;
+        for (const auto &c : tr.clips) {
+            if (c.start <= t || c.start > t + ahead)
+                continue;
+            if (c.kind != ClipKind::Media || c.path.empty() || sequence_of(c.path) || sources_.count(c.id) ||
+                prepared_.count(c.id) || offline_clips_.count(c.id))
+                continue;
+            if (!next || c.start < next->start)
+                next = &c;
+        }
+    }
+    if (!next)
+        return;
+    prep_job_ = std::make_unique<PrepJob>(PrepJob{*next, project_.fps(), opener()});
+    if (!prep_thread_.joinable())
+        prep_thread_ = std::thread([this] { prep_run(); });
+    prep_cv_.notify_all();
+}
+
+void Compositor::prep_run() {
+    std::unique_lock<std::mutex> lock(prep_mutex_);
+    for (;;) {
+        prep_cv_.wait(lock, [&] { return prep_quit_ || prep_job_; });
+        if (prep_quit_)
+            return;
+        const PrepJob job = *prep_job_;
+        lock.unlock();
+        Opened o;
+        try {
+            o = open_source(job.clip, job.fps, job.op);
+            o.src->frame_at(job.clip.source_time(job.clip.start));
+        } catch (const std::exception &) {
+            o.src.reset();  // the render thread opens it (and reports why) itself
+        }
+        lock.lock();
+        if (o.src) {
+            Prepared pr;
+            pr.path = job.clip.path;
+            pr.opened = std::move(o);
+            prepared_[job.clip.id] = std::move(pr);
+        }
+        prep_job_.reset();
+        lock.unlock();
+#ifdef __GLIBC__
+        // Opening a decoder allocates and frees many large buffers; give the
+        // free ones back from this helper thread (never the render thread),
+        // so playback with preroll does not ratchet the resident size up.
+        malloc_trim(0);
+#endif
+        lock.lock();
+    }
+}
+
+bool Compositor::take_prepared(const Clip &clip) {
+    Opened o;
+    {
+        std::lock_guard<std::mutex> lock(prep_mutex_);
+        auto it = prepared_.find(clip.id);
+        if (it == prepared_.end())
+            return false;
+        Prepared pr = std::move(it->second);
+        prepared_.erase(it);
+        if (pr.path != clip.path)
+            return false;
+        o = std::move(pr.opened);
+    }
+    // Still what source() would open now (conform settings unchanged)?
+    if (o.has_plan) {
+        const ConformPlan plan = conform_plan(clip, o.info.field_order, o.info.fps, project_.fps());
+        if (plan.filters != o.info.plan.filters || plan.cache != o.info.plan.cache)
+            return false;
+    }
+    install(clip.id, std::move(o));
+    return true;
+}
+
+void Compositor::stop_preroll() {
+    {
+        std::lock_guard<std::mutex> lock(prep_mutex_);
+        prep_quit_ = true;
+    }
+    prep_cv_.notify_all();
+    if (prep_thread_.joinable())
+        prep_thread_.join();
+}
+
 
 const AVFrame *Compositor::still(const Clip &clip) {
     std::string key;
@@ -515,14 +710,40 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
                 std::snprintf(buf, sizeof buf, "scale=%d:%d", pl.w, pl.h);
                 parts.push_back(buf);
             }
+            in.built_zoom = zoom;
         } else {
             pl = place_picture(project_, c, sw, sh, sar, opt_.scale, true);
+            const Placement unzoomed = pl;
             zoomed(pl);
-            // The scale also brings full-range sources to limited range;
-            // the matrix, gamut and HDR conversion follow (FW1).
-            std::snprintf(buf, sizeof buf, "scale=%d:%d:%s,setsar=1", pl.w, pl.h, range_args(in.tags).c_str());
-            parts.push_back(buf);
             const std::string cs = to_working(in.tags, work_);
+            // Animated zoom on a plain picture (no colour conversion, grade,
+            // LUT, effects, alpha plane or rotation after the scale): the
+            // graph is built once and each frame resizes the scale and
+            // moves the overlay with commands, instead of a new graph per
+            // frame (review-1 P5). Anything else rebuilds when the zoom
+            // changes, as before.
+            const Track *ztr = project_.track_of(c.id);
+            in.zoom_live = c.has_keys("scale") && !in.outgoing && !project_.needs_alpha(c) && !rotated(c) &&
+                           cs.empty() &&
+                           (!opt_.effects || (c.effects.empty() && grade_filter(c.grade, work_).empty() &&
+                                              (!ztr || ztr->lut.empty())));
+            in.built_zoom = zoom;
+            if (in.zoom_live) {
+                in.base_x = unzoomed.x;
+                in.base_y = unzoomed.y;
+                in.base_w = unzoomed.w;
+                in.base_h = unzoomed.h;
+                in.sent_w = pl.w;
+                in.sent_h = pl.h;
+                in.scaler = "scale@z" + si;
+                std::snprintf(buf, sizeof buf, "%s=%d:%d:%s,setsar=1", in.scaler.c_str(), pl.w, pl.h,
+                              range_args(in.tags).c_str());
+            } else {
+                // The scale also brings full-range sources to limited range;
+                // the matrix, gamut and HDR conversion follow (FW1).
+                std::snprintf(buf, sizeof buf, "scale=%d:%d:%s,setsar=1", pl.w, pl.h, range_args(in.tags).c_str());
+            }
+            parts.push_back(buf);
             if (!cs.empty())
                 parts.push_back(cs);
             if (opt_.effects) {
@@ -538,7 +759,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             // size) is cut to what shows, so the overlay and padding never
             // reach outside the frame. Not one that moves: the overlay
             // brings the hidden part in as it goes.
-            if (!rotated(c) && !c.has_keys("x") && !c.has_keys("y") &&
+            if (!rotated(c) && !c.has_keys("x") && !c.has_keys("y") && !in.zoom_live &&
                 (pl.x < 0 || pl.y < 0 || pl.x + pl.w > cw_ || pl.y + pl.h > ch_)) {
                 const int vx = std::max(0, -pl.x) & ~1, vy = std::max(0, -pl.y) & ~1;
                 const int vw = (std::min(pl.w, cw_ - pl.x) - vx) & ~1, vh = (std::min(pl.h, ch_ - pl.y) - vy) & ~1;
@@ -684,13 +905,26 @@ double Compositor::zoom_of(const Clip &c) const {
 
 Compositor::Graph *Compositor::graph_for(const std::vector<Layer> &layers) {
     std::string key = std::to_string(project_.revision());
-    for (const auto &l : layers) {
+    for (const auto &l : layers)
         key += "|" + std::to_string(l.clip->id) + (l.outgoing ? "o" : "");
-        if (l.clip->has_keys("scale"))
-            key += "z" + std::to_string(std::lround(zoom_of(*l.clip) * 500));
-    }
+    // A layer whose zoom is baked into the graph needs a graph built at this
+    // zoom; live-zoom layers follow it with commands (see render()).
+    auto zoom_ok = [&](const Graph &g) {
+        for (const auto &in : g.inputs) {
+            if (in.zoom_live || in.adjust || in.dip_for || in.clip == 0 || in.outgoing)
+                continue;
+            const Clip &c = clip_of(in.clip);
+            if (c.has_keys("scale") && zoom_of(c) != in.built_zoom)
+                return false;
+        }
+        return true;
+    };
     for (auto it = graphs_.begin(); it != graphs_.end(); ++it) {
         if ((*it)->key == key) {
+            if (!zoom_ok(**it)) {
+                graphs_.erase(it);
+                break;
+            }
             graphs_.splice(graphs_.begin(), graphs_, it);
             return graphs_.front().get();
         }
@@ -836,6 +1070,22 @@ FramePtr Compositor::render(Micros t) {
                 }
                 f = in.still_scaled.get();
             }
+            // Live zoom (P5): resize the scale and keep the picture centred.
+            if (in.zoom_live && !in.scaler.empty()) {
+                const double z = zoom_of(c);
+                const int w = std::max(2, even(in.base_w * z)), h = std::max(2, even(in.base_h * z));
+                if (w != in.sent_w || h != in.sent_h) {
+                    char v[32];
+                    std::snprintf(v, sizeof v, "%d", w);
+                    avfilter_graph_send_command(g->graph, in.scaler.c_str(), "w", v, nullptr, 0, 0);
+                    std::snprintf(v, sizeof v, "%d", h);
+                    avfilter_graph_send_command(g->graph, in.scaler.c_str(), "h", v, nullptr, 0, 0);
+                    in.sent_w = w;
+                    in.sent_h = h;
+                }
+                in.x = in.base_x - (w - in.base_w) / 2;
+                in.y = in.base_y - (h - in.base_h) / 2;
+            }
             // Text animation moves the overlay.
             if (!in.overlay.empty()) {
                 const int x = in.x + int(std::lround(st.dx * opt_.scale));
@@ -911,31 +1161,49 @@ FramePtr Compositor::render(Micros t) {
     return out;
 }
 
-void Compositor::evict(Micros t) {
-    for (auto it = sources_.begin(); it != sources_.end();) {
-        const Clip *c = project_.clip(it->first);
-        // A clip that fades out under the next one plays past its end.
-        Micros tail = 0;
-        if (c)
-            if (const Track *tr = project_.track_of(c->id))
-                for (const auto &k : tr->clips)
-                    if (k.transition > 0 && std::llabs(k.start - c->end()) <= project_.frame_time(1))
-                        tail = k.transition;
-        const Micros lead = c ? project_.transition_lead(*c) : 0;
-        const bool near = c && c->start - opt_.keep_window - lead <= t && t <= c->end() + opt_.keep_window + tail;
-        if (near) {
-            ++it;
-            continue;
+void Compositor::update_spans() {
+    if (spans_valid_ && spans_rev_ == project_.revision())
+        return;
+    spans_.clear();
+    const Micros frame = project_.frame_time(1);
+    for (const auto &tr : project_.tracks)
+        for (std::size_t i = 0; i < tr.clips.size(); ++i) {
+            const Clip &c = tr.clips[i];
+            Span s;
+            s.start = c.start;
+            s.end = c.end();
+            s.lead = project_.transition_lead(c);
+            // A clip that fades out under the next one plays past its end.
+            for (const auto &k : tr.clips)
+                if (k.start >= s.end - frame && k.transition > 0 && std::llabs(k.start - s.end) <= frame)
+                    s.tail = k.transition;
+            spans_[c.id] = s;
         }
-        it = sources_.erase(it);
-    }
-    for (auto it = stills_.begin(); it != stills_.end();) {
-        const Clip *c = project_.clip(it->first);
-        if (c && c->start - opt_.keep_window <= t && t <= c->end() + opt_.keep_window)
+    spans_rev_ = project_.revision();
+    spans_valid_ = true;
+}
+
+void Compositor::evict(Micros t) {
+    update_spans();
+    const Micros w = opt_.keep_window;
+    for (auto it = sources_.begin(); it != sources_.end();) {
+        auto s = spans_.find(it->first);
+        if (s != spans_.end() && s->second.start - w - s->second.lead <= t && t <= s->second.end + w + s->second.tail)
             ++it;
         else
-            it = stills_.erase(it);
+            it = sources_.erase(it);
     }
+    auto near = [&](int id) {
+        auto s = spans_.find(id);
+        return s != spans_.end() && s->second.start - w <= t && t <= s->second.end + w;
+    };
+    {
+        std::lock_guard<std::mutex> lock(prep_mutex_);
+        for (auto it = prepared_.begin(); it != prepared_.end();)
+            it = near(it->first) ? std::next(it) : prepared_.erase(it);
+    }
+    for (auto it = stills_.begin(); it != stills_.end();)
+        it = near(it->first) ? std::next(it) : stills_.erase(it);
 }
 
 }  // namespace lve

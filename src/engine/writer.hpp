@@ -62,6 +62,8 @@ public:
     static bool encoder_available(const std::string &name);
 
 private:
+    void open(const std::string &path, const WriterOptions &o);
+    void release();
     void drain(AVCodecContext *enc, AVStream *st);
 
     AVFormatContext *fmt_ = nullptr;

@@ -2,6 +2,7 @@
 
 #include "application.hpp"
 
+#include "engine/analyzer.hpp"
 #include "ui/theme.hpp"
 
 #include <gdk/gdkx.h>
@@ -35,6 +36,8 @@ void App::on_startup() {
     }
 
     theme::apply();
+    // Review-1 M3: the disk cache doesn't grow for ever.
+    lve::prune_cache(30);
     install_icon();
     install_accels();
 }
@@ -85,6 +88,7 @@ void App::install_accels() {
     set_accels_for_action("win.import", {"<Primary>i"});
     set_accels_for_action("win.export", {"<Primary>e"});
     set_accels_for_action("win.scopes", {"<Primary><Shift>u"});
+    set_accels_for_action("win.focus-mode", {"<Primary><Shift>f"});
     set_accels_for_action("win.copy-grade", {"<Primary><Alt>c"});
     set_accels_for_action("win.paste-grade", {"<Primary><Alt>v"});
     set_accels_for_action("win.undo", {"<Primary>z"});

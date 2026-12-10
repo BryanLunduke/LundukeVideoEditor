@@ -58,6 +58,7 @@ private:
     void toast(const std::string &text, const std::string &path = "");
     void set_focus_mode(bool on);
     void restore_layout();
+    int default_top_height(int pane_height);
     void save_layout();
     void reset_divider(Gtk::Paned &p);
     void cmd_sample();
@@ -71,7 +72,10 @@ private:
     void rebuild_recent();
 
     // Commands.
-    bool confirm_discard();  // false: the user cancelled
+    bool confirm_discard();
+    bool confirm_quit();  // export running, then unsaved changes
+    bool quit_when_exported_ = false;
+    Gtk::MenuItem *speed_menu_ = nullptr, *transition_menu_ = nullptr;  // U4  // false: the user cancelled
     void cmd_new();
     void cmd_open();
     bool cmd_save();

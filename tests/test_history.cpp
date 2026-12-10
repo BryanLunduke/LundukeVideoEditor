@@ -65,6 +65,42 @@ int main() {
         ++undone;
     CHECK(undone == 3 && q.markers.size() == 7);
 
+    // Review-1 M2: a byte budget. Steps of a project with 50 clips; a budget
+    // of about 4 steps keeps the newest 4 (count limit far away).
+    {
+        Project big;
+        const int bv = big.add_track(TrackKind::Video, "V1");
+        for (int i = 0; i < 50; ++i) {
+            Clip bc;
+            bc.path = "/some/long/path/to/a/media/file-number-" + std::to_string(i) + ".mp4";
+            bc.name = "file-number-" + std::to_string(i);
+            bc.out = S;
+            bc.start = Micros(i) * S;
+            big.add_clip(bv, bc);
+        }
+        const Project snap = big;  // a snapshot copy, as History keeps
+        const std::size_t one = approx_bytes(snap);
+        CHECK(one > 50 * sizeof(Clip));
+        History budget(300, one * 4 + one / 2);
+        for (int i = 0; i < 20; ++i) {
+            budget.checkpoint(big, "b" + std::to_string(i));
+            big.markers.push_back({Micros(i) * S, ""});
+        }
+        CHECK(budget.undo_size() == 4);
+        CHECK(budget.undo_label() == "b19");
+        CHECK(budget.bytes() <= one * 4 + one / 2 + 4096);
+        // Undo and redo move snapshots across without losing count.
+        CHECK(budget.undo(big) && budget.undo(big));
+        CHECK(budget.undo_size() == 2 && budget.redo_size() == 2);
+        // A tiny budget still keeps the newest step.
+        History tiny(300, 1);
+        tiny.checkpoint(big, "x");
+        tiny.checkpoint(big, "y");
+        CHECK(tiny.undo_size() == 1 && tiny.undo_label() == "y");
+        tiny.clear();
+        CHECK(tiny.bytes() == 0);
+    }
+
     h.clear();
     CHECK(!h.can_undo() && !h.can_redo());
     return failures == 0 ? 0 : 1;

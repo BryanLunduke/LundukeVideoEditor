@@ -142,6 +142,10 @@ private:
     std::atomic<bool> audio_running_{false};
     std::atomic<Micros> audio_clock_{0};
     std::atomic<std::int64_t> audio_clock_wall_{0};  // steady_clock us when audio_clock_ was set
+    // Review-1 P7: a seek while playing is handed to the running audio
+    // thread (the mixer seeks) instead of restarting it.
+    std::atomic<bool> audio_seek_{false};
+    std::atomic<Micros> audio_seek_to_{0};
     std::atomic<float> monitor_volume_{1.0f};
     std::atomic<float> meters_[2] = {{0.f}, {0.f}};
     LoudnessMeter loudness_;

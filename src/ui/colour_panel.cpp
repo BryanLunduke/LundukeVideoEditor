@@ -660,6 +660,8 @@ void ColourPanel::interp_change(const std::string &label, const std::function<bo
     });
 }
 
+bool ColourPanel::has_copied_grade() { return g_have_clipboard; }
+
 void ColourPanel::copy_grade() {
     const Clip *c = editor_.project.clip(editor_.selected());
     if (!c)
@@ -803,6 +805,9 @@ void ColourPanel::sync() {
 }
 
 ColourPanel::~ColourPanel() {
+    // The poll timer captures this: it must not fire on a freed panel
+    // (review-1 B8). The scan stops early too, so closing doesn't wait.
+    job_poll_.disconnect();
     job_stop_ = true;
     if (job_.joinable())
         job_.join();
@@ -824,7 +829,7 @@ void ColourPanel::start_job(bool detect) {
     if (detect) {
         detect_.set_label("Looking\u2026");
         job_ = std::thread([this] {
-            job_field_ = detect_scan(job_path_).field;
+            job_field_ = detect_scan(job_path_, 240, &job_stop_).field;
             job_done_ = true;
         });
     } else {
@@ -848,7 +853,8 @@ void ColourPanel::start_job(bool detect) {
             job_done_ = true;
         });
     }
-    Glib::signal_timeout().connect([this] { return poll_job(); }, 200);
+    job_poll_.disconnect();
+    job_poll_ = Glib::signal_timeout().connect([this] { return poll_job(); }, 200);
     sync();
 }
 

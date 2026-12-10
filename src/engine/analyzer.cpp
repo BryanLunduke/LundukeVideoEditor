@@ -2,6 +2,8 @@
 
 #include "analyzer.hpp"
 
+#include <ctime>
+
 #include "media.hpp"
 #include "writer.hpp"
 
@@ -86,6 +88,29 @@ std::string cache_dir(const std::string &sub) {
     const std::string dir = sub.empty() ? base : base + "/" + sub;
     g_mkdir_with_parents(dir.c_str(), 0700);
     return dir;
+}
+
+std::size_t prune_cache(int days) {
+    const std::time_t now = std::time(nullptr);
+    const std::time_t limit = std::time_t(days) * 24 * 3600;
+    std::size_t removed = 0;
+    for (const char *sub : {"proxies", "thumbs", "peaks", "conform", "grades"}) {
+        const std::string dir = cache_dir(sub);
+        GDir *d = g_dir_open(dir.c_str(), 0, nullptr);
+        if (!d)
+            continue;
+        while (const char *name = g_dir_read_name(d)) {
+            const std::string f = dir + "/" + name;
+            struct stat st {};
+            if (::lstat(f.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+                continue;
+            const std::time_t last = std::max(st.st_atime, st.st_mtime);
+            if (now - last > limit && ::unlink(f.c_str()) == 0)
+                ++removed;
+        }
+        g_dir_close(d);
+    }
+    return removed;
 }
 
 std::string Analyzer::key_for(const std::string &path) {

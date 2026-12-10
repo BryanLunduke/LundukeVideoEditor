@@ -40,7 +40,29 @@ AVSampleFormat pick_sample_format(const AVCodecContext *ctx, const AVCodec *code
 
 bool Writer::encoder_available(const std::string &name) { return avcodec_find_encoder_by_name(name.c_str()) != nullptr; }
 
+// A constructor that throws never runs the destructor: free what was
+// opened so far, then rethrow (review-1 B4: an export into a missing folder
+// leaked the opened encoders, x264 threads included).
 Writer::Writer(const std::string &path, const WriterOptions &o) {
+    try {
+        open(path, o);
+    } catch (...) {
+        release();
+        throw;
+    }
+}
+
+void Writer::release() {
+    avcodec_free_context(&venc_);
+    avcodec_free_context(&aenc_);
+    if (fmt_ && !(fmt_->oformat->flags & AVFMT_NOFILE))
+        avio_closep(&fmt_->pb);
+    avformat_free_context(fmt_);
+    fmt_ = nullptr;
+    av_packet_free(&pkt_);
+}
+
+void Writer::open(const std::string &path, const WriterOptions &o) {
     check(avformat_alloc_output_context2(&fmt_, nullptr, nullptr, path.c_str()), "output " + path);
     pkt_ = av_packet_alloc();
     int threads = o.threads;
@@ -155,12 +177,7 @@ Writer::~Writer() {
         } catch (...) {
         }
     }
-    avcodec_free_context(&venc_);
-    avcodec_free_context(&aenc_);
-    if (fmt_ && !(fmt_->oformat->flags & AVFMT_NOFILE))
-        avio_closep(&fmt_->pb);
-    avformat_free_context(fmt_);
-    av_packet_free(&pkt_);
+    release();
 }
 
 int Writer::audio_frame_size() const {

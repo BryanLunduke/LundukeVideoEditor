@@ -127,6 +127,22 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
     set_type_hint(Gdk::WINDOW_TYPE_HINT_DIALOG);
     set_position(Gtk::WIN_POS_CENTER_ON_PARENT);
     set_default_size(820, 540);
+    // Never taller than the screen's work area (U1).
+    signal_realize().connect([this] {
+        auto win = get_window();
+        auto display = get_display();
+        if (!win || !display)
+            return;
+        Gdk::Rectangle wa;
+        if (auto mon = display->get_monitor_at_window(win))
+            mon->get_workarea(wa);
+        if (wa.get_height() > 0) {
+            int w = 0, h = 0;
+            get_size(w, h);
+            if (h > wa.get_height() - 40)
+                resize(w, std::max(360, wa.get_height() - 40));
+        }
+    });
     get_style_context()->add_class("lve-export");
     thumb_ = ui::frame_pixbuf(snapshot_, snapshot_.duration() / 3, 320);
 
@@ -176,18 +192,28 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
     left->set_size_request(330, -1);
     setup->pack_start(*left, Gtk::PACK_SHRINK);
 
+    // The settings scroll (U1: with Advanced open the dialog was 791 px tall
+    // and the Export button fell off a 768-px screen); the estimate and the
+    // buttons stay at the bottom.
     auto *right = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8));
-    right->pack_start(*make_thumb(320, 180), Gtk::PACK_SHRINK);
+    auto *settings = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8));
+    settings->set_margin_end(10);  // room for the scrollbar
+    auto *rsc = Gtk::manage(new Gtk::ScrolledWindow());
+    rsc->set_policy(Gtk::POLICY_NEVER, Gtk::POLICY_AUTOMATIC);
+    rsc->set_propagate_natural_height(true);
+    rsc->add(*settings);
+    right->pack_start(*rsc, Gtk::PACK_EXPAND_WIDGET);
+    settings->pack_start(*make_thumb(320, 180), Gtk::PACK_SHRINK);
     std::string base = editor_.path().empty() ? "Untitled" : Glib::path_get_basename(editor_.path());
     if (base.size() > 4 && base.substr(base.size() - 4) == ".lve")
         base = base.substr(0, base.size() - 4);
     name_.set_text(base);
     name_.set_hexpand(true);
-    right->pack_start(*cap_label("FILE NAME"), Gtk::PACK_SHRINK);
-    right->pack_start(name_, Gtk::PACK_SHRINK);
-    right->pack_start(*cap_label("SAVE IN"), Gtk::PACK_SHRINK);
+    settings->pack_start(*cap_label("FILE NAME"), Gtk::PACK_SHRINK);
+    settings->pack_start(name_, Gtk::PACK_SHRINK);
+    settings->pack_start(*cap_label("SAVE IN"), Gtk::PACK_SHRINK);
     folder_.set_current_folder(editor_.path().empty() ? default_folder() : Glib::path_get_dirname(editor_.path()));
-    right->pack_start(folder_, Gtk::PACK_SHRINK);
+    settings->pack_start(folder_, Gtk::PACK_SHRINK);
 
     grid_.set_row_spacing(6);
     grid_.set_column_spacing(8);
@@ -268,10 +294,16 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
     grid_.attach(range_, 1, r++);
     advanced_.add(grid_);
     advanced_.set_expanded(false);
-    right->pack_start(advanced_, Gtk::PACK_SHRINK);
-
-    auto *spacer = Gtk::manage(new Gtk::Box());
-    right->pack_start(*spacer, Gtk::PACK_EXPAND_WIDGET);
+    settings->pack_start(advanced_, Gtk::PACK_SHRINK);
+    // Opening Advanced shows the new rows.
+    advanced_.property_expanded().signal_changed().connect([this, rsc] {
+        if (!advanced_.get_expanded())
+            return;
+        Glib::signal_idle().connect_once([rsc] {
+            auto adj = rsc->get_vadjustment();
+            adj->set_value(adj->get_upper() - adj->get_page_size());
+        });
+    });
     estimate_.set_xalign(0);
     estimate_.get_style_context()->add_class("h2");
     right->pack_start(estimate_, Gtk::PACK_SHRINK);

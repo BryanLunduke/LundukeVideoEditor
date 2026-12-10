@@ -10,14 +10,14 @@ namespace {
 
 // Dark palette (board 11). Window, panels, cards, borders, text.
 //   win #1c2025  panel #23282e  card #2b3138  border #12151a
-//   text #e7ebf0  dim #98a3b0  field #1b1f24  hover #343b43
+//   text #e7ebf0  dim #a3adb8  field #1b1f24  hover #343b43
 const char *kCss = R"CSS(
 @define-color lve_win #1c2025;
 @define-color lve_panel #23282e;
 @define-color lve_card #2b3138;
 @define-color lve_border #12151a;
 @define-color lve_text #e7ebf0;
-@define-color lve_dim #98a3b0;
+@define-color lve_dim #a3adb8;  /* review-1 V4: clear of the AA limit at 7.5 pt */
 @define-color lve_field #1b1f24;
 @define-color lve_hover #343b43;
 @define-color lve_accent #2fb344;
@@ -162,7 +162,7 @@ infobar { background-color: @lve_card; }
 .lve-track-headers { background-color: #15181c; }
 .lve-track-header { background-color: #1d2227; border-radius: 6px; margin: 1px 4px 1px 4px; padding: 0 4px; }
 .lve-track-header .track-name { font-weight: bold; font-size: 9pt; color: #e6e9ee; }
-button.lve-track-button { background: transparent; border: none; box-shadow: none; padding: 2px; min-width: 20px; min-height: 20px; border-radius: 5px; color: #8c96a3; }
+button.lve-track-button { background: alpha(white, 0.05); border: none; box-shadow: none; padding: 2px; min-width: 20px; min-height: 20px; border-radius: 5px; color: #9aa4ae; }
 button.lve-track-button:hover { background-color: alpha(white, 0.08); color: #e6e9ee; }
 button.lve-track-button:checked { background-color: alpha(#39ff14, 0.14); color: #39ff14; }
 .lve-preview { background-color: #0e1013; }
@@ -173,7 +173,7 @@ button.lve-track-button:checked { background-color: alpha(#39ff14, 0.14); color:
 .transport .seg button { color: #aab3bd; padding: 2px 7px; }
 .transport .seg button:checked { background-color: #3b434c; color: #fff; }
 .tcode { font-family: Monospace; font-size: 14pt; font-weight: bold; color: #f1f4f7; }
-.tcode-dim { font-family: Monospace; font-size: 9pt; color: #7d8894; }
+.tcode-dim { font-family: Monospace; font-size: 9pt; color: #9aa4ae; }
 button.playbtn { background-color: @lve_accent; background-image: none; border: 1px solid #1f8a33; border-radius: 22px; padding: 6px;
   min-width: 30px; min-height: 30px; box-shadow: 0 2px 6px rgba(0,0,0,0.45); color: #ffffff; }
 button.playbtn:hover { background-color: #36c24e; }
@@ -204,6 +204,12 @@ entry placeholder, entry .placeholder { color: alpha(@lve_dim, 0.8); }
 .swatch { min-width: 20px; min-height: 20px; padding: 0; border-radius: 10px; border: 2px solid alpha(#000, 0.5); }
 .swatch:checked { border-color: #ffffff; }
 .focus-mode .lve-toolbar { opacity: 0.6; }
+
+/* Keyboard focus ring (review-1 B5). GTK only draws it after Tab or arrow
+   navigation, never for mouse clicks. */
+*:focus { outline-color: alpha(@lve_accent_hi, 0.85); outline-style: solid; outline-width: 2px; outline-offset: -2px; }
+button:focus, .tbtn:focus, checkbutton:focus check, radiobutton:focus radio, switch:focus, scale:focus slider { outline-offset: 1px; }
+entry:focus, spinbutton:focus-within, textview:focus { outline-width: 0; }
 )CSS";
 
 }  // namespace

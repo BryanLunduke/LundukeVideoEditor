@@ -1,7 +1,7 @@
 project(
   'lunduke-video-editor',
   'cpp',
-  version: '0.4.0',
+  version: '0.5.0',
   license: 'GPL-3.0-or-later',
   meson_version: '>=0.56.0',
   default_options: [
@@ -225,6 +225,25 @@ test_history = executable(
 )
 test('history', test_history)
 
+# Preview frame clock: no lag or drift over an hour (review-1 B3).
+test_frame_clock = executable(
+  'test_frame_clock',
+  files('tests/test_frame_clock.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('frame_clock', test_frame_clock)
+
+# review-1 hardening: Writer open failure (B4), text size bounds and
+# render_text cleanup (B6), huge clip times (B7). Most useful under ASan.
+test_hardening = executable(
+  'test_hardening',
+  files('tests/test_hardening.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('hardening', test_hardening, timeout: 120)
+
 # Esc during a drag: back to the state before the drag, no undo step.
 test_drag_cancel = executable(
   'test_drag_cancel',
@@ -233,6 +252,15 @@ test_drag_cancel = executable(
   install: false,
 )
 test('drag_cancel', test_drag_cancel)
+
+# Undo back to the saved state is clean again (review-1 U5).
+test_saved_state = executable(
+  'test_saved_state',
+  files('tests/test_saved_state.cpp', 'src/editor.cpp'),
+  dependencies: [gtkmm_dep, engine_dep],
+  install: false,
+)
+test('saved_state', test_saved_state)
 
 # Playhead timecode bubble vs marker flags.
 test_bubble_place = executable(

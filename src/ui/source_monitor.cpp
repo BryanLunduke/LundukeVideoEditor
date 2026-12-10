@@ -403,7 +403,7 @@ bool SourceMonitor::on_frame_draw(const Cairo::RefPtr<Cairo::Context> &cr) {
         layout->set_wrap(Pango::WRAP_WORD);
         int lw, lh;
         layout->get_pixel_size(lw, lh);
-        cr->set_source_rgb(0.5, 0.52, 0.56);
+        cr->set_source_rgb(0.64, 0.68, 0.72);  // review-1 V4: the dim text colour
         cr->move_to(10, (H - lh) / 2.0);
         layout->show_in_cairo_context(cr);
     }

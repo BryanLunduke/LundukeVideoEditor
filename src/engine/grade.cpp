@@ -153,9 +153,27 @@ bool load_cube(const std::string &path, Lut3D &out, std::string *error) {
     return true;
 }
 
+namespace {
+
+struct CubeEntry {
+    std::string stamp;
+    std::shared_ptr<const Lut3D> lut;
+    std::uint64_t used = 0;
+};
+std::mutex g_cube_mutex;
+std::map<std::string, CubeEntry> g_cubes;
+std::uint64_t g_cube_tick = 0;
+
+}  // namespace
+
+std::size_t cube_cache_entries() {
+    std::lock_guard<std::mutex> lock(g_cube_mutex);
+    return g_cubes.size();
+}
+
 std::shared_ptr<const Lut3D> cached_cube(const std::string &path, std::string *error) {
-    static std::mutex m;
-    static std::map<std::string, std::pair<std::string, std::shared_ptr<const Lut3D>>> cache;
+    auto &m = g_cube_mutex;
+    auto &cache = g_cubes;
     struct stat st {};
     if (::stat(path.c_str(), &st) != 0) {
         if (error)
@@ -165,12 +183,23 @@ std::shared_ptr<const Lut3D> cached_cube(const std::string &path, std::string *e
     const std::string stamp = std::to_string((long long)st.st_mtime) + "|" + std::to_string((long long)st.st_size);
     std::lock_guard<std::mutex> lock(m);
     auto it = cache.find(path);
-    if (it != cache.end() && it->second.first == stamp)
-        return it->second.second;
+    if (it != cache.end() && it->second.stamp == stamp) {
+        it->second.used = ++g_cube_tick;
+        return it->second.lut;
+    }
     auto l = std::make_shared<Lut3D>();
     if (!load_cube(path, *l, error))
         return nullptr;
-    cache[path] = {stamp, l};
+    cache[path] = {stamp, l, ++g_cube_tick};
+    // Keep the most recently used few; anything still in use lives on in
+    // its shared_ptr.
+    while (cache.size() > kCubeCacheSize) {
+        auto oldest = cache.begin();
+        for (auto i = cache.begin(); i != cache.end(); ++i)
+            if (i->second.used < oldest->second.used)
+                oldest = i;
+        cache.erase(oldest);
+    }
     return l;
 }
 

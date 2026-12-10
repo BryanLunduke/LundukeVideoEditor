@@ -6,6 +6,7 @@
 #include <pango/pangocairo.h>
 
 #include <algorithm>
+#include <memory>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -106,7 +107,11 @@ void setup_layout(PangoLayout *layout, const TextStyle &style, const Geometry &g
 Geometry measure(const TextStyle &style, double scale) {
     Geometry g;
     g.desc = pango_font_description_from_string(style.font.empty() ? "Sans" : style.font.c_str());
-    pango_font_description_set_size(g.desc, std::max(1, int(std::lround(style.size * scale * PANGO_SCALE))));
+    // Defence in depth for review-1 B6: files are clamped to 4-1000 on load;
+    // an API caller past that would make cairo fail (and leak) in its own
+    // font code, so the same bound applies here.
+    const double pt = std::clamp(style.size, 1.0, 1000.0);
+    pango_font_description_set_size(g.desc, std::max(1, int(std::lround(pt * scale * PANGO_SCALE))));
     pango_font_description_set_style(g.desc, style.italic ? PANGO_STYLE_ITALIC : PANGO_STYLE_NORMAL);
     g.markup = style.text.empty() ? std::string(" ") : text_markup(style);
     g.wrap = style.wrap > 0 ? std::max(1, int(std::lround(style.wrap * scale))) : 0;
@@ -179,8 +184,15 @@ void text_size(const TextStyle &style, double scale, int &w, int &h) {
 
 FramePtr render_text(const TextStyle &style, double scale) {
     Geometry g = measure(style, scale);
-    cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, g.w, g.h);
-    cairo_t *cr = cairo_create(s);
+    // Freed on every path, including when surface_to_frame throws
+    // (review-1 B6).
+    std::unique_ptr<PangoFontDescription, void (*)(PangoFontDescription *)> desc_guard(g.desc,
+                                                                                    pango_font_description_free);
+    std::unique_ptr<cairo_surface_t, void (*)(cairo_surface_t *)> s_guard(
+        cairo_image_surface_create(CAIRO_FORMAT_ARGB32, g.w, g.h), cairo_surface_destroy);
+    cairo_surface_t *s = s_guard.get();
+    std::unique_ptr<cairo_t, void (*)(cairo_t *)> cr_guard(cairo_create(s), cairo_destroy);
+    cairo_t *cr = cr_guard.get();
     if (style.box) {
         rounded(cr, 0, 0, g.w, g.h, std::max(2.0, 6 * scale));
         set_argb(cr, style.box_color);
@@ -191,7 +203,8 @@ FramePtr render_text(const TextStyle &style, double scale) {
             cairo_fill(cr);
         }
     }
-    PangoLayout *draw = pango_cairo_create_layout(cr);
+    std::unique_ptr<PangoLayout, void (*)(gpointer)> draw_guard(pango_cairo_create_layout(cr), g_object_unref);
+    PangoLayout *draw = draw_guard.get();
     setup_layout(draw, style, g);
     const double extra = std::ceil(g.outline + g.shadow) + 2;
     const double x = g.bar + g.pad + extra, y = g.pad + extra;
@@ -212,12 +225,8 @@ FramePtr render_text(const TextStyle &style, double scale) {
     set_argb(cr, style.color);
     pango_cairo_show_layout(cr, draw);
 
-    FramePtr f = surface_to_frame(s);
-    g_object_unref(draw);
-    cairo_destroy(cr);
-    cairo_surface_destroy(s);
-    pango_font_description_free(g.desc);
-    return f;
+    cairo_surface_flush(s);
+    return surface_to_frame(s);
 }
 
 }  // namespace lve

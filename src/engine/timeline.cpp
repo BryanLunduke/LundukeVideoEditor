@@ -1309,6 +1309,15 @@ std::string Project::validate() const {
             const Clip &c = t.clips[i];
             if (!ids.insert(c.id).second)
                 return "duplicate clip id " + std::to_string(c.id);
+            // Bound the times before any arithmetic on them: a huge start
+            // overflowed Clip::end() (review-1 B7). 100 hours is far past any
+            // real edit.
+            constexpr Micros kMaxTime = Micros(100) * 3600 * kSecond;
+            if (c.start < 0 || c.start > kMaxTime || c.in < -kMaxTime || c.in > kMaxTime || c.out < -kMaxTime ||
+                c.out > kMaxTime || c.hold < 0 || c.hold > kMaxTime || !std::isfinite(c.speed) || c.speed <= 0) {
+                std::snprintf(buf, sizeof buf, "clip %d has a bad range", c.id);
+                return buf;
+            }
             if (c.duration() <= 0 || c.start < 0) {
                 std::snprintf(buf, sizeof buf, "clip %d has a bad range", c.id);
                 return buf;
@@ -1952,17 +1961,10 @@ int Project::nest_clips(const std::vector<int> &sel, const std::string &name) {
     return s.id;
 }
 
-std::string format_time(Micros t, double fps) {
-    if (t < 0)
-        t = 0;
-    const long long total_frames = (long long)std::floor(double(t) / kSecond * fps + 1e-6);
-    const int ifps = std::max(1, int(std::lround(fps)));
-    const long long secs = total_frames / ifps;
-    const int frames = int(total_frames % ifps);
-    char buf[48];
-    std::snprintf(buf, sizeof buf, "%lld:%02lld.%02d", secs / 60, secs % 60, frames);
-    return buf;
-}
+// Review-1 V1: one time format on screen. Everything the window shows uses
+// the transport's HH:MM:SS:FF timecode (the old m:ss.ff read like hundredths
+// next to the ruler's seconds).
+std::string format_time(Micros t, double fps) { return format_timecode(t, fps); }
 
 std::string format_timecode(Micros t, double fps) {
     if (t < 0)

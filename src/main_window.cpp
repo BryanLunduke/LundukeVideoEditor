@@ -36,6 +36,24 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 
+// "1 file", "3 files" (U3: no more "file(s)").
+std::string count_of(std::size_t n, const std::string &one, const std::string &many) {
+    return std::to_string(n) + " " + (n == 1 ? one : many);
+}
+
+// A friendlier line for import and open failures; the library's own words
+// stay as the details.
+std::string import_problem(const std::string &name, const std::string &error) {
+    if (error.find("Invalid data") != std::string::npos || error.find("no video stream") != std::string::npos ||
+        error.find("no audio") != std::string::npos)
+        return name + ": not a video, sound or picture file this editor can read (" + error + ")";
+    if (error.find("No such file") != std::string::npos)
+        return name + ": the file is not there any more";
+    if (error.find("Permission denied") != std::string::npos)
+        return name + ": you don't have permission to read it";
+    return name + ": " + error;
+}
+
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
 long rss_kb(const char *key) {
@@ -377,7 +395,7 @@ void MainWindow::build_actions() {
     add_action("export", [this] { cmd_export(); });
     add_action("project-settings", [this] { cmd_project_settings(); });
     add_action("quit", [this] {
-        if (confirm_discard()) {
+        if (confirm_quit()) {
             closing_ = true;
             editor_.remove_autosave();
             hide();
@@ -450,7 +468,10 @@ void MainWindow::build_actions() {
     add_action("no-crossfade", [this] { cmd_crossfade(false); });
     add_action("add-text", [this] { cmd_add_text("Lower third"); });
     add_action("add-adjustment", [this] { cmd_add_adjustment(); });
-    add_action("copy-grade", [this] { inspector_->colour().copy_grade(); });
+    add_action("copy-grade", [this] {
+        inspector_->colour().copy_grade();
+        update_actions();  // Paste Grade has something now
+    });
     add_action("paste-grade", [this] { inspector_->colour().paste_grade(); });
     add_action("reset-grade", [this] { inspector_->colour().reset_grade(); });
     add_action("colour-tab", [this] { inspector_->show_colour_tab(); });
@@ -627,6 +648,7 @@ void MainWindow::build_menu() {
     auto *clip = top(menubar_, "_Clip");
     {
         auto *sp = Gtk::manage(new Gtk::MenuItem("Spee_d", true));
+        speed_menu_ = sp;
         auto *sm = Gtk::manage(new Gtk::Menu());
         sp->set_submenu(*sm);
         item(*sm, "25 % (Slow motion)", "speed-25");
@@ -650,6 +672,7 @@ void MainWindow::build_menu() {
     item(*clip, "Re_place with Source Clip", "replace-clip");
     sep(*clip);
     auto *trans = Gtk::manage(new Gtk::MenuItem("_Transition In", true));
+    transition_menu_ = trans;
     auto *tm = Gtk::manage(new Gtk::Menu());
     trans->set_submenu(*tm);
     item(*tm, "_Crossfade", "crossfade");
@@ -727,7 +750,7 @@ void MainWindow::build_menu() {
     item(*view, "_Zebras (95 IRE)", "zebras");
     item(*view, "False _Colour", "false-colour");
     sep(*view);
-    item(*view, "_Focus Mode (preview and timeline)", "focus-mode", "Tab");
+    item(*view, "_Focus Mode (preview and timeline)", "focus-mode", "<Primary><Shift>f");
     item(*view, "Full_screen Preview", "fullscreen", "F11");
 
     auto *help = top(menubar_, "_Help");
@@ -996,6 +1019,18 @@ void MainWindow::update_actions() {
     const bool can_trans = editable && p.previous_adjacent(id);
     for (const char *a : {"crossfade", "dip-black", "dip-white", "wipe", "slide"})
         enable(a, can_trans);
+    // U4: the submenus and the colour items follow the selection too.
+    if (transition_menu_)
+        transition_menu_->set_sensitive(can_trans);
+    if (speed_menu_)
+        speed_menu_->set_sensitive(timed && c->hold == 0);
+    const Track *ctr = c ? p.track_of(id) : nullptr;
+    const bool gradeable = c && c->kind != ClipKind::Text && ctr && ctr->picture();
+    const bool many = editor_.selection().size() > 1;
+    enable("colour-tab", gradeable);
+    enable("copy-grade", gradeable);
+    enable("paste-grade", ColourPanel::has_copied_grade() && ((gradeable && editable) || many));
+    enable("reset-grade", (gradeable && editable) || many);
     enable("no-crossfade", editable && c->transition > 0);
     enable("reset-placement", editable && c->kind != ClipKind::Text && p.track_of(id)->picture());
     enable("export", p.duration() > 0);
@@ -1058,6 +1093,30 @@ void MainWindow::rebuild_recent() {
 
 // ---------------------------------------------------------------- files
 
+// Quitting: an export still running is asked about first (review-1 B1),
+// then unsaved changes.
+bool MainWindow::confirm_quit() {
+    if (export_ && export_->running()) {
+        Gtk::MessageDialog d(*this, "An export is still running", false, Gtk::MESSAGE_WARNING, Gtk::BUTTONS_NONE,
+                             true);
+        d.set_secondary_text("Quitting now cancels it, and the unfinished file is deleted.");
+        d.add_button("Quit When _Finished", 1);
+        d.add_button("_Cancel Export and Quit", 2)->get_style_context()->add_class("destructive-action");
+        d.add_button("_Keep Exporting", Gtk::RESPONSE_CANCEL)->get_style_context()->add_class("suggested-action");
+        d.set_default_response(Gtk::RESPONSE_CANCEL);
+        const int r = d.run();
+        d.hide();
+        if (r == 1) {
+            quit_when_exported_ = true;
+            toast("Lunduke Video Editor will quit when the export finishes");
+            return false;
+        }
+        if (r != 2)
+            return false;
+    }
+    return confirm_discard();
+}
+
 bool MainWindow::confirm_discard() {
     if (!editor_.dirty() || (editor_.project.duration() == 0 && editor_.project.media.empty() && editor_.path().empty()))
         return true;
@@ -1080,7 +1139,26 @@ bool MainWindow::open_project(const std::string &path) {
     std::vector<std::string> missing;
     preview_->pause();
     if (!editor_.load(path, &error, &missing)) {
-        message(*this, "Could not open \u201c" + Glib::path_get_basename(path) + "\u201d", error);
+        const std::string title = "Could not open \u201c" + Glib::path_get_basename(path) + "\u201d";
+        // XML parser errors ("Error on line 13 char 70: ...") mean a damaged
+        // or cut-off file: say that, with the parser's words as details (U3).
+        std::string body = error;
+        if (error.rfind("Error on line", 0) == 0 || error.find("Document ended unexpectedly") != std::string::npos ||
+            error.find("damaged") != std::string::npos)
+            body = "This project file is damaged or incomplete, so it can't be opened. An autosave or a backup copy "
+                   "may still have your work.\n\nDetails: " +
+                   error;
+        if (get_mapped()) {
+            message(*this, title, body);
+        } else {
+            // Opened from the command line: show the window first, so the
+            // message has something behind it.
+            auto conn = std::make_shared<sigc::connection>();
+            *conn = signal_map().connect([this, conn, title, body] {
+                conn->disconnect();
+                Glib::signal_timeout().connect_once([this, title, body] { message(*this, title, body); }, 300);
+            });
+        }
         return false;
     }
     if (!missing.empty()) {
@@ -1219,7 +1297,7 @@ void MainWindow::import_files(const std::vector<std::string> &files, Micros at, 
     for (const auto &f : files) {
         std::string error;
         if (!editor_.import(f, &error)) {
-            failed.push_back(Glib::path_get_basename(f) + ": " + error);
+            failed.push_back(import_problem(Glib::path_get_basename(f), error));
             continue;
         }
         ++n;
@@ -1232,12 +1310,13 @@ void MainWindow::import_files(const std::vector<std::string> &files, Micros at, 
         }
     }
     if (n)
-        hint("Imported " + std::to_string(n) + " file(s)" + (place ? " onto the timeline" : ""));
+        hint("Imported " + count_of(std::size_t(n), "file", "files") + (place ? " onto the timeline" : ""));
     if (!failed.empty()) {
         std::string list;
         for (const auto &x : failed)
             list += x + "\n";
-        message(*this, "Some files could not be imported", list, Gtk::MESSAGE_WARNING);
+        message(*this, failed.size() == 1 ? "A file could not be imported" : "Some files could not be imported", list,
+                Gtk::MESSAGE_WARNING);
     }
 }
 
@@ -1280,6 +1359,18 @@ void MainWindow::cmd_export() {
     });
     export_->signal_finished.connect([this](bool ok, std::string path) {
         export_chip_.hide();
+        if (quit_when_exported_) {
+            quit_when_exported_ = false;
+            if (ok) {
+                Glib::signal_idle().connect_once([this] {
+                    if (confirm_quit()) {
+                        closing_ = true;
+                        editor_.remove_autosave();
+                        hide();
+                    }
+                });
+            }
+        }
         // Finished while hidden: nothing will show it again, so let it go.
         Glib::signal_idle().connect_once([this] {
             if (export_ && !export_->get_visible() && !export_->running())
@@ -1512,11 +1603,11 @@ bool MainWindow::autosave_tick() {
 }
 
 bool MainWindow::on_delete_event(GdkEventAny *) {
-    if (fullscreen_) {
+    // Closing the window in fullscreen leaves fullscreen and carries on
+    // closing (review-1 B9); it used to only leave fullscreen.
+    if (fullscreen_)
         cmd_fullscreen();
-        return true;
-    }
-    if (!opt_.bench_out.empty() || confirm_discard()) {
+    if (!opt_.bench_out.empty() || confirm_quit()) {
         closing_ = true;
         editor_.remove_autosave();
         return false;
@@ -1540,7 +1631,7 @@ void MainWindow::cmd_split() {
         n = p.split_all(t);
         return n > 0;
     });
-    hint(n ? "Split " + std::to_string(n) + " clip(s) at " + format_time(t, editor_.project.fps())
+    hint(n ? "Split " + count_of(std::size_t(n), "clip", "clips") + " at " + format_time(t, editor_.project.fps())
            : "No clip under the playhead to split");
 }
 
@@ -1639,7 +1730,7 @@ void MainWindow::cmd_captions_import() {
         message(*this, "No room for a captions track", "Remove a title track (there can be 4) and try again.");
         return;
     }
-    std::string h = "Imported " + std::to_string(added) + " caption(s) from " + Glib::path_get_basename(path);
+    std::string h = "Imported " + count_of(std::size_t(added), "caption", "captions") + " from " + Glib::path_get_basename(path);
     if (skipped || added < int(cues.size()))
         h += " (" + std::to_string(int(cues.size()) - added + skipped) + " skipped: unreadable or no room)";
     hint(h);
@@ -1675,7 +1766,7 @@ void MainWindow::cmd_captions_export() {
         message(*this, "Couldn't save the captions", e.what());
         return;
     }
-    hint("Saved " + std::to_string(cues.size()) + " caption(s) to " + Glib::path_get_basename(path));
+    hint("Saved " + count_of(cues.size(), "caption", "captions") + " to " + Glib::path_get_basename(path));
 }
 
 // FW8: sequences.
@@ -2044,11 +2135,12 @@ void MainWindow::cmd_import_edl() {
     for (const auto &m : editor_.project.media)
         if (!before.count(m.path))
             editor_.analyzer.add(m);
-    std::string msg = "Imported " + std::to_string(r.clips) + " clip(s) onto " + std::to_string(r.tracks.size()) + " new track(s)";
+    std::string msg = "Imported " + count_of(std::size_t(r.clips), "clip", "clips") + " onto " +
+                      count_of(r.tracks.size(), "new track", "new tracks");
     if (r.missing)
         msg += "; " + std::to_string(r.missing) + " offline (File \u203a Relink Missing Media)";
     if (r.skipped)
-        msg += "; " + std::to_string(r.skipped) + " event(s) skipped";
+        msg += "; " + count_of(std::size_t(r.skipped), "event", "events") + " skipped";
     hint(msg);
 }
 
@@ -2317,7 +2409,7 @@ void MainWindow::cmd_copy(bool cut) {
     editor_.clipboard = editor_.project.copy_clips(ids, timeline_->linked);
     const std::size_t n = editor_.clipboard.items.size();
     if (!cut) {
-        hint("Copied " + std::to_string(n) + " clip(s). Ctrl+V pastes them at the playhead.");
+        hint("Copied " + count_of(std::size_t(n), "clip", "clips") + ". Ctrl+V pastes them at the playhead.");
         update_actions();
         return;
     }
@@ -2327,7 +2419,7 @@ void MainWindow::cmd_copy(bool cut) {
         removed = p.remove_many(ids, linked, false);
         return removed > 0;
     });
-    hint("Cut " + std::to_string(n) + " clip(s). Ctrl+V pastes them at the playhead.");
+    hint("Cut " + count_of(std::size_t(n), "clip", "clips") + ". Ctrl+V pastes them at the playhead.");
     update_actions();
 }
 
@@ -2348,7 +2440,7 @@ void MainWindow::cmd_paste() {
         return;
     }
     editor_.select_set(made);
-    hint("Pasted " + std::to_string(made.size()) + " clip(s) at " + format_time(at, editor_.project.fps()));
+    hint("Pasted " + count_of(made.size(), "clip", "clips") + " at " + format_time(at, editor_.project.fps()));
 }
 
 void MainWindow::cmd_duplicate() {
@@ -2368,7 +2460,7 @@ void MainWindow::cmd_duplicate() {
         return;
     }
     editor_.select_set(made);
-    hint("Duplicated " + std::to_string(made.size()) + " clip(s)");
+    hint("Duplicated " + count_of(made.size(), "clip", "clips"));
 }
 
 void MainWindow::offer_relink(const std::vector<std::string> &first) {
@@ -2379,7 +2471,10 @@ void MainWindow::offer_relink(const std::vector<std::string> &first) {
             list += Glib::path_get_basename(missing[i]) + "   (" + Glib::path_get_dirname(missing[i]) + ")\n";
         if (missing.size() > 8)
             list += "\u2026and " + std::to_string(missing.size() - 8) + " more\n";
-        Gtk::MessageDialog d(*this, std::to_string(missing.size()) + " media file(s) are missing", false,
+        Gtk::MessageDialog d(*this,
+                             missing.size() == 1 ? std::string("1 media file is missing")
+                                                 : std::to_string(missing.size()) + " media files are missing",
+                             false,
                              Gtk::MESSAGE_WARNING, Gtk::BUTTONS_NONE, true);
         d.set_secondary_text(list + "\nLocate the first one and the others in the same folder are found too. "
                              "Until then the clips stay on the timeline and show as offline.");
@@ -2465,7 +2560,7 @@ void MainWindow::cmd_select_all() {
         for (const auto &c : t.clips)
             ids.push_back(c.id);
     editor_.select_set(ids);
-    hint(std::to_string(ids.size()) + " clip(s) selected");
+    hint(count_of(ids.size(), "clip", "clips") + " selected");
 }
 
 void MainWindow::cmd_delete(bool ripple) {
@@ -2478,7 +2573,7 @@ void MainWindow::cmd_delete(bool ripple) {
             n = p.remove_many(ids, linked, rip);
             return n > 0;
         });
-        hint("Deleted " + std::to_string(n) + " clip(s)");
+        hint("Deleted " + count_of(std::size_t(n), "clip", "clips"));
         return;
     }
     const int id = editor_.selected();
@@ -2841,7 +2936,7 @@ void MainWindow::cmd_remove_empty_tracks() {
         }
         return removed > 0;
     });
-    hint(removed ? "Removed " + std::to_string(removed) + " empty track(s)" : "No empty tracks to remove");
+    hint(removed ? "Removed " + count_of(std::size_t(removed), "empty track", "empty tracks") : "No empty tracks to remove");
 }
 
 void MainWindow::cmd_marker() {
@@ -3013,10 +3108,7 @@ bool MainWindow::on_key_press_event(GdkEventKey *e) {
         show_shortcuts(!shortcuts_.get_visible());
         return true;
     }
-    if (!mods && e->keyval == GDK_KEY_Tab) {
-        set_focus_mode(!focus_mode_);
-        return true;
-    }
+    // Tab is GTK's focus navigation; Focus Mode is Ctrl+Shift+F (review-1 B5).
     // FW6: the source monitor's own keys while it has the focus.
     if (source_ && source_->get_visible()) {
         Gtk::Widget *f = get_focus();
@@ -3207,7 +3299,7 @@ void MainWindow::build_overlays() {
     const std::vector<std::vector<std::pair<const char *, const char *>>> groups = {
         {{"Space", "Play / pause"}, {"J K L", "Shuttle back / stop / forward"}, {"\u2190 \u2192", "One frame (Shift: 10)"},
          {"\u2191 \u2193", "Previous / next cut"}, {"Home End", "Start / end"}, {"I O", "In / out point"},
-         {"M", "Add a marker"}, {", .", "Insert / overwrite from source"}, {"Shift F", "Match frame"}, {"F11", "Fullscreen preview"}, {"Tab", "Focus mode"}},
+         {"M", "Add a marker"}, {", .", "Insert / overwrite from source"}, {"Shift F", "Match frame"}, {"F11", "Fullscreen preview"}, {"Ctrl Shift F", "Focus mode"}},
         {{"S", "Split at the playhead"}, {"F", "Freeze frame (2 s hold)"}, {"Shift C", "Add a caption at the playhead"}, {"Del", "Delete clip"}, {"Shift Del", "Delete and close the gap"},
          {"V C R", "Select / razor / trim tool"}, {"+ \u2212", "Trim by frames (trim tool)"}, {"N", "Snapping on / off"}, {"Alt \u2190 \u2192", "Nudge the clip"},
          {"T", "Add a title"}, {"= - \\", "Zoom in / out / fit"}, {"Ctrl L", "Link / unlink audio"}},
@@ -3220,13 +3312,30 @@ void MainWindow::build_overlays() {
             c->pack_start(*kbd_row(k, w), Gtk::PACK_SHRINK);
         cols->pack_start(*c, Gtk::PACK_SHRINK);
     }
-    shortcuts_.pack_start(*cols, Gtk::PACK_SHRINK);
-    shortcuts_.pack_start(*dim_text("On the timeline: drag a clip edge to trim (Shift closes the gap), Alt+drag moves "
+    // U2: the hint wraps, the card keeps a margin from the window edges,
+    // and in a small window the list scrolls instead of being cut off.
+    auto *sbody = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 10));
+    auto *ssc = Gtk::manage(new Gtk::ScrolledWindow());
+    ssc->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
+    ssc->set_propagate_natural_width(true);
+    ssc->set_propagate_natural_height(true);
+    ssc->add(*sbody);
+    shortcuts_.set_margin_start(24);
+    shortcuts_.set_margin_end(24);
+    shortcuts_.set_margin_top(24);
+    shortcuts_.set_margin_bottom(24);
+    sbody->pack_start(*cols, Gtk::PACK_SHRINK);
+    Gtk::Label *shint = dim_text("On the timeline: drag a clip edge to trim (Shift closes the gap), Alt+drag moves "
                                     "one half of a linked clip, Ctrl+wheel zooms, drag the line in a sound clip to set "
                                     "its volume. Ctrl-click or Shift-click adds clips to the selection; drag on empty space for a box. "
                                     "Double-click a divider to reset it. Trim tool: drag a cut to roll it, drag a clip to slip "
-                                    "it, Shift+drag to slide it."),
-                          Gtk::PACK_SHRINK);
+                                    "it, Shift+drag to slide it.");
+    shint->set_line_wrap(true);
+    shint->set_max_width_chars(110);
+    shint->set_width_chars(60);
+    shint->set_xalign(0);
+    sbody->pack_start(*shint, Gtk::PACK_SHRINK);
+    shortcuts_.pack_start(*ssc, Gtk::PACK_EXPAND_WIDGET);
     window_overlay_.add_overlay(shortcuts_);
 
     // Quick tour: three short cards, bottom right.
@@ -3466,14 +3575,35 @@ void MainWindow::set_focus_mode(bool on) {
         get_style_context()->add_class("focus-mode");
     else
         get_style_context()->remove_class("focus-mode");
-    hint(on ? "Focus mode: just the preview and the timeline. Tab brings the panels back." : "");
+    hint(on ? "Focus mode: just the preview and the timeline. Ctrl+Shift+F brings the panels back." : "");
 }
 
 void MainWindow::restore_layout() {
     const int w = get_allocated_width(), h = get_allocated_height();
     top_left_.set_position(app_settings::get_int("bin-width", 250));
     top_right_.set_position(std::max(300, app_settings::get_int("preview-width", w - 250 - 380)));
-    vertical_.set_position(std::clamp(app_settings::get_int("top-height", int(h * 0.52)), 200, std::max(200, h - 180)));
+    const int saved_top = app_settings::get_int("top-height", -1);
+    vertical_.set_position(std::clamp(saved_top >= 0 ? saved_top : int(h * 0.52), 200, std::max(200, h - 180)));
+    if (saved_top < 0) {
+        // Nothing saved: once the panes have their real size, make room for
+        // the timeline's tracks (review-1 V3).
+        Glib::signal_timeout().connect_once(
+            [this] {
+                const int vh = vertical_.get_allocated_height();
+                if (vh > 400)
+                    vertical_.set_position(default_top_height(vh));
+            },
+            250);
+    }
+}
+
+// Review-1 V3: by default the timeline is tall enough for V1 and A1 in
+// full (the top keeps at least 220 px for the preview).
+int MainWindow::default_top_height(int h) {
+    int bar_min = 0, bar_nat = 0;
+    timeline_bar_.get_preferred_height(bar_min, bar_nat);
+    const int need = bar_nat + timeline_->height_to_first_audio() + 6;
+    return std::max(std::min(int(h * 0.52), h - need), std::min(220, int(h * 0.52)));
 }
 
 void MainWindow::save_layout() {
@@ -3489,8 +3619,9 @@ void MainWindow::reset_divider(Gtk::Paned &p) {
     else if (&p == &top_right_)
         p.set_position(std::max(300, top_right_.get_allocated_width() - 380));
     else
-        p.set_position(int(h * 0.52));
+        p.set_position(default_top_height(vertical_.get_allocated_height()));
     (void)w;
+    (void)h;
     hint("Divider reset");
 }
 

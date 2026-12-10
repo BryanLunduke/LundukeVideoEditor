@@ -457,12 +457,23 @@ bool PreviewPanel::tick() {
     }
     if (engine_->playing())
         update_time();
-    // Meters fall back slowly.
+    // Meters fall back slowly. Only repaint while something moves: with a
+    // GtkGLArea in the toplevel, GTK3 repaints the whole window for any
+    // queue_draw, so an unconditional 30 Hz repaint burned a CPU core while
+    // paused (review-1 P1).
+    bool live = engine_->playing();
     for (int ch = 0; ch < 2; ++ch) {
         const float v = engine_->playing() ? engine_->meter(ch) : 0.f;
-        peak_hold_[ch] = std::max(v, peak_hold_[ch] * 0.85f);
+        float h = std::max(v, peak_hold_[ch] * 0.85f);
+        if (h < 0.001f) h = 0.f;
+        if (h > 0.f) live = true;
+        peak_hold_[ch] = h;
     }
-    meters_.queue_draw();
+    if (live || meters_dirty_) {
+        meters_.queue_draw();
+        // One more paint after the meters reach zero, then stay quiet.
+        meters_dirty_ = live;
+    }
     return true;
 }
 
