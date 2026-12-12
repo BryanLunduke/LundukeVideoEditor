@@ -3,6 +3,7 @@
 // thumbnail and, where the keyframes fall on the thumbnail times, give the
 // same strip as the exact frames. Waveform peaks come from their own lane.
 #include "../src/engine/analyzer.hpp"
+#include "../src/engine/compositor.hpp"
 #include "../src/engine/media.hpp"
 #include "../src/engine/writer.hpp"
 #include "check.hpp"
@@ -92,6 +93,46 @@ int main() {
         CHECK(key.decoded() == 5);
         // Normal reading still works after keyframe reads.
         CHECK(hash_y(key.frame_at(2 * kSecond + 10 * kSecond / FPS)) == hash_y(exact.frame_at(2 * kSecond + 10 * kSecond / FPS)));
+    }
+
+    // Item 10: a compositor scrubbing by keyframes shows the keyframe's
+    // picture, and the exact frame again once it is switched off.
+    {
+        Project p;
+        p.width = W;
+        p.height = H;
+        p.fps_num = FPS;
+        p.fps_den = 1;
+        Track &vt = p.tracks.emplace_back();
+        vt.kind = TrackKind::Video;
+        Clip c;
+        c.id = 1;
+        c.kind = ClipKind::Media;
+        c.path = path;
+        c.out = 5 * kSecond;
+        vt.clips.push_back(c);
+        p.touch();
+        CompositorOptions o;
+        o.out_format = AV_PIX_FMT_YUV420P;
+        auto luma_diff = [&](const AVFrame *a, const AVFrame *b) {
+            int m = 0;
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x)
+                    m = std::max(m, std::abs(int(a->data[0][y * a->linesize[0] + x]) - int(b->data[0][y * b->linesize[0] + x])));
+            return m;
+        };
+        Compositor scrub(p, o), exact(p, o);
+        scrub.set_keyframe_scrub(true);
+        FramePtr k = scrub.render(kSecond + kSecond / 2);
+        FramePtr e = exact.render(kSecond);
+        const int dk = luma_diff(k.get(), e.get());
+        scrub.set_keyframe_scrub(false);
+        FramePtr s = scrub.render(kSecond + kSecond / 2);
+        Compositor fresh(p, o);
+        FramePtr f = fresh.render(kSecond + kSecond / 2);
+        const int de = luma_diff(s.get(), f.get());
+        std::printf("keyframe scrub at 1.5 s vs exact 1.0 s: %d; exact after scrub vs fresh: %d\n", dk, de);
+        CHECK(dk <= 1 && de <= 1);
     }
 
     // The analyzer's keyframe strip equals the exact-frame strip here.

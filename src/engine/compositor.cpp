@@ -1288,7 +1288,10 @@ FramePtr Compositor::render(Micros t) {
                 }
             } else {
                 try {
-                    f = source(c).frame_at(c.source_time(t));
+                    FrameSource &fs = source(c);
+                    VideoSource *vs = keyframe_scrub_ ? dynamic_cast<VideoSource *>(&fs) : nullptr;
+                    // Item 10: while scrubbing, the keyframe at or before the time.
+                    f = vs ? vs->key_frame_at(c.source_time(t)) : fs.frame_at(c.source_time(t));
                 } catch (const std::exception &e) {
                     std::fprintf(stderr, "lunduke-video-editor: decode %s: %s\n", c.path.c_str(), e.what());
                 }

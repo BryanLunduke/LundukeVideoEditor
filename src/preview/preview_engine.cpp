@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 
@@ -332,6 +333,15 @@ void PreviewEngine::run() {
     Micros play_base = 0;
     std::int64_t last_frame = INT64_MIN;
     std::uint64_t session = 0;
+    // Item 10: a drag (seeks close together) is answered with keyframes
+    // first; the exact frame follows once the playhead rests.
+    const char *nokey = std::getenv("LVE_NO_KEY_SCRUB");
+    const bool key_scrub = !(nokey && *nokey == '1');
+    Clock::time_point last_seek{};
+    bool refine = false;
+    Micros refine_t = 0;
+    std::uint64_t refine_sid = 0;
+    Clock::time_point refine_since{}, refine_req{};
 
     for (;;) {
         bool do_seek = false, do_dirty = false, rebuild = false, compare;
@@ -345,7 +355,7 @@ void PreviewEngine::run() {
         std::uint64_t cur_session;
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            cv_.wait_for(lock, std::chrono::milliseconds(playing_ ? 2 : 200),
+            cv_.wait_for(lock, std::chrono::milliseconds(playing_ ? 2 : refine ? 30 : 200),
                          [&] { return quit_ || seek_pending_ || dirty_ || playing_; });
             if (quit_)
                 return;
@@ -405,8 +415,16 @@ void PreviewEngine::run() {
         Micros t;
         PreviewFrame out;
         bool stop_now = false;
+        bool keyframes = false;
         if (do_seek) {
             t = std::min(target, std::max<Micros>(0, duration - frame_us));
+            keyframes = key_scrub && !playing_ && last_seek != Clock::time_point{} && stime - last_seek < std::chrono::milliseconds(250);
+            last_seek = stime;
+            refine = keyframes;
+            refine_t = t;
+            refine_sid = sid;
+            refine_since = Clock::now();
+            refine_req = stime;
             out.seek_id = sid;
             out.seek_requested = stime;
             play_wall = Clock::now();
@@ -469,13 +487,24 @@ void PreviewEngine::run() {
             }
         } else if (do_dirty) {
             t = position_;
+            refine = false;
+        } else if (refine && !playing_ && Clock::now() - refine_since >= std::chrono::milliseconds(120)) {
+            // The playhead rests: the exact frame for the last seek.
+            t = refine_t;
+            out.seek_id = refine_sid;
+            out.seek_requested = refine_req;
+            refine = false;
         } else {
+            if (playing_)
+                refine = false;
             continue;
         }
 
         const auto r0 = Clock::now();
         try {
+            comp_->set_keyframe_scrub(keyframes);
             out.frame = comp_->render(t);
+            comp_->set_keyframe_scrub(false);
             if (compare && !playing_ && out.frame) {
                 FramePtr b = before_->render(t);
                 if (b && b->width == out.frame->width && b->height == out.frame->height) {

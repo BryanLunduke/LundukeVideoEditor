@@ -102,6 +102,10 @@ public:
     int graphs_built() const { return graphs_built_; }
     // Perf round 1 (item 4): graphs kept across an edit (commands instead of a rebuild).
     int graphs_retargeted() const { return graphs_retargeted_; }
+    // Perf round 1 (item 10): show the keyframe at or before each clip's
+    // time instead of decoding up to the exact frame (a fast first picture
+    // while the playhead is dragged; the exact frame follows).
+    void set_keyframe_scrub(bool on) { keyframe_scrub_ = on; }
     std::size_t open_decoders() const { return sources_.size(); }
     // While playing forward: open the next clip that starts within `ahead`
     // of t on a helper thread, so its cut doesn't stall (P4). Cheap to call
@@ -252,6 +256,7 @@ private:
     RenderTimes times_;
     int graphs_built_ = 0;
     int graphs_retargeted_ = 0;
+    bool keyframe_scrub_ = false;
     Micros now_ = 0;  // the time being rendered (zoom keyframes)
     // Captions draw as a view of their clip in the track's style (see
     // caption_view); clip_of finds the view, or the clip itself.
