@@ -796,6 +796,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             parts.push_back(buf);
         }
         Placement pl;
+        bool fx_ahead = false;
         const double zoom = in.outgoing ? 1.0 : zoom_of(c);
         // Zoom keyframes scale the placed picture about its centre.
         auto zoomed = [&](Placement &q) {
@@ -836,10 +837,36 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             // frame (review-1 P5). Anything else rebuilds when the zoom
             // changes, as before.
             const Track *ztr = project_.track_of(c.id);
+            // Perf round 1 (item 5): effects no longer force a rebuild per
+            // zoom step. They go ahead of the scale, on the source-size
+            // picture (which does not change size), when that picture is not
+            // much bigger than the placed one.
+            // When the source is much bigger (picture in picture), it is first
+            // scaled to the size at the clip's biggest zoom; the effects run
+            // there and the live scale follows.
             in.zoom_live = c.has_keys("scale") && !in.outgoing && !project_.needs_alpha(c) && !rotated(c) &&
                            cs.empty() &&
-                           (!opt_.effects || (c.effects.empty() && grade_filter(c.grade, work_).empty() &&
-                                              (!ztr || ztr->lut.empty())));
+                           (!opt_.effects || (grade_filter(c.grade, work_).empty() && (!ztr || ztr->lut.empty())));
+            fx_ahead = in.zoom_live && opt_.effects && !c.effects.empty();
+            if (fx_ahead) {
+                int mw = sw, mh = sh;
+                if (double(sw) * sh > 2.25 * double(unzoomed.w) * unzoomed.h) {
+                    double maxz = 1.0;
+                    if (auto k = c.keys.find("scale"); k != c.keys.end())
+                        for (const Key &key : k->second)
+                            maxz = std::max(maxz, std::clamp(key.v, 0.05, 10.0));
+                    mw = std::min(sw, even(unzoomed.w * maxz));
+                    mh = std::min(sh, even(unzoomed.h * maxz));
+                    std::snprintf(buf, sizeof buf, "scale=%d:%d:%s,setsar=1", mw, mh, range_args(in.tags).c_str());
+                    parts.push_back(buf);
+                }
+                const double fs = opt_.scale * double(mw) / std::max(1, unzoomed.w);
+                for (const auto &e : c.effects) {
+                    const std::string f = video_filter(e, fs, mw, mh);
+                    if (!f.empty())
+                        parts.push_back(f);
+                }
+            }
             in.built_zoom = zoom;
             if (in.zoom_live) {
                 in.base_x = unzoomed.x;
@@ -887,7 +914,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             }
         }
         std::vector<std::string> fx;
-        if (opt_.effects)
+        if (opt_.effects && !fx_ahead)
             for (const auto &e : c.effects) {
                 const std::string f = video_filter(e, opt_.scale, pl.w, pl.h);
                 if (!f.empty())

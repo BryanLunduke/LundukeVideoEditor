@@ -13,6 +13,7 @@
 
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <string>
 
@@ -139,6 +140,73 @@ int main() {
     std::printf("graphs built after the first: %d, kept with commands: %d (single edits %d)\n",
                 live.graphs_built() - built0, live.graphs_retargeted(), kept);
     CHECK(live.graphs_retargeted() >= 3 && kept == 7);
+    // Item 5: a zooming video clip with effects keeps one graph (the zoom
+    // follows with commands) and matches a graph built at each zoom.
+    {
+        const std::string vid = dir + "/zoom.mp4";
+        WriterOptions wo;
+        wo.width = 640;
+        wo.height = 360;
+        wo.fps = AVRational{30, 1};
+        wo.audio = false;
+        wo.crf = 10;
+        Writer wr(vid, wo);
+        for (int n = 0; n < 60; ++n) {
+            FramePtr f = make_frame();
+            f->width = 640;
+            f->height = 360;
+            f->format = AV_PIX_FMT_YUV420P;
+            av_frame_get_buffer(f.get(), 0);
+            for (int y = 0; y < 360; ++y)
+                for (int x = 0; x < 640; ++x)
+                    f->data[0][y * f->linesize[0] + x] = std::uint8_t(40 + ((x / 20 + y / 20 + n) % 2) * 150);
+            for (int pl = 1; pl < 3; ++pl)
+                for (int y = 0; y < 180; ++y)
+                    std::memset(f->data[pl] + y * f->linesize[pl], 128, 320);
+            f->pts = n;
+            wr.video(f.get());
+        }
+        wr.finish();
+        Project q;
+        q.width = 640;
+        q.height = 360;
+        q.fps_num = 30;
+        q.fps_den = 1;
+        Track &vt = q.tracks.emplace_back();
+        vt.kind = TrackKind::Video;
+        Clip z;
+        z.id = 1;
+        z.kind = ClipKind::Media;
+        z.path = vid;
+        z.in = 0;
+        z.out = 2 * kSecond;
+        z.keys["scale"] = {Key{0, 1.0}, Key{2 * kSecond, 1.6}};
+        z.effects.push_back(make_effect("sepia"));
+        z.effects.back().params["amount"] = 50;
+        z.effects.push_back(make_effect("blur"));
+        z.effects.back().params["amount"] = 2;
+        vt.clips.push_back(z);
+        q.touch();
+        CompositorOptions zo;
+        zo.out_format = AV_PIX_FMT_YUV420P;
+        Compositor seq(q, zo);
+        int zworst = 0;
+        for (int n = 0; n < 60; n += 3) {
+            const Micros zt = n * kSecond / 30;
+            FramePtr a = seq.render(zt);
+            Compositor fresh(q, zo);
+            FramePtr b = fresh.render(zt);
+            int m = 0;
+            for (int y = 0; y < 360; ++y)
+                for (int x = 0; x < 640; ++x)
+                    m = std::max(m, std::abs(int(a->data[0][y * a->linesize[0] + x]) - int(b->data[0][y * b->linesize[0] + x])));
+            zworst = std::max(zworst, m);
+        }
+        std::printf("zoom with effects: %d graph(s) built for 20 zoom steps, luma max difference %d\n",
+                    seq.graphs_built(), zworst);
+        CHECK(seq.graphs_built() == 1);
+        CHECK(zworst <= 2);
+    }
     std::printf("graph_commands OK (worst %d)\n", worst);
     return 0;
 }
