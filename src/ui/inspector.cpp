@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "inspector.hpp"
 
+#include "../engine/compositor.hpp"
 #include "../engine/effects.hpp"
 #include "../engine/overlay_render.hpp"
 #include "glyphs.hpp"
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iomanip>
 #include <set>
 
@@ -53,6 +55,7 @@ const std::uint32_t kSwatches[] = {0xff39ff14, 0xff2fb344, 0xffffffff, 0xfff5d76
 }  // namespace
 
 Inspector::Inspector(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8), editor_(editor) {
+    thumb_dispatch_.connect(sigc::mem_fun(*this, &Inspector::thumbs_ready));
     get_style_context()->add_class("lve-inspector");
     set_size_request(300, -1);
     tabs_.add_item("clip", "Clip", "Size, position, sound and how the clip starts");
@@ -1109,43 +1112,145 @@ bool Inspector::render_next_thumb() {
     const int id = editor_.selected();
     const Project &p = editor_.project;
     const Clip *c = p.clip(id);
-    if (!c || thumb_next_ >= thumbs_.size() || stack_.get_visible_child_name() != "effects")
+    if (!c || thumbs_.empty() || stack_.get_visible_child_name() != "effects")
         return false;
-    const Thumb &th = thumbs_[thumb_next_++];
     // A frame of this clip alone, at the playhead if it is over the clip.
-    Micros t = std::clamp(editor_.playhead(), c->start, std::max(c->start, c->end() - p.frame_time(1)));
-    if (th.type == "fade")  // the start and end are black; show it part way in
-        t = c->start + std::min<Micros>(c->duration() / 2, kSecond / 4);
-    // Key on what the picture depends on: the clip's own settings and time.
-    char key[160];
-    std::snprintf(key, sizeof key, "%s|%d|%lld|%lld|%lld|%s", c->path.c_str(), id, (long long)t, (long long)c->in,
-                  (long long)c->start, th.type.c_str());
-    auto it = thumb_cache_.find(key);
-    if (it == thumb_cache_.end()) {
-        Project q = p;
-        for (auto &tr : q.tracks)
-            tr.clips.erase(std::remove_if(tr.clips.begin(), tr.clips.end(), [id](const Clip &x) { return x.id != id; }),
-                           tr.clips.end());
-        if (Clip *qc = q.clip(id)) {
-            qc->effects.clear();
-            qc->effects.push_back(make_effect(th.type));
-            if (qc->kind != ClipKind::Text) {
-                qc->fit = true;
-                qc->xf.opacity = 1;
-            }
-            qc->transition = 0;
+    const Micros at = std::clamp(editor_.playhead(), c->start, std::max(c->start, c->end() - p.frame_time(1)));
+    ThumbJob job;
+    for (const Thumb &th : thumbs_) {
+        Micros t = at;
+        if (th.type == "fade")  // the start and end are black; show it part way in
+            t = c->start + std::min<Micros>(c->duration() / 2, kSecond / 4);
+        // Key on what the picture depends on: the clip's own settings and time.
+        char key[160];
+        std::snprintf(key, sizeof key, "%s|%d|%lld|%lld|%lld|%s", c->path.c_str(), id, (long long)t, (long long)c->in,
+                      (long long)c->start, th.type.c_str());
+        auto it = thumb_cache_.find(key);
+        if (it != thumb_cache_.end()) {
+            if (it->second)
+                th.image->set(it->second->scale_simple(
+                    kThumbW, std::max(1, kThumbW * it->second->get_height() / it->second->get_width()), Gdk::INTERP_BILINEAR));
+            continue;
         }
-        q.touch();
+        job.items.push_back(ThumbItem{th.type, key, t});
+    }
+    if (job.items.empty())
+        return false;
+    job.project = p;
+    for (auto &tr : job.project.tracks)
+        tr.clips.erase(std::remove_if(tr.clips.begin(), tr.clips.end(), [id](const Clip &x) { return x.id != id; }),
+                       tr.clips.end());
+    if (Clip *qc = job.project.clip(id)) {
+        qc->effects.clear();
+        if (qc->kind != ClipKind::Text) {
+            qc->fit = true;
+            qc->xf.opacity = 1;
+        }
+        qc->transition = 0;
+    }
+    job.clip = id;
+    {
+        std::lock_guard<std::mutex> lock(thumb_mutex_);
+        job.gen = ++thumb_gen_;
+        thumb_job_ = std::move(job);  // a newer request replaces one not started
+    }
+    if (!thumb_thread_.joinable())
+        thumb_thread_ = std::thread([this] { thumb_worker(); });
+    thumb_cv_.notify_all();
+    return false;
+}
+
+void Inspector::thumb_worker() {
+    for (;;) {
+        ThumbJob job;
+        {
+            std::unique_lock<std::mutex> lock(thumb_mutex_);
+            thumb_cv_.wait(lock, [&] { return thumb_quit_ || thumb_job_.has_value(); });
+            if (thumb_quit_)
+                return;
+            job = std::move(*thumb_job_);
+            thumb_job_.reset();
+        }
+        try {
+            CompositorOptions o;
+            o.scale = job.project.width > 0 ? std::min(1.0, double(kThumbW * 2) / job.project.width) : 1.0;
+            o.out_format = AV_PIX_FMT_RGBA;
+            o.fast_scaling = true;
+            o.frame_cache_mb = 0;
+            // One compositor: the clip's frame is decoded once and stays
+            // while each effect in turn is rendered over it.
+            Compositor comp(job.project, o);
+            for (const auto &item : job.items) {
+                {
+                    std::lock_guard<std::mutex> lock(thumb_mutex_);
+                    if (thumb_quit_ || job.gen != thumb_gen_)
+                        break;  // the selection moved on
+                }
+                if (Clip *qc = job.project.clip(job.clip)) {
+                    qc->effects.clear();
+                    qc->effects.push_back(make_effect(item.type));
+                }
+                job.project.touch();
+                FramePtr f = comp.render(item.t);
+                ThumbDone d;
+                d.gen = job.gen;
+                d.type = item.type;
+                d.key = item.key;
+                if (f && f->width > 0) {
+                    d.w = f->width;
+                    d.h = f->height;
+                    d.rgba.resize(std::size_t(d.w) * d.h * 4);
+                    for (int y = 0; y < d.h; ++y)
+                        std::memcpy(d.rgba.data() + std::size_t(y) * d.w * 4, f->data[0] + std::ptrdiff_t(y) * f->linesize[0],
+                                    std::size_t(d.w) * 4);
+                }
+                {
+                    std::lock_guard<std::mutex> lock(thumb_mutex_);
+                    thumb_done_.push_back(std::move(d));
+                }
+                thumb_dispatch_.emit();
+            }
+        } catch (const std::exception &) {
+        }
+    }
+}
+
+void Inspector::thumbs_ready() {
+    std::vector<ThumbDone> done;
+    std::uint64_t gen;
+    {
+        std::lock_guard<std::mutex> lock(thumb_mutex_);
+        done.swap(thumb_done_);
+        gen = thumb_gen_;
+    }
+    for (auto &d : done) {
+        Glib::RefPtr<Gdk::Pixbuf> pb;
+        if (d.w > 0) {
+            pb = Gdk::Pixbuf::create(Gdk::COLORSPACE_RGB, true, 8, d.w, d.h);
+            for (int y = 0; y < d.h; ++y)
+                std::memcpy(pb->get_pixels() + std::ptrdiff_t(y) * pb->get_rowstride(),
+                            d.rgba.data() + std::size_t(y) * d.w * 4, std::size_t(d.w) * 4);
+        }
         if (thumb_cache_.size() > 200)
             thumb_cache_.clear();
-        it = thumb_cache_.emplace(key, ui::frame_pixbuf(q, t, kThumbW * 2)).first;
+        thumb_cache_[d.key] = pb;
+        if (d.gen != gen || !pb)
+            continue;
+        for (const Thumb &th : thumbs_)
+            if (th.type == d.type && th.image)
+                th.image->set(pb->scale_simple(kThumbW, std::max(1, kThumbW * pb->get_height() / pb->get_width()),
+                                               Gdk::INTERP_BILINEAR));
     }
-    if (it->second) {
-        auto pb = it->second->scale_simple(kThumbW, std::max(1, kThumbW * it->second->get_height() / it->second->get_width()),
-                                           Gdk::INTERP_BILINEAR);
-        th.image->set(pb);
+}
+
+Inspector::~Inspector() {
+    {
+        std::lock_guard<std::mutex> lock(thumb_mutex_);
+        thumb_quit_ = true;
     }
-    return thumb_next_ < thumbs_.size();
+    thumb_cv_.notify_all();
+    if (thumb_thread_.joinable())
+        thumb_thread_.join();
 }
 
 void Inspector::sync_effects() {
