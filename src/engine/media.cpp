@@ -129,6 +129,14 @@ AVRational VideoSource::sar() const {
 
 const AVFrame *VideoSource::frame_at(Micros t) { return upright(decoded_at(t)); }
 
+void VideoSource::set_draft(bool on) {
+    dec_->skip_loop_filter = on ? AVDISCARD_ALL : AVDISCARD_DEFAULT;
+    if (on)
+        dec_->flags2 |= AV_CODEC_FLAG2_FAST;
+    else
+        dec_->flags2 &= ~AV_CODEC_FLAG2_FAST;
+}
+
 const AVFrame *VideoSource::key_frame_at(Micros t, Micros *pts) {
     // Perf round 1 (item 1): seek to the keyframe at or before t, send only
     // that packet and drain the decoder: one picture decoded, not a GOP.

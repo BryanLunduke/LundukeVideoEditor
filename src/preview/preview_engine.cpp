@@ -387,6 +387,7 @@ void PreviewEngine::run() {
             co.output_lut = snapshot_.output_lut;
             co.out_format = AV_PIX_FMT_RGBA;
             co.fast_scaling = true;
+            co.draft_decode = scale < 0.99;  // item 12: Half and Quarter
             // Proxies at any quality when switched on (PF1); export never
             // uses them.
             if (use_proxies_) {

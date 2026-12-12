@@ -266,6 +266,9 @@ Compositor::Opener Compositor::opener() const {
         op.cache_bytes = std::size_t(std::max(0, std::atoi(env))) << 20;
     if (const char *env = std::getenv("LVE_DECODER_THREADS"))
         op.threads = std::atoi(env);
+    op.draft = opt_.draft_decode;
+    if (const char *env = std::getenv("LVE_DRAFT_DECODE"); env && *env)
+        op.draft = op.draft && *env != '0';
     return op;
 }
 
@@ -301,7 +304,10 @@ Compositor::Opened Compositor::open_source(const Clip &clip, double project_fps,
         if (proxy.empty())
             throw;
         auto v = std::make_unique<VideoSource>(proxy, threads);
-        v->set_frame_cache_bytes(op.cache_bytes);
+        {
+            v->set_frame_cache_bytes(op.cache_bytes);
+            v->set_draft(op.draft);
+        }
         out.src = std::move(v);
         out.key = clip.path + "|offline";
         return out;
@@ -352,7 +358,10 @@ Compositor::Opened Compositor::open_source(const Clip &clip, double project_fps,
         }
     }
     if (auto *v = dynamic_cast<VideoSource *>(src.get()))
-        v->set_frame_cache_bytes(op.cache_bytes);
+        {
+            v->set_frame_cache_bytes(op.cache_bytes);
+            v->set_draft(op.draft);
+        }
     out.src = std::move(src);
     out.key = plan_key(plan);
     out.has_plan = true;

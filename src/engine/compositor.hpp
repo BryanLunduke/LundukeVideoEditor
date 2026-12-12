@@ -54,6 +54,10 @@ struct CompositorOptions {
     Micros keep_window = 3 * kSecond;
     bool effects = true;  // false: the "before" side of Before / After
     bool fast_scaling = false;  // bilinear instead of bicubic (preview)
+    // Perf round 1 (item 12): decode originals as drafts (no deblocking,
+    // fast decoder paths), for Half and Quarter preview. Never in export.
+    // LVE_DRAFT_DECODE=0 turns it off.
+    bool draft_decode = false;
     // Working space precision: 8 or 10 bits, chroma 420, 422 or 444 (FW4).
     // Every layer is converted to BT.709 limited range in this format
     // before compositing (FW1).
@@ -208,6 +212,7 @@ private:
         std::function<std::string(const std::string &, const ConformPlan &)> conform_proxy_for;
         int threads = 0;
         std::size_t cache_bytes = 0;
+        bool draft = false;
     };
     struct Opened {
         std::unique_ptr<FrameSource> src;

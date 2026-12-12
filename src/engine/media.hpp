@@ -66,6 +66,10 @@ public:
     // and scrubbing backwards is served from memory instead of a seek and a
     // decode from the keyframe. 0 (the default) keeps none (export, proxies).
     void set_frame_cache_bytes(std::size_t bytes);
+    // Perf round 1 (item 12): draft decoding (skips the deblocking filter
+    // and takes the decoder's fast paths): softer, blockier pictures for a
+    // small preview, decoded faster.
+    void set_draft(bool on);
     // Sequential reading (FW11 conform): the frame after the one last
     // returned, or null at the end; pts() is the source time of the frame
     // last returned by frame_at() or next_frame().
