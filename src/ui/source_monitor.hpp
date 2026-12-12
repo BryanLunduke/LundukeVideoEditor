@@ -13,7 +13,12 @@
 
 #include <gtkmm.h>
 
+#include <condition_variable>
+#include <cstdint>
 #include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
 #include <string>
 
 class SourceMonitor : public Gtk::Box {
@@ -73,6 +78,25 @@ private:
     lve::Micros pos_ = 0, in_ = -1, out_ = -1;
     lve::Project proj_;
     std::unique_ptr<lve::Compositor> comp_;
+    // Perf round 1 (item 11): frames are rendered on a worker thread (the
+    // newest request wins) and handed back through a Dispatcher, so a seek,
+    // a mark or playback never waits on decoding in the GUI thread.
+    // comp_ and proj_ are guarded by render_mutex_.
+    void render_worker();
+    void frame_ready();
+    std::thread render_thread_;
+    std::mutex render_mutex_;   // comp_, proj_ (the worker renders under it)
+    std::mutex request_mutex_;  // the fields below
+    std::condition_variable render_cv_;
+    bool render_quit_ = false;
+    bool render_wanted_ = false;
+    lve::Micros render_at_ = 0;
+    std::uint64_t render_gen_ = 0;  // bumped by open() and close()
+    std::uint64_t done_gen_ = 0;
+    int done_w_ = 0, done_h_ = 0;
+    bool done_ = false;
+    std::vector<std::uint8_t> done_rgba_;
+    Glib::Dispatcher render_dispatch_;
     Glib::RefPtr<Gdk::Pixbuf> frame_;
     sigc::connection play_;
     double speed_ = 1;
