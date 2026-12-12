@@ -75,7 +75,7 @@ lve_spike = executable(
   install: false,
 )
 
-icon_installed = join_paths(get_option('prefix'), get_option('datadir'), 'icons/hicolor/scalable/apps/org.lunduke.LundukeVideoEditor.svg')
+icon_installed = join_paths(get_option('prefix'), get_option('datadir'), 'icons/hicolor/128x128/apps/org.lunduke.LundukeVideoEditor.png')
 
 app_cpp_args = [
   '-DLVE_VERSION="@0@"'.format(meson.project_version()),
@@ -418,10 +418,16 @@ install_data(
   install_dir: join_paths(get_option('datadir'), 'metainfo'),
 )
 
-install_data(
-  'data/icons/hicolor/scalable/apps/org.lunduke.LundukeVideoEditor.svg',
-  install_dir: join_paths(get_option('datadir'), 'icons/hicolor/scalable/apps'),
-)
+# App icon: hicolor PNGs are authoritative (same as Lunduke Paint and Lunduke
+# Edit). No scalable SVG: GTK prefers SVG over PNG and would ignore the
+# hand-tuned 16/24/32 px drawings. Sources live in data/icons/source/.
+app_icon_sizes = ['16', '24', '32', '48', '64', '128', '256']
+foreach size : app_icon_sizes
+  install_data(
+    'data/icons/hicolor/' + size + 'x' + size + '/apps/org.lunduke.LundukeVideoEditor.png',
+    install_dir: join_paths(get_option('datadir'), 'icons/hicolor/' + size + 'x' + size + '/apps'),
+  )
+endforeach
 
 install_data(
   'data/org.lunduke.LundukeVideoEditor.mime.xml',
