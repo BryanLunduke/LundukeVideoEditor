@@ -65,6 +65,7 @@ int main() {
     g_setenv("LVE_CACHE_DIR", (dir + "/cache").c_str(), TRUE);
     g_unsetenv("LVE_EXPORT_RENDER_THREADS");
     const double len = 6.0;
+    make_samples(dir, len, false);
     Project p = sample_project(dir, len);
     int n = 0;
     for (auto &t : p.tracks)

@@ -96,6 +96,8 @@ public:
     int height() const { return ch_; }
     const RenderTimes &last_times() const { return times_; }
     int graphs_built() const { return graphs_built_; }
+    // Perf round 1 (item 4): graphs kept across an edit (commands instead of a rebuild).
+    int graphs_retargeted() const { return graphs_retargeted_; }
     std::size_t open_decoders() const { return sources_.size(); }
     // While playing forward: open the next clip that starts within `ahead`
     // of t on a helper thread, so its cut doesn't stall (P4). Cheap to call
@@ -147,11 +149,14 @@ private:
         std::int64_t pts = 0;
         std::string key;
         std::string text;
+        std::uint64_t rev = 0;           // project revision it was made for
+        std::vector<std::string> names;  // parsed filter instances, in order
         ~Graph() { avfilter_graph_free(&graph); }
     };
 
     Graph *graph_for(const std::vector<Layer> &layers);
-    std::unique_ptr<Graph> build(const std::vector<Layer> &layers, const std::string &key);
+    std::unique_ptr<Graph> build(const std::vector<Layer> &layers, const std::string &key, Graph *reuse = nullptr);
+    bool retarget(Graph &g, const std::string &desc);
     FrameSource &source(const Clip &clip);
     // The colour tags a layer is converted from (file tags, guesses).
     ColourTags layer_colour(const Clip &clip, FrameSource &src) const;
@@ -233,6 +238,7 @@ private:
     SwsContext *conform_sws_ = nullptr;
     RenderTimes times_;
     int graphs_built_ = 0;
+    int graphs_retargeted_ = 0;
     Micros now_ = 0;  // the time being rendered (zoom keyframes)
     // Captions draw as a view of their clip in the track's style (see
     // caption_view); clip_of finds the view, or the clip itself.

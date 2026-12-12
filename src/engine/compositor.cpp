@@ -541,7 +541,113 @@ FramePtr Compositor::conform(const AVFrame *f, int w, int h, AVPixelFormat fmt) 
     return out;
 }
 
-std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &layers, const std::string &key) {
+namespace {
+
+// Perf round 1 (item 4): a graph description split into its filters, in
+// the order avfilter_graph_parse_ptr() creates them: name (with any
+// @instance) and the argument text. False for text this does not split
+// safely (quotes or escapes: drawtext, file names).
+struct FilterText {
+    std::string name, args;
+};
+bool split_filters(const std::string &desc, std::vector<FilterText> &out) {
+    if (desc.find_first_of("'\\") != std::string::npos)
+        return false;
+    std::size_t i = 0;
+    while (i <= desc.size()) {
+        std::size_t j = desc.find_first_of(",;", i);
+        if (j == std::string::npos)
+            j = desc.size();
+        std::string f = desc.substr(i, j - i);
+        // Labels: [a][b]filter=args[c]
+        while (!f.empty() && f.front() == '[') {
+            const std::size_t e = f.find(']');
+            if (e == std::string::npos)
+                return false;
+            f.erase(0, e + 1);
+        }
+        while (!f.empty() && f.back() == ']') {
+            const std::size_t s = f.rfind('[');
+            if (s == std::string::npos)
+                return false;
+            f.erase(s);
+        }
+        if (!f.empty()) {
+            const std::size_t eq = f.find('=');
+            out.push_back(FilterText{f.substr(0, eq), eq == std::string::npos ? std::string() : f.substr(eq + 1)});
+        }
+        i = j + 1;
+    }
+    return true;
+}
+
+bool split_args(const std::string &args, std::vector<std::pair<std::string, std::string>> &out) {
+    std::size_t i = 0;
+    while (i <= args.size()) {
+        std::size_t j = args.find(':', i);
+        if (j == std::string::npos)
+            j = args.size();
+        const std::string kv = args.substr(i, j - i);
+        const std::size_t eq = kv.find('=');
+        if (eq == std::string::npos)
+            return false;  // positional (scale=w:h): not sent as a command
+        out.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+        i = j + 1;
+    }
+    return true;
+}
+
+}  // namespace
+
+// Perf round 1 (item 4): turn the configured graph `g` into `desc` with
+// filter commands when the two differ only in values its filters take at
+// run time (an effect amount, an opacity, a position). Sizes, formats,
+// inputs and the order of filters must match; anything else is rebuilt.
+bool Compositor::retarget(Graph &g, const std::string &desc) {
+    if (!g.graph || g.names.empty())
+        return false;
+    if (const char *env = std::getenv("LVE_NO_GRAPH_COMMANDS"); env && *env == '1')
+        return false;
+    std::vector<FilterText> a, b;
+    if (!split_filters(g.text, a) || !split_filters(desc, b) || a.size() != b.size() || a.size() != g.names.size())
+        return false;
+    struct Cmd {
+        const std::string *target;
+        std::string key, value;
+    };
+    std::vector<Cmd> cmds;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (a[i].name != b[i].name)
+            return false;
+        if (a[i].args == b[i].args)
+            continue;
+        const std::string base = a[i].name.substr(0, a[i].name.find('@'));
+        // Sizes change the links after them; buffers are the inputs.
+        if (base == "buffer" || base == "scale" || base == "crop" || base == "pad" || base == "format" ||
+            base == "rotate" || base == "lut3d" || base == "haldclut")
+            return false;
+        std::vector<std::pair<std::string, std::string>> ka, kb;
+        if (!split_args(a[i].args, ka) || !split_args(b[i].args, kb) || ka.size() != kb.size())
+            return false;
+        for (std::size_t k = 0; k < ka.size(); ++k) {
+            if (ka[k].first != kb[k].first)
+                return false;
+            if (ka[k].second != kb[k].second)
+                cmds.push_back(Cmd{&g.names[i], kb[k].first, kb[k].second});
+        }
+    }
+    char res[256];
+    for (const auto &c : cmds) {
+        res[0] = 0;
+        if (avfilter_graph_send_command(g.graph, c.target->c_str(), c.key.c_str(), c.value.c_str(), res, sizeof res,
+                                        0) < 0)
+            return false;  // the caller rebuilds (this graph is dropped)
+    }
+    return true;
+}
+
+std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &layers, const std::string &key,
+                                                     Graph *reuse) {
     auto g = std::make_unique<Graph>();
     g->key = key;
     g->graph = avfilter_graph_alloc();
@@ -873,14 +979,31 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
     else
         std::snprintf(buf, sizeof buf, "[b%d]format=%s,buffersink@out", b, av_get_pix_fmt_name(opt_.out_format));
     desc += buf;
-    g->text = desc;
-
-    AVFilterInOut *ins = nullptr, *outs = nullptr;
-    int ret = avfilter_graph_parse_ptr(g->graph, desc.c_str(), &ins, &outs, nullptr);
-    avfilter_inout_free(&ins);
-    avfilter_inout_free(&outs);
-    check(ret, "parse graph " + desc);
-    check(avfilter_graph_config(g->graph, nullptr), "configure graph " + desc);
+    if (reuse && (reuse->text == desc || retarget(*reuse, desc))) {
+        // Same filters: keep the configured graph (values sent as commands).
+        avfilter_graph_free(&g->graph);
+        g->graph = reuse->graph;
+        reuse->graph = nullptr;
+        g->names = std::move(reuse->names);
+        g->pts = reuse->pts;  // timestamps keep rising through the graph
+        g->text = desc;
+        ++graphs_retargeted_;
+    } else {
+        g->text = desc;
+        AVFilterInOut *ins = nullptr, *outs = nullptr;
+        int ret = avfilter_graph_parse_ptr(g->graph, desc.c_str(), &ins, &outs, nullptr);
+        avfilter_inout_free(&ins);
+        avfilter_inout_free(&outs);
+        check(ret, "parse graph " + desc);
+        check(avfilter_graph_config(g->graph, nullptr), "configure graph " + desc);
+        // The parsed filters, in order (configuration appends auto_* ones).
+        for (unsigned i = 0; i < g->graph->nb_filters; ++i) {
+            const char *n = g->graph->filters[i]->name;
+            if (n && std::strncmp(n, "auto_", 5) != 0)
+                g->names.emplace_back(n);
+        }
+        ++graphs_built_;
+    }
 
     for (std::size_t i = 0; i < g->inputs.size(); ++i) {
         if (g->inputs[i].adjust)
@@ -899,7 +1022,6 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
     g->sink = avfilter_graph_get_filter(g->graph, "buffersink@out");
     if (!g->sink)
         throw AvError("lost sink");
-    ++graphs_built_;
     return g;
 }
 
@@ -911,9 +1033,14 @@ double Compositor::zoom_of(const Clip &c) const {
 }
 
 Compositor::Graph *Compositor::graph_for(const std::vector<Layer> &layers) {
-    std::string key = std::to_string(project_.revision());
+    // Perf round 1 (item 4): keyed by the layers, not the project revision;
+    // after an edit the graph is checked against its new description and
+    // kept (with filter commands for changed values) when it still fits.
+    std::string key = "L";
     for (const auto &l : layers)
         key += "|" + std::to_string(l.clip->id) + (l.outgoing ? "o" : "");
+    const std::uint64_t rev = project_.revision();
+    Graph *stale = nullptr;
     // A layer whose zoom is baked into the graph needs a graph built at this
     // zoom; live-zoom layers follow it with commands (see render()).
     auto zoom_ok = [&](const Graph &g) {
@@ -928,21 +1055,29 @@ Compositor::Graph *Compositor::graph_for(const std::vector<Layer> &layers) {
     };
     for (auto it = graphs_.begin(); it != graphs_.end(); ++it) {
         if ((*it)->key == key) {
-            if (!zoom_ok(**it)) {
-                graphs_.erase(it);
-                break;
+            if ((*it)->rev == rev && zoom_ok(**it)) {
+                graphs_.splice(graphs_.begin(), graphs_, it);
+                return graphs_.front().get();
             }
-            graphs_.splice(graphs_.begin(), graphs_, it);
-            return graphs_.front().get();
+            stale = it->get();
+            break;
         }
     }
-    // A new revision makes every cached graph stale.
-    const std::string rev = std::to_string(project_.revision());
-    graphs_.remove_if([&](const std::unique_ptr<Graph> &g) { return g->key.compare(0, g->key.find('|'), rev) != 0; });
     auto t0 = Clock::now();
     std::unique_ptr<Graph> g;
+    auto drop_stale = [&] {
+        if (stale)
+            graphs_.remove_if([&](const std::unique_ptr<Graph> &x) { return x.get() == stale; });
+        stale = nullptr;
+    };
     try {
-        g = build(layers, key);
+        try {
+            g = build(layers, key, stale);
+        } catch (...) {
+            drop_stale();
+            throw;
+        }
+        drop_stale();
     } catch (const std::exception &e) {
         // An effect FFmpeg refused: show the picture without effects rather
         // than nothing.
@@ -957,6 +1092,7 @@ Compositor::Graph *Compositor::graph_for(const std::vector<Layer> &layers) {
         }
         opt_.effects = had;
     }
+    g->rev = rev;
     graphs_.push_front(std::move(g));
     times_.build_ms = ms_since(t0);
     while (graphs_.size() > kMaxGraphs)

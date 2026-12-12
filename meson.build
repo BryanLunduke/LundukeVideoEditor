@@ -482,6 +482,15 @@ test_parallel_export = executable(
 )
 test('parallel_export', test_parallel_export, timeout: 600, is_parallel: false)
 
+# Perf round 1 (item 4): value edits keep the graph (filter commands).
+test_graph_commands = executable(
+  'test_graph_commands',
+  files('tests/test_graph_commands.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('graph_commands', test_graph_commands, timeout: 120)
+
 # FW7: roll, slip and slide.
 test_trim_edits = executable(
   'test_trim_edits',
