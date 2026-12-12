@@ -164,6 +164,7 @@ private:
     std::unique_ptr<Graph> build(const std::vector<Layer> &layers, const std::string &key, Graph *reuse = nullptr);
     bool retarget(Graph &g, const std::string &desc);
     const AVFrame *preconvert(LayerInput &in, const AVFrame *f);
+    static int filter_threads();
     FrameSource &source(const Clip &clip);
     // The colour tags a layer is converted from (file tags, guesses).
     ColourTags layer_colour(const Clip &clip, FrameSource &src) const;

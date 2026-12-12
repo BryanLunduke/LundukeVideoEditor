@@ -687,6 +687,10 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
     auto g = std::make_unique<Graph>();
     g->key = key;
     g->graph = avfilter_graph_alloc();
+    // Perf round 1 (item 14): slice threads per graph. Every filter (gblur
+    // most of all) keeps buffers per thread, so all cores cost memory per
+    // graph for little speed; LVE_FILTER_THREADS overrides (0 = FFmpeg's).
+    g->graph->nb_threads = filter_threads();
     const char *flags = (opt_.fast_scaling || opt_.scale < 0.99) ? "bilinear" : "bicubic";
     char sws[64];
     std::snprintf(sws, sizeof sws, "flags=%s", flags);
@@ -1101,6 +1105,16 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
     if (!g->sink)
         throw AvError("lost sink");
     return g;
+}
+
+int Compositor::filter_threads() {
+    static const int n = [] {
+        if (const char *env = std::getenv("LVE_FILTER_THREADS"); env && *env)
+            return std::max(0, std::atoi(env));
+        const unsigned hc = std::max(1u, std::thread::hardware_concurrency());
+        return int(std::clamp(hc / 2, 1u, 4u));
+    }();
+    return n;
 }
 
 double Compositor::zoom_of(const Clip &c) const {
