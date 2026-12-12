@@ -261,8 +261,14 @@ Compositor::Opener Compositor::opener() const {
     op.proxy_for = opt_.proxy_for;
     op.conform_proxy_for = opt_.conform_proxy_for;
     op.threads = opt_.decoder_threads;
+    op.cache_bytes = std::size_t(std::max(0, opt_.frame_cache_mb)) << 20;
+    if (const char *env = std::getenv("LVE_FRAME_CACHE_MB"))
+        op.cache_bytes = std::size_t(std::max(0, std::atoi(env))) << 20;
     if (const char *env = std::getenv("LVE_DECODER_THREADS"))
         op.threads = std::atoi(env);
+    op.draft = opt_.draft_decode;
+    if (const char *env = std::getenv("LVE_DRAFT_DECODE"); env && *env)
+        op.draft = op.draft && *env != '0';
     return op;
 }
 
@@ -297,7 +303,12 @@ Compositor::Opened Compositor::open_source(const Clip &clip, double project_fps,
         const std::string proxy = op.proxy_for ? op.proxy_for(clip.path) : std::string();
         if (proxy.empty())
             throw;
-        out.src = std::make_unique<VideoSource>(proxy, threads);
+        auto v = std::make_unique<VideoSource>(proxy, threads);
+        {
+            v->set_frame_cache_bytes(op.cache_bytes);
+            v->set_draft(op.draft);
+        }
+        out.src = std::move(v);
         out.key = clip.path + "|offline";
         return out;
     }
@@ -346,6 +357,11 @@ Compositor::Opened Compositor::open_source(const Clip &clip, double project_fps,
             }
         }
     }
+    if (auto *v = dynamic_cast<VideoSource *>(src.get()))
+        {
+            v->set_frame_cache_bytes(op.cache_bytes);
+            v->set_draft(op.draft);
+        }
     out.src = std::move(src);
     out.key = plan_key(plan);
     out.has_plan = true;
@@ -534,10 +550,156 @@ FramePtr Compositor::conform(const AVFrame *f, int w, int h, AVPixelFormat fmt) 
     return out;
 }
 
-std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &layers, const std::string &key) {
+namespace {
+
+// Perf round 1 (item 4): a graph description split into its filters, in
+// the order avfilter_graph_parse_ptr() creates them: name (with any
+// @instance) and the argument text. False for text this does not split
+// safely (quotes or escapes: drawtext, file names).
+struct FilterText {
+    std::string name, args;
+};
+bool split_filters(const std::string &desc, std::vector<FilterText> &out) {
+    if (desc.find_first_of("'\\") != std::string::npos)
+        return false;
+    std::size_t i = 0;
+    while (i <= desc.size()) {
+        std::size_t j = desc.find_first_of(",;", i);
+        if (j == std::string::npos)
+            j = desc.size();
+        std::string f = desc.substr(i, j - i);
+        // Labels: [a][b]filter=args[c]
+        while (!f.empty() && f.front() == '[') {
+            const std::size_t e = f.find(']');
+            if (e == std::string::npos)
+                return false;
+            f.erase(0, e + 1);
+        }
+        while (!f.empty() && f.back() == ']') {
+            const std::size_t s = f.rfind('[');
+            if (s == std::string::npos)
+                return false;
+            f.erase(s);
+        }
+        if (!f.empty()) {
+            const std::size_t eq = f.find('=');
+            out.push_back(FilterText{f.substr(0, eq), eq == std::string::npos ? std::string() : f.substr(eq + 1)});
+        }
+        i = j + 1;
+    }
+    return true;
+}
+
+bool split_args(const std::string &args, std::vector<std::pair<std::string, std::string>> &out) {
+    std::size_t i = 0;
+    while (i <= args.size()) {
+        std::size_t j = args.find(':', i);
+        if (j == std::string::npos)
+            j = args.size();
+        const std::string kv = args.substr(i, j - i);
+        const std::size_t eq = kv.find('=');
+        if (eq == std::string::npos)
+            return false;  // positional (scale=w:h): not sent as a command
+        out.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+        i = j + 1;
+    }
+    return true;
+}
+
+}  // namespace
+
+// Perf round 1 (item 4): turn the configured graph `g` into `desc` with
+// filter commands when the two differ only in values its filters take at
+// run time (an effect amount, an opacity, a position). Sizes, formats,
+// inputs and the order of filters must match; anything else is rebuilt.
+bool Compositor::retarget(Graph &g, const std::string &desc) {
+    if (!g.graph || g.names.empty())
+        return false;
+    if (const char *env = std::getenv("LVE_NO_GRAPH_COMMANDS"); env && *env == '1')
+        return false;
+    std::vector<FilterText> a, b;
+    if (!split_filters(g.text, a) || !split_filters(desc, b) || a.size() != b.size() || a.size() != g.names.size())
+        return false;
+    struct Cmd {
+        const std::string *target;
+        std::string key, value;
+    };
+    std::vector<Cmd> cmds;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (a[i].name != b[i].name)
+            return false;
+        if (a[i].args == b[i].args)
+            continue;
+        const std::string base = a[i].name.substr(0, a[i].name.find('@'));
+        // Sizes change the links after them; buffers are the inputs.
+        if (base == "buffer" || base == "scale" || base == "crop" || base == "pad" || base == "format" ||
+            base == "rotate" || base == "lut3d" || base == "haldclut")
+            return false;
+        std::vector<std::pair<std::string, std::string>> ka, kb;
+        if (!split_args(a[i].args, ka) || !split_args(b[i].args, kb) || ka.size() != kb.size())
+            return false;
+        for (std::size_t k = 0; k < ka.size(); ++k) {
+            if (ka[k].first != kb[k].first)
+                return false;
+            if (ka[k].second != kb[k].second)
+                cmds.push_back(Cmd{&g.names[i], kb[k].first, kb[k].second});
+        }
+    }
+    char res[256];
+    for (const auto &c : cmds) {
+        res[0] = 0;
+        if (avfilter_graph_send_command(g.graph, c.target->c_str(), c.key.c_str(), c.value.c_str(), res, sizeof res,
+                                        0) < 0)
+            return false;  // the caller rebuilds (this graph is dropped)
+    }
+    return true;
+}
+
+// Perf round 1 (item 6): the still in the working format, through the same
+// filters the graph used to run per frame, redone only when the picture
+// (or its opacity-scaled copy) changes.
+const AVFrame *Compositor::preconvert(LayerInput &in, const AVFrame *f) {
+    if (in.conv && in.conv_src && in.conv_src->data[0] == f->data[0] && in.conv_src->width == f->width &&
+        in.conv_src->height == f->height)
+        return in.conv.get();
+    if (!in.conv_graph || in.conv_w != f->width || in.conv_h != f->height) {
+        in.conv_graph.reset(avfilter_graph_alloc(), [](AVFilterGraph *g) { avfilter_graph_free(&g); });
+        char desc[1024];
+        std::snprintf(desc, sizeof desc,
+                      "buffer@c=video_size=%dx%d:pix_fmt=%d:time_base=1/25:pixel_aspect=1/1,%s,format=%s,buffersink@k",
+                      f->width, f->height, int(f->format), rgb_to_working().c_str(), av_get_pix_fmt_name(work_alpha_));
+        AVFilterInOut *ins = nullptr, *outs = nullptr;
+        int ret = avfilter_graph_parse_ptr(in.conv_graph.get(), desc, &ins, &outs, nullptr);
+        avfilter_inout_free(&ins);
+        avfilter_inout_free(&outs);
+        check(ret, "parse still conversion");
+        check(avfilter_graph_config(in.conv_graph.get(), nullptr), "configure still conversion");
+        in.conv_w = f->width;
+        in.conv_h = f->height;
+        in.conv_pts = 0;
+    }
+    AVFilterContext *src = avfilter_graph_get_filter(in.conv_graph.get(), "buffer@c");
+    AVFilterContext *sink = avfilter_graph_get_filter(in.conv_graph.get(), "buffersink@k");
+    FramePtr copy = make_frame();
+    check(av_frame_ref(copy.get(), f), "still ref");
+    copy->pts = in.conv_pts++;
+    check(av_buffersrc_add_frame_flags(src, copy.get(), AV_BUFFERSRC_FLAG_KEEP_REF), "still conversion in");
+    FramePtr out = make_frame();
+    check(av_buffersink_get_frame(sink, out.get()), "still conversion out");
+    in.conv = std::move(out);
+    in.conv_src = std::move(copy);  // held: its picture cannot be reused while we compare
+    return in.conv.get();
+}
+
+std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &layers, const std::string &key,
+                                                     Graph *reuse) {
     auto g = std::make_unique<Graph>();
     g->key = key;
     g->graph = avfilter_graph_alloc();
+    // Perf round 1 (item 14): slice threads per graph. Every filter (gblur
+    // most of all) keeps buffers per thread, so all cores cost memory per
+    // graph for little speed; LVE_FILTER_THREADS overrides (0 = FFmpeg's).
+    g->graph->nb_threads = filter_threads();
     const char *flags = (opt_.fast_scaling || opt_.scale < 0.99) ? "bilinear" : "bicubic";
     char sws[64];
     std::snprintf(sws, sizeof sws, "flags=%s", flags);
@@ -609,6 +771,18 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             in.h = f->height;
             in.fmt = AV_PIX_FMT_BGRA;
             in.still = true;
+            // Perf round 1 (item 6): a still with no effects, crop or zoom is
+            // converted to the working format once (when it or its opacity
+            // changes), not by the graph on every frame.
+            bool fx = false;
+            if (opt_.effects)
+                for (const auto &e : c.effects)
+                    fx |= !video_filter(e, opt_.scale, f->width, f->height).empty();
+            const char *noconv = std::getenv("LVE_NO_STILL_PRECONVERT");
+            in.preconv = !fx && !(opt_.effects && clip_crop(c).any()) && !c.has_keys("scale") &&
+                         !(noconv && *noconv == '1');
+            if (in.preconv)
+                in.fmt = work_alpha_;
         }
         if (in.fmt == AV_PIX_FMT_NONE)
             in.fmt = work_;
@@ -683,6 +857,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             parts.push_back(buf);
         }
         Placement pl;
+        bool fx_ahead = false;
         const double zoom = in.outgoing ? 1.0 : zoom_of(c);
         // Zoom keyframes scale the placed picture about its centre.
         auto zoomed = [&](Placement &q) {
@@ -723,10 +898,36 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             // frame (review-1 P5). Anything else rebuilds when the zoom
             // changes, as before.
             const Track *ztr = project_.track_of(c.id);
+            // Perf round 1 (item 5): effects no longer force a rebuild per
+            // zoom step. They go ahead of the scale, on the source-size
+            // picture (which does not change size), when that picture is not
+            // much bigger than the placed one.
+            // When the source is much bigger (picture in picture), it is first
+            // scaled to the size at the clip's biggest zoom; the effects run
+            // there and the live scale follows.
             in.zoom_live = c.has_keys("scale") && !in.outgoing && !project_.needs_alpha(c) && !rotated(c) &&
                            cs.empty() &&
-                           (!opt_.effects || (c.effects.empty() && grade_filter(c.grade, work_).empty() &&
-                                              (!ztr || ztr->lut.empty())));
+                           (!opt_.effects || (grade_filter(c.grade, work_).empty() && (!ztr || ztr->lut.empty())));
+            fx_ahead = in.zoom_live && opt_.effects && !c.effects.empty();
+            if (fx_ahead) {
+                int mw = sw, mh = sh;
+                if (double(sw) * sh > 2.25 * double(unzoomed.w) * unzoomed.h) {
+                    double maxz = 1.0;
+                    if (auto k = c.keys.find("scale"); k != c.keys.end())
+                        for (const Key &key : k->second)
+                            maxz = std::max(maxz, std::clamp(key.v, 0.05, 10.0));
+                    mw = std::min(sw, even(unzoomed.w * maxz));
+                    mh = std::min(sh, even(unzoomed.h * maxz));
+                    std::snprintf(buf, sizeof buf, "scale=%d:%d:%s,setsar=1", mw, mh, range_args(in.tags).c_str());
+                    parts.push_back(buf);
+                }
+                const double fs = opt_.scale * double(mw) / std::max(1, unzoomed.w);
+                for (const auto &e : c.effects) {
+                    const std::string f = video_filter(e, fs, mw, mh);
+                    if (!f.empty())
+                        parts.push_back(f);
+                }
+            }
             in.built_zoom = zoom;
             if (in.zoom_live) {
                 in.base_x = unzoomed.x;
@@ -774,7 +975,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             }
         }
         std::vector<std::string> fx;
-        if (opt_.effects)
+        if (opt_.effects && !fx_ahead)
             for (const auto &e : c.effects) {
                 const std::string f = video_filter(e, opt_.scale, pl.w, pl.h);
                 if (!f.empty())
@@ -815,7 +1016,10 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
         if (in.still) {
             // Stills and text are full-range RGB: convert with the working
             // matrix (not FFmpeg's BT.601 default) and keep the alpha.
-            desc += cur + rgb_to_working() + ",format=" + av_get_pix_fmt_name(work_alpha_) + "[k" + si + "];";
+            if (in.preconv)
+                desc += cur + "null[k" + si + "];";  // converted already (item 6)
+            else
+                desc += cur + rgb_to_working() + ",format=" + av_get_pix_fmt_name(work_alpha_) + "[k" + si + "];";
             cur = "[k" + si + "]";
         }
         if (alpha_plane) {
@@ -866,14 +1070,31 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
     else
         std::snprintf(buf, sizeof buf, "[b%d]format=%s,buffersink@out", b, av_get_pix_fmt_name(opt_.out_format));
     desc += buf;
-    g->text = desc;
-
-    AVFilterInOut *ins = nullptr, *outs = nullptr;
-    int ret = avfilter_graph_parse_ptr(g->graph, desc.c_str(), &ins, &outs, nullptr);
-    avfilter_inout_free(&ins);
-    avfilter_inout_free(&outs);
-    check(ret, "parse graph " + desc);
-    check(avfilter_graph_config(g->graph, nullptr), "configure graph " + desc);
+    if (reuse && (reuse->text == desc || retarget(*reuse, desc))) {
+        // Same filters: keep the configured graph (values sent as commands).
+        avfilter_graph_free(&g->graph);
+        g->graph = reuse->graph;
+        reuse->graph = nullptr;
+        g->names = std::move(reuse->names);
+        g->pts = reuse->pts;  // timestamps keep rising through the graph
+        g->text = desc;
+        ++graphs_retargeted_;
+    } else {
+        g->text = desc;
+        AVFilterInOut *ins = nullptr, *outs = nullptr;
+        int ret = avfilter_graph_parse_ptr(g->graph, desc.c_str(), &ins, &outs, nullptr);
+        avfilter_inout_free(&ins);
+        avfilter_inout_free(&outs);
+        check(ret, "parse graph " + desc);
+        check(avfilter_graph_config(g->graph, nullptr), "configure graph " + desc);
+        // The parsed filters, in order (configuration appends auto_* ones).
+        for (unsigned i = 0; i < g->graph->nb_filters; ++i) {
+            const char *n = g->graph->filters[i]->name;
+            if (n && std::strncmp(n, "auto_", 5) != 0)
+                g->names.emplace_back(n);
+        }
+        ++graphs_built_;
+    }
 
     for (std::size_t i = 0; i < g->inputs.size(); ++i) {
         if (g->inputs[i].adjust)
@@ -892,8 +1113,17 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
     g->sink = avfilter_graph_get_filter(g->graph, "buffersink@out");
     if (!g->sink)
         throw AvError("lost sink");
-    ++graphs_built_;
     return g;
+}
+
+int Compositor::filter_threads() {
+    static const int n = [] {
+        if (const char *env = std::getenv("LVE_FILTER_THREADS"); env && *env)
+            return std::max(0, std::atoi(env));
+        const unsigned hc = std::max(1u, std::thread::hardware_concurrency());
+        return int(std::clamp(hc / 2, 1u, 4u));
+    }();
+    return n;
 }
 
 double Compositor::zoom_of(const Clip &c) const {
@@ -904,9 +1134,14 @@ double Compositor::zoom_of(const Clip &c) const {
 }
 
 Compositor::Graph *Compositor::graph_for(const std::vector<Layer> &layers) {
-    std::string key = std::to_string(project_.revision());
+    // Perf round 1 (item 4): keyed by the layers, not the project revision;
+    // after an edit the graph is checked against its new description and
+    // kept (with filter commands for changed values) when it still fits.
+    std::string key = "L";
     for (const auto &l : layers)
         key += "|" + std::to_string(l.clip->id) + (l.outgoing ? "o" : "");
+    const std::uint64_t rev = project_.revision();
+    Graph *stale = nullptr;
     // A layer whose zoom is baked into the graph needs a graph built at this
     // zoom; live-zoom layers follow it with commands (see render()).
     auto zoom_ok = [&](const Graph &g) {
@@ -921,21 +1156,29 @@ Compositor::Graph *Compositor::graph_for(const std::vector<Layer> &layers) {
     };
     for (auto it = graphs_.begin(); it != graphs_.end(); ++it) {
         if ((*it)->key == key) {
-            if (!zoom_ok(**it)) {
-                graphs_.erase(it);
-                break;
+            if ((*it)->rev == rev && zoom_ok(**it)) {
+                graphs_.splice(graphs_.begin(), graphs_, it);
+                return graphs_.front().get();
             }
-            graphs_.splice(graphs_.begin(), graphs_, it);
-            return graphs_.front().get();
+            stale = it->get();
+            break;
         }
     }
-    // A new revision makes every cached graph stale.
-    const std::string rev = std::to_string(project_.revision());
-    graphs_.remove_if([&](const std::unique_ptr<Graph> &g) { return g->key.compare(0, g->key.find('|'), rev) != 0; });
     auto t0 = Clock::now();
     std::unique_ptr<Graph> g;
+    auto drop_stale = [&] {
+        if (stale)
+            graphs_.remove_if([&](const std::unique_ptr<Graph> &x) { return x.get() == stale; });
+        stale = nullptr;
+    };
     try {
-        g = build(layers, key);
+        try {
+            g = build(layers, key, stale);
+        } catch (...) {
+            drop_stale();
+            throw;
+        }
+        drop_stale();
     } catch (const std::exception &e) {
         // An effect FFmpeg refused: show the picture without effects rather
         // than nothing.
@@ -950,6 +1193,7 @@ Compositor::Graph *Compositor::graph_for(const std::vector<Layer> &layers) {
         }
         opt_.effects = had;
     }
+    g->rev = rev;
     graphs_.push_front(std::move(g));
     times_.build_ms = ms_since(t0);
     while (graphs_.size() > kMaxGraphs)
@@ -1044,7 +1288,10 @@ FramePtr Compositor::render(Micros t) {
                 }
             } else {
                 try {
-                    f = source(c).frame_at(c.source_time(t));
+                    FrameSource &fs = source(c);
+                    VideoSource *vs = keyframe_scrub_ ? dynamic_cast<VideoSource *>(&fs) : nullptr;
+                    // Item 10: while scrubbing, the keyframe at or before the time.
+                    f = vs ? vs->key_frame_at(c.source_time(t)) : fs.frame_at(c.source_time(t));
                 } catch (const std::exception &e) {
                     std::fprintf(stderr, "lunduke-video-editor: decode %s: %s\n", c.path.c_str(), e.what());
                 }
@@ -1070,6 +1317,8 @@ FramePtr Compositor::render(Micros t) {
                 }
                 f = in.still_scaled.get();
             }
+            if (in.still && in.preconv && f)
+                f = preconvert(in, f);
             // Live zoom (P5): resize the scale and keep the picture centred.
             if (in.zoom_live && !in.scaler.empty()) {
                 const double z = zoom_of(c);

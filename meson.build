@@ -1,7 +1,7 @@
 project(
   'lunduke-video-editor',
   'cpp',
-  version: '0.5.0',
+  version: '0.6.0',
   license: 'GPL-3.0-or-later',
   meson_version: '>=0.56.0',
   default_options: [
@@ -454,6 +454,51 @@ test_conform_flow = executable(
   install: false,
 )
 test('conform_flow', test_conform_flow, timeout: 300)
+
+# Perf round 1 (items 8, 9): recent-frame cache and seek preroll skipping.
+test_frame_cache = executable(
+  'test_frame_cache',
+  files('tests/test_frame_cache.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('frame_cache', test_frame_cache, timeout: 120)
+
+# Perf round 1 (item 1): keyframe-only thumbnails and the waveform lane.
+test_key_thumbs = executable(
+  'test_key_thumbs',
+  files('tests/test_key_thumbs.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('key_thumbs', test_key_thumbs, timeout: 120)
+
+# Perf round 1 (item 3): parallel export matches the single render loop.
+test_parallel_export = executable(
+  'test_parallel_export',
+  files('tests/test_parallel_export.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('parallel_export', test_parallel_export, timeout: 600, is_parallel: false)
+
+# Perf round 1 (item 4): value edits keep the graph (filter commands).
+test_graph_commands = executable(
+  'test_graph_commands',
+  files('tests/test_graph_commands.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('graph_commands', test_graph_commands, timeout: 120)
+
+# Perf round 1 (item 15): hardware encode preset and its x264 fallback.
+test_hw_encode = executable(
+  'test_hw_encode',
+  files('tests/test_hw_encode.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('hw_encode', test_hw_encode, timeout: 300)
 
 # FW7: roll, slip and slide.
 test_trim_edits = executable(

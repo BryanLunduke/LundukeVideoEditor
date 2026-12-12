@@ -11,13 +11,19 @@
 
 #include <gtkmm.h>
 
+#include <condition_variable>
+#include <cstdint>
 #include <functional>
+#include <mutex>
+#include <optional>
+#include <thread>
 #include <map>
 #include <vector>
 
 class Inspector : public Gtk::Box {
 public:
     explicit Inspector(Editor &editor);
+    ~Inspector() override;
     void show_clip_tab() { show_page("clip"); }
     void show_text_tab() { show_page("text"); }
     void show_effects_tab() { show_page("effects"); }
@@ -133,4 +139,33 @@ private:
     std::string gallery_sig_;
     std::size_t thumb_next_ = 0;
     sigc::connection thumb_idle_;
+    // Perf round 1 (item 2): effect thumbnails are rendered on a worker
+    // from one decoded frame of the clip (one compositor, the effect
+    // swapped between renders) and handed back through a Dispatcher.
+    struct ThumbItem {
+        std::string type, key;
+        lve::Micros t = 0;
+    };
+    struct ThumbJob {
+        std::uint64_t gen = 0;
+        lve::Project project;  // the clip alone
+        int clip = 0;
+        std::vector<ThumbItem> items;
+    };
+    struct ThumbDone {
+        std::uint64_t gen = 0;
+        std::string type, key;
+        int w = 0, h = 0;
+        std::vector<std::uint8_t> rgba;
+    };
+    void thumb_worker();
+    void thumbs_ready();
+    std::thread thumb_thread_;
+    std::mutex thumb_mutex_;
+    std::condition_variable thumb_cv_;
+    std::optional<ThumbJob> thumb_job_;
+    std::vector<ThumbDone> thumb_done_;
+    std::uint64_t thumb_gen_ = 0;
+    bool thumb_quit_ = false;
+    Glib::Dispatcher thumb_dispatch_;
 };

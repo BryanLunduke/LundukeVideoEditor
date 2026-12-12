@@ -4,11 +4,13 @@
 
 extern "C" {
 #include <libavutil/display.h>
+#include <libavutil/imgutils.h>
 }
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace lve {
@@ -64,6 +66,49 @@ VideoSource::VideoSource(const std::string &path, int threads) {
     dec_ = open_decoder(fmt_->streams[stream_], threads);
     pkt_ = av_packet_alloc();
     rotation_ = stream_rotation(fmt_->streams[stream_]);
+    const AVRational fr = frame_rate();
+    if (fr.num > 0 && fr.den > 0)
+        frame_dur_ = std::max<Micros>(1000, av_rescale(kSecond, fr.den, fr.num));
+}
+
+void VideoSource::set_frame_cache_bytes(std::size_t bytes) {
+    cache_budget_ = bytes;
+    while (!cache_.empty() && cache_bytes_ > cache_budget_) {
+        const AVFrame *f = cache_.front().frame.get();
+        cache_bytes_ -= std::size_t(std::max(0, av_image_get_buffer_size(AVPixelFormat(f->format), f->width, f->height, 1)));
+        cache_.pop_front();
+    }
+}
+
+void VideoSource::remember(const FramePtr &f, Micros pts) {
+    if (!cache_budget_ || !f)
+        return;
+    if (skip_until_ != INT64_MIN && pts < skip_until_) {
+        cache_.clear();  // frames around skipped ones are not back to back
+        cache_bytes_ = 0;
+        return;
+    }
+    if (!cache_.empty() && pts <= cache_.back().pts) {
+        cache_.clear();
+        cache_bytes_ = 0;
+    }
+    const std::size_t b = std::size_t(std::max(0, av_image_get_buffer_size(AVPixelFormat(f->format), f->width, f->height, 1)));
+    if (b > cache_budget_)
+        return;
+    cache_.push_back({pts, ref_frame(f.get())});
+    cache_bytes_ += b;
+    set_frame_cache_bytes(cache_budget_);  // trim the oldest
+}
+
+const AVFrame *VideoSource::cached_at(Micros t) const {
+    // The frame on screen at t is the last one with pts <= t; it is known
+    // only when the frame after it is in the cache too.
+    if (cache_.size() < 2 || t < cache_.front().pts)
+        return nullptr;
+    auto it = std::upper_bound(cache_.begin(), cache_.end(), t, [](Micros v, const Cached &c) { return v < c.pts; });
+    if (it == cache_.begin() || it == cache_.end())
+        return nullptr;
+    return std::prev(it)->frame.get();
 }
 
 VideoSource::~VideoSource() {
@@ -84,6 +129,52 @@ AVRational VideoSource::sar() const {
 
 const AVFrame *VideoSource::frame_at(Micros t) { return upright(decoded_at(t)); }
 
+void VideoSource::set_draft(bool on) {
+    dec_->skip_loop_filter = on ? AVDISCARD_ALL : AVDISCARD_DEFAULT;
+    if (on)
+        dec_->flags2 |= AV_CODEC_FLAG2_FAST;
+    else
+        dec_->flags2 &= ~AV_CODEC_FLAG2_FAST;
+}
+
+const AVFrame *VideoSource::key_frame_at(Micros t, Micros *pts) {
+    // Perf round 1 (item 1): seek to the keyframe at or before t, send only
+    // that packet and drain the decoder: one picture decoded, not a GOP.
+    seek(t, true);
+    FramePtr f = make_frame();
+    bool got = false;
+    for (int tries = 0; tries < 2000 && !got; ++tries) {
+        if (av_read_frame(fmt_, pkt_) < 0)
+            break;
+        const bool key = pkt_->stream_index == stream_ && (pkt_->flags & AV_PKT_FLAG_KEY);
+        if (key && avcodec_send_packet(dec_, pkt_) >= 0) {
+            avcodec_send_packet(dec_, nullptr);
+            got = avcodec_receive_frame(dec_, f.get()) == 0;
+        }
+        av_packet_unref(pkt_);
+        if (key)
+            break;
+    }
+    // The decoder was drained: the next frame_at() seeks afresh.
+    avcodec_flush_buffers(dec_);
+    cur_.reset();
+    next_.reset();
+    cur_pts_ = next_pts_ = INT64_MIN;
+    if (!got) {
+        // No usable keyframe (odd file): the exact frame instead.
+        const AVFrame *e = frame_at(t);
+        if (pts)
+            *pts = cur_pts_;
+        return e;
+    }
+    ++decoded_;
+    key_ = std::move(f);
+    if (pts)
+        *pts = pts_of(key_.get());
+    rotated_from_ = nullptr;  // a new picture, even at a reused address
+    return upright(key_.get());
+}
+
 const AVFrame *VideoSource::next_frame() {
     if (!cur_)
         return nullptr;
@@ -97,6 +188,7 @@ const AVFrame *VideoSource::next_frame() {
     cur_ = std::move(next_);
     cur_pts_ = next_pts_;
     next_.reset();
+    remember(cur_, cur_pts_);
     return upright(cur_.get());
 }
 
@@ -214,6 +306,19 @@ bool VideoSource::decode_next(AVFrame *out) {
             continue;
         }
         if (pkt_->stream_index == stream_) {
+            if (skip_until_ != INT64_MIN) {
+                // Item 9: a picture shown well before the target that no
+                // other picture refers to need not be decoded.
+                const AVStream *st = fmt_->streams[stream_];
+                bool early = false;
+                if (pkt_->pts != AV_NOPTS_VALUE) {
+                    Micros pp = av_rescale_q(pkt_->pts, st->time_base, AVRational{1, 1000000});
+                    if (st->start_time != AV_NOPTS_VALUE)
+                        pp -= av_rescale_q(st->start_time, st->time_base, AVRational{1, 1000000});
+                    early = pp < skip_until_;
+                }
+                dec_->skip_frame = early ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+            }
             ret = avcodec_send_packet(dec_, pkt_);
             if (ret < 0 && ret != AVERROR(EAGAIN))
                 throw AvError("decode packet", ret);
@@ -222,8 +327,15 @@ bool VideoSource::decode_next(AVFrame *out) {
     }
 }
 
-void VideoSource::seek(Micros t) {
+void VideoSource::seek(Micros t, bool backward) {
     ++seeks_;
+    cache_.clear();
+    cache_bytes_ = 0;
+    // Forward jumps skip non-reference pictures until close to t. A step
+    // backwards decodes every picture, so the cache can serve the next steps.
+    const char *noskip = std::getenv("LVE_NO_SEEK_SKIP");
+    skip_until_ = backward || (noskip && *noskip == '1') ? INT64_MIN : t - std::max<Micros>(2 * frame_dur_, 100000);
+    dec_->skip_frame = AVDISCARD_DEFAULT;
     const AVStream *st = fmt_->streams[stream_];
     std::int64_t ts = av_rescale_q(t, AVRational{1, 1000000}, st->time_base);
     if (st->start_time != AV_NOPTS_VALUE)
@@ -243,11 +355,18 @@ const AVFrame *VideoSource::decoded_at(Micros t) {
     // Already showing it.
     if (cur_ && t >= cur_pts_ && (!next_ || t < next_pts_))
         return cur_.get();
+    // Item 8: a recent frame behind the decoder.
+    if (cur_ && t < cur_pts_) {
+        if (const AVFrame *f = cached_at(t)) {
+            ++cache_hits_;
+            return f;
+        }
+    }
     // Far away, or backwards: seek. Close ahead: decode forward, which is
     // much cheaper than a seek on long-GOP files.
     const Micros ahead_limit = 2 * kSecond;
     if (!cur_ || t < cur_pts_ || t > cur_pts_ + ahead_limit)
-        seek(t);
+        seek(t, cur_ && t < cur_pts_ && t >= cur_pts_ - 10 * kSecond);
 
     for (;;) {
         if (!next_) {
@@ -262,8 +381,13 @@ const AVFrame *VideoSource::decoded_at(Micros t) {
         cur_ = std::move(next_);
         cur_pts_ = next_pts_;
         next_.reset();
+        remember(cur_, cur_pts_);
         if (cur_pts_ > t)
             break;  // the first frame after a seek is already past t
+    }
+    if (skip_until_ != INT64_MIN && (!cur_ || cur_pts_ >= skip_until_)) {
+        skip_until_ = INT64_MIN;
+        dec_->skip_frame = AVDISCARD_DEFAULT;
     }
     return cur_.get();
 }

@@ -10,6 +10,7 @@
 using namespace lve;
 
 SourceMonitor::SourceMonitor() : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 4) {
+    render_dispatch_.connect(sigc::mem_fun(*this, &SourceMonitor::frame_ready));
     get_style_context()->add_class("lve-panel");
     get_style_context()->add_class("lve-source");
     set_border_width(6);
@@ -111,6 +112,13 @@ SourceMonitor::SourceMonitor() : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 4) {
 }
 
 SourceMonitor::~SourceMonitor() {
+    {
+        std::lock_guard<std::mutex> lock(request_mutex_);
+        render_quit_ = true;
+    }
+    render_cv_.notify_all();
+    if (render_thread_.joinable())
+        render_thread_.join();
     play_.disconnect();
     sound_.stop();
 }
@@ -125,13 +133,22 @@ Micros SourceMonitor::frame_len() const { return Micros(std::llround(kSecond / s
 
 void SourceMonitor::open(const MediaItem &m, double project_fps, Micros in, Micros out, Micros pos) {
     pause();
-    comp_.reset();
+    {
+        std::lock_guard<std::mutex> rlock(render_mutex_);
+        comp_.reset();
+    }
     media_ = m;
     fps_ = m.fps > 1 ? m.fps : project_fps;
     in_ = in;
     out_ = out;
     // A one-clip project at a small size, so the compositor gives the same
     // picture (colour, rotation, interpretation) as the timeline.
+    std::unique_lock<std::mutex> rlock(render_mutex_);
+    {
+        std::lock_guard<std::mutex> lock(request_mutex_);
+        ++render_gen_;
+    }
+    frame_.reset();
     proj_ = Project{};
     const int sw = m.width > 0 ? m.width : 1280, sh = m.height > 0 ? m.height : 720;
     const double k = std::min(1.0, 640.0 / std::max(sw, sh));
@@ -155,6 +172,7 @@ void SourceMonitor::open(const MediaItem &m, double project_fps, Micros in, Micr
     } catch (const std::exception &) {
         comp_.reset();
     }
+    rlock.unlock();
     title_.set_text(m.name);
     set_tooltip_text(m.path);
     show();
@@ -163,7 +181,12 @@ void SourceMonitor::open(const MediaItem &m, double project_fps, Micros in, Micr
 
 void SourceMonitor::close() {
     pause();
-    comp_.reset();
+    {
+        std::lock_guard<std::mutex> rlock(render_mutex_);
+        std::lock_guard<std::mutex> lock(request_mutex_);
+        ++render_gen_;
+        comp_.reset();
+    }
     frame_.reset();
     media_ = MediaItem{};
     hide();
@@ -171,19 +194,90 @@ void SourceMonitor::close() {
 }
 
 void SourceMonitor::render() {
-    frame_.reset();
-    if (comp_ && media_.type != MediaType::Audio) {
-        FramePtr f = comp_->render(std::min(pos_, std::max<Micros>(0, length() - 1)));
-        if (f && f->width > 0) {
-            frame_ = Gdk::Pixbuf::create(Gdk::COLORSPACE_RGB, true, 8, f->width, f->height);
-            for (int y = 0; y < f->height; ++y)
-                std::memcpy(frame_->get_pixels() + std::ptrdiff_t(y) * frame_->get_rowstride(),
-                            f->data[0] + std::ptrdiff_t(y) * f->linesize[0], std::size_t(f->width) * 4);
+    // The picture comes from the worker (item 11); the last one stays up
+    // until then.
+    if (media_.type == MediaType::Audio)
+        frame_.reset();
+    else if (comp_) {
+        {
+            std::lock_guard<std::mutex> lock(request_mutex_);
+            render_wanted_ = true;
+            render_at_ = std::min(pos_, std::max<Micros>(0, length() - 1));
         }
+        if (!render_thread_.joinable())
+            render_thread_ = std::thread([this] { render_worker(); });
+        render_cv_.notify_all();
     }
     view_.queue_draw();
     bar_.queue_draw();
     update_labels();
+}
+
+void SourceMonitor::render_worker() {
+    for (;;) {
+        Micros at;
+        std::uint64_t gen;
+        {
+            std::unique_lock<std::mutex> lock(request_mutex_);
+            render_cv_.wait(lock, [&] { return render_quit_ || render_wanted_; });
+            if (render_quit_)
+                return;
+            render_wanted_ = false;
+            at = render_at_;
+            gen = render_gen_;
+        }
+        std::vector<std::uint8_t> rgba;
+        int w = 0, hgt = 0;
+        {
+            std::lock_guard<std::mutex> lock(render_mutex_);
+            if (!comp_)
+                continue;
+            try {
+                FramePtr f = comp_->render(at);
+                if (f && f->width > 0) {
+                    w = f->width;
+                    hgt = f->height;
+                    rgba.resize(std::size_t(w) * hgt * 4);
+                    for (int y = 0; y < hgt; ++y)
+                        std::memcpy(rgba.data() + std::size_t(y) * w * 4, f->data[0] + std::ptrdiff_t(y) * f->linesize[0],
+                                    std::size_t(w) * 4);
+                }
+            } catch (const std::exception &) {
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(request_mutex_);
+            done_rgba_ = std::move(rgba);
+            done_w_ = w;
+            done_h_ = hgt;
+            done_gen_ = gen;
+            done_ = true;
+        }
+        render_dispatch_.emit();
+    }
+}
+
+void SourceMonitor::frame_ready() {
+    std::vector<std::uint8_t> rgba;
+    int w, hgt;
+    {
+        std::lock_guard<std::mutex> lock(request_mutex_);
+        if (!done_ || done_gen_ != render_gen_)
+            return;  // for media closed since
+        done_ = false;
+        rgba.swap(done_rgba_);
+        w = done_w_;
+        hgt = done_h_;
+    }
+    if (w <= 0) {
+        frame_.reset();
+    } else {
+        frame_ = Gdk::Pixbuf::create(Gdk::COLORSPACE_RGB, true, 8, w, hgt);
+        for (int y = 0; y < hgt; ++y)
+            std::memcpy(frame_->get_pixels() + std::ptrdiff_t(y) * frame_->get_rowstride(),
+                        rgba.data() + std::size_t(y) * w * 4, std::size_t(w) * 4);
+    }
+    view_.queue_draw();
 }
 
 void SourceMonitor::update_labels() {

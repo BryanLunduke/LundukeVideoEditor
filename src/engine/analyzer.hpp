@@ -103,6 +103,9 @@ private:
     };
     void run();
     void work(const MediaItem &item);
+    void run_peaks();
+    bool make_peaks(const MediaItem &item);
+    bool key_thumbs(const MediaItem &item, const std::string &tbase, const std::function<bool()> &stopping);
     bool load_cached(const MediaItem &item, Result &r) const;
     void notify(const std::string &path);
 
@@ -114,6 +117,8 @@ private:
 
     std::deque<MediaItem> queue_;
     std::deque<ConformJob> conform_queue_;
+    std::deque<MediaItem> peaks_queue_;  // item 1: the waveform lane
+    int peaks_busy_ = 0;
     std::set<std::string> conform_known_;  // conform proxy files queued, made or failed
     std::atomic<bool> quitting_{false};
     std::set<std::string> known_;

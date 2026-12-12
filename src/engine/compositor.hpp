@@ -46,11 +46,18 @@ struct CompositorOptions {
     // Fix 6: proxy for a conformed clip (Analyzer::conform_proxy_for), "" for none.
     std::function<std::string(const std::string &, const ConformPlan &)> conform_proxy_for;
     int decoder_threads = 0;  // 0 = FFmpeg picks
+    // Perf round 1 (item 8): recent decoded frames kept per video source,
+    // for stepping and scrubbing backwards. 0 for export (it only goes forward).
+    int frame_cache_mb = 48;
     // Decoders for clips more than this far from the frame being rendered
     // are closed, and their memory returned. Reopening costs a seek.
     Micros keep_window = 3 * kSecond;
     bool effects = true;  // false: the "before" side of Before / After
     bool fast_scaling = false;  // bilinear instead of bicubic (preview)
+    // Perf round 1 (item 12): decode originals as drafts (no deblocking,
+    // fast decoder paths), for Half and Quarter preview. Never in export.
+    // LVE_DRAFT_DECODE=0 turns it off.
+    bool draft_decode = false;
     // Working space precision: 8 or 10 bits, chroma 420, 422 or 444 (FW4).
     // Every layer is converted to BT.709 limited range in this format
     // before compositing (FW1).
@@ -93,6 +100,12 @@ public:
     int height() const { return ch_; }
     const RenderTimes &last_times() const { return times_; }
     int graphs_built() const { return graphs_built_; }
+    // Perf round 1 (item 4): graphs kept across an edit (commands instead of a rebuild).
+    int graphs_retargeted() const { return graphs_retargeted_; }
+    // Perf round 1 (item 10): show the keyframe at or before each clip's
+    // time instead of decoding up to the exact frame (a fast first picture
+    // while the playhead is dragged; the exact frame follows).
+    void set_keyframe_scrub(bool on) { keyframe_scrub_ = on; }
     std::size_t open_decoders() const { return sources_.size(); }
     // While playing forward: open the next clip that starts within `ahead`
     // of t on a helper thread, so its cut doesn't stall (P4). Cheap to call
@@ -133,6 +146,12 @@ private:
         // from the unzoomed placement base_*; sent_w/h is its size now.
         double built_zoom = 1.0;
         bool zoom_live = false;
+        // Item 6: stills converted to the working format outside the graph.
+        bool preconv = false;
+        std::shared_ptr<AVFilterGraph> conv_graph;
+        int conv_w = 0, conv_h = 0;
+        std::int64_t conv_pts = 0;
+        FramePtr conv, conv_src;
         std::string scaler;
         int base_x = 0, base_y = 0, base_w = 0, base_h = 0;
         int sent_w = 0, sent_h = 0;
@@ -144,11 +163,16 @@ private:
         std::int64_t pts = 0;
         std::string key;
         std::string text;
+        std::uint64_t rev = 0;           // project revision it was made for
+        std::vector<std::string> names;  // parsed filter instances, in order
         ~Graph() { avfilter_graph_free(&graph); }
     };
 
     Graph *graph_for(const std::vector<Layer> &layers);
-    std::unique_ptr<Graph> build(const std::vector<Layer> &layers, const std::string &key);
+    std::unique_ptr<Graph> build(const std::vector<Layer> &layers, const std::string &key, Graph *reuse = nullptr);
+    bool retarget(Graph &g, const std::string &desc);
+    const AVFrame *preconvert(LayerInput &in, const AVFrame *f);
+    static int filter_threads();
     FrameSource &source(const Clip &clip);
     // The colour tags a layer is converted from (file tags, guesses).
     ColourTags layer_colour(const Clip &clip, FrameSource &src) const;
@@ -191,6 +215,8 @@ private:
         std::function<std::string(const std::string &)> proxy_for;
         std::function<std::string(const std::string &, const ConformPlan &)> conform_proxy_for;
         int threads = 0;
+        std::size_t cache_bytes = 0;
+        bool draft = false;
     };
     struct Opened {
         std::unique_ptr<FrameSource> src;
@@ -229,6 +255,8 @@ private:
     SwsContext *conform_sws_ = nullptr;
     RenderTimes times_;
     int graphs_built_ = 0;
+    int graphs_retargeted_ = 0;
+    bool keyframe_scrub_ = false;
     Micros now_ = 0;  // the time being rendered (zoom keyframes)
     // Captions draw as a view of their clip in the track's style (see
     // caption_view); clip_of finds the view, or the clip itself.

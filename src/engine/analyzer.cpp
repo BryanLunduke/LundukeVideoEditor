@@ -10,6 +10,7 @@
 #include <cairo.h>
 #include <glib.h>
 #include <glib/gstdio.h>
+#include <sched.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -53,9 +54,15 @@ int sws_matrix(AVColorSpace m) {
     }
 }
 
-void blit(cairo_surface_t *s, int x0, const AVFrame *f, int w, int h, const ColourTags *tags = nullptr) {
-    SwsContext *sws = sws_getContext(f->width, f->height, AVPixelFormat(f->format), w, h, AV_PIX_FMT_BGRA, SWS_AREA,
-                                     nullptr, nullptr, nullptr);
+// Perf round 1 (item 13): *cache keeps the scaler between cells of a strip
+// (sws_getCachedContext) instead of a new context per thumbnail.
+void blit(cairo_surface_t *s, int x0, const AVFrame *f, int w, int h, const ColourTags *tags = nullptr,
+          SwsContext **cache = nullptr) {
+    SwsContext *local = nullptr;
+    SwsContext **ctx = cache ? cache : &local;
+    *ctx = sws_getCachedContext(*ctx, f->width, f->height, AVPixelFormat(f->format), w, h, AV_PIX_FMT_BGRA, SWS_AREA,
+                                nullptr, nullptr, nullptr);
+    SwsContext *sws = *ctx;
     if (!sws)
         return;
     if (tags) {
@@ -69,12 +76,23 @@ void blit(cairo_surface_t *s, int x0, const AVFrame *f, int w, int h, const Colo
     uint8_t *dst[4] = {data + 4 * x0, nullptr, nullptr, nullptr};
     int dst_ls[4] = {stride, 0, 0, 0};
     sws_scale(sws, f->data, f->linesize, 0, f->height, dst, dst_ls);
-    sws_freeContext(sws);
+    if (!cache)
+        sws_freeContext(local);
     // Thumbnails are opaque.
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x)
             data[std::ptrdiff_t(y) * stride + 4 * (x0 + x) + 3] = 255;
     cairo_surface_mark_dirty(s);
+}
+
+// Perf round 1 (item 13): analyzer threads run at nice 19 under
+// SCHED_BATCH (never preempting the GUI, preview or export threads, yet not
+// starved like SCHED_IDLE would be while an export keeps every core busy).
+void lower_priority() {
+    sched_param sp{};
+    sp.sched_priority = 0;
+    sched_setscheduler(pid_t(syscall(SYS_gettid)), SCHED_BATCH, &sp);
+    setpriority(PRIO_PROCESS, id_t(syscall(SYS_gettid)), 19);
 }
 
 }  // namespace
@@ -153,6 +171,9 @@ Analyzer::Analyzer() {
         n = std::min(8, std::atoi(env));
     for (int i = 0; i < n; ++i)
         threads_.emplace_back([this] { run(); });
+    // Perf round 1 (item 1): waveform peaks have a lane of their own, so a
+    // file's waveform never waits behind other files' thumbnails and proxies.
+    threads_.emplace_back([this] { run_peaks(); });
 }
 
 void Analyzer::set_paused(bool on) {
@@ -170,6 +191,8 @@ void Analyzer::prioritize(const std::set<std::string> &paths) {
     std::lock_guard<std::mutex> lock(mutex_);
     priority_ = paths;
     std::stable_partition(queue_.begin(), queue_.end(),
+                          [&](const MediaItem &m) { return priority_.count(m.path) != 0; });
+    std::stable_partition(peaks_queue_.begin(), peaks_queue_.end(),
                           [&](const MediaItem &m) { return priority_.count(m.path) != 0; });
 }
 
@@ -210,6 +233,7 @@ Analyzer::~Analyzer() {
         quitting_ = true;
         queue_.clear();
         conform_queue_.clear();
+        peaks_queue_.clear();
     }
     cv_.notify_all();
     for (auto &t : threads_)
@@ -243,6 +267,8 @@ void Analyzer::add(const MediaItem &item) {
         items_[item.path] = item;
         results_[item.path] = r;
         if (!cached) {
+            if (item.has_audio && item.type != MediaType::Image && !r.peaks)
+                (priority_.count(item.path) ? peaks_queue_.push_front(item) : peaks_queue_.push_back(item));
             if (priority_.count(item.path))
                 queue_.push_front(item);
             else
@@ -342,6 +368,8 @@ AnalyzerStatus Analyzer::status() const {
     std::lock_guard<std::mutex> lock(mutex_);
     AnalyzerStatus s;
     s.queued = int(queue_.size()) + busy_;
+    if (s.current.empty() && peaks_busy_)
+        s.current = "waveforms";
     s.current = current_;
     s.progress = progress_;
     for (const auto &kv : results_) {
@@ -356,12 +384,14 @@ AnalyzerStatus Analyzer::status() const {
 bool Analyzer::wait_idle(int timeout_ms) {
     std::unique_lock<std::mutex> lock(mutex_);
     return idle_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
-                             [&] { return queue_.empty() && conform_queue_.empty() && busy_ == 0; });
+                             [&] {
+        return queue_.empty() && conform_queue_.empty() && busy_ == 0 && peaks_queue_.empty() && peaks_busy_ == 0;
+    });
 }
 
 void Analyzer::run() {
     // Lower priority than the GUI, the preview and export.
-    setpriority(PRIO_PROCESS, pid_t(syscall(SYS_gettid)), 10);
+    lower_priority();
     for (;;) {
         MediaItem item;
         ConformJob job;
@@ -411,7 +441,7 @@ void Analyzer::run() {
                 if (busy_ == 0)
                     current_.clear();
                 if (queue_.empty() && conform_queue_.empty() && busy_ == 0)
-                    idle_cv_.notify_all();
+                    idle_cv_.notify_all();  // wait_idle() also checks the peaks lane
             }
             notify(job.path);
             continue;
@@ -428,10 +458,75 @@ void Analyzer::run() {
             if (busy_ == 0)
                 current_.clear();
             if (queue_.empty() && conform_queue_.empty() && busy_ == 0)
-                idle_cv_.notify_all();
+                idle_cv_.notify_all();  // wait_idle() also checks the peaks lane
         }
         notify(item.path);
     }
+}
+
+void Analyzer::run_peaks() {
+    lower_priority();
+    for (;;) {
+        MediaItem m;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            cv_.wait(lock, [&] { return quit_ || (!peaks_queue_.empty() && !paused_); });
+            if (quit_)
+                return;
+            m = peaks_queue_.front();
+            peaks_queue_.pop_front();
+            ++peaks_busy_;
+        }
+        bool made = false;
+        try {
+            made = make_peaks(m);
+        } catch (const std::exception &e) {
+            std::fprintf(stderr, "lunduke-video-editor: waveform of %s: %s\n", m.path.c_str(), e.what());
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            --peaks_busy_;
+            if (queue_.empty() && conform_queue_.empty() && busy_ == 0 && peaks_queue_.empty() && peaks_busy_ == 0)
+                idle_cv_.notify_all();
+        }
+        if (made)
+            notify(m.path);
+    }
+}
+
+// Waveform peaks: one byte (0..255) per 10 ms, the louder channel.
+bool Analyzer::make_peaks(const MediaItem &m) {
+    const std::string key = key_for(m.path);
+    auto stopping = [this] {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return quit_;
+    };
+    {
+        AudioSource src(m.path);
+        const std::int64_t buckets = m.duration * kPeaksPerSecond / kSecond + 1;
+        auto peaks = std::make_shared<std::vector<std::uint8_t>>();
+        peaks->reserve(std::size_t(buckets));
+        const int per = AudioSource::kRate / kPeaksPerSecond;
+        std::vector<float> buf(std::size_t(per) * 2 * 100);
+        for (std::int64_t b = 0; b < buckets; b += 100) {
+            if (paused_)
+                wait_unpaused();
+            if (stopping())
+                return false;
+            const int n = int(std::min<std::int64_t>(100, buckets - b));
+            src.read(b * kSecond / kPeaksPerSecond, per * n, buf.data());
+            for (int i = 0; i < n; ++i) {
+                float peak = 0;
+                for (int k = 0; k < per * 2; ++k)
+                    peak = std::max(peak, std::fabs(buf[std::size_t(i * per * 2 + k)]));
+                peaks->push_back(std::uint8_t(std::lround(std::min(1.0f, peak) * 255)));
+            }
+        }
+        write_file(cache_dir("peaks") + "/" + key + ".peaks", peaks->data(), peaks->size());
+        std::lock_guard<std::mutex> lock(mutex_);
+        results_[m.path].peaks = peaks;
+    }
+    return true;
 }
 
 void Analyzer::work(const MediaItem &m) {
@@ -442,36 +537,6 @@ void Analyzer::work(const MediaItem &m) {
         std::lock_guard<std::mutex> lock(mutex_);
         return quit_;
     };
-
-    // Waveform peaks: one byte (0..255) per 10 ms, the louder channel.
-    if (m.has_audio && m.type != MediaType::Image && !r.peaks) {
-        AudioSource src(m.path);
-        const std::int64_t buckets = m.duration * kPeaksPerSecond / kSecond + 1;
-        auto peaks = std::make_shared<std::vector<std::uint8_t>>();
-        peaks->reserve(std::size_t(buckets));
-        const int per = AudioSource::kRate / kPeaksPerSecond;
-        std::vector<float> buf(std::size_t(per) * 2 * 100);
-        for (std::int64_t b = 0; b < buckets; b += 100) {
-            if (stopping())
-                return;
-            const int n = int(std::min<std::int64_t>(100, buckets - b));
-            src.read(b * kSecond / kPeaksPerSecond, per * n, buf.data());
-            for (int i = 0; i < n; ++i) {
-                float peak = 0;
-                for (int k = 0; k < per * 2; ++k)
-                    peak = std::max(peak, std::fabs(buf[std::size_t(i * per * 2 + k)]));
-                peaks->push_back(std::uint8_t(std::lround(std::min(1.0f, peak) * 255)));
-            }
-            progress_ = m.has_video ? 0.1 * double(b) / buckets : double(b) / buckets;
-        }
-        write_file(cache_dir("peaks") + "/" + key + ".peaks", peaks->data(), peaks->size());
-        r.peaks = peaks;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            results_[m.path].peaks = peaks;
-        }
-        notify(m.path);
-    }
 
     const std::string tbase = cache_dir("thumbs") + "/" + key;
     if (m.type == MediaType::Image && r.thumbs.count == 0) {
@@ -503,6 +568,19 @@ void Analyzer::work(const MediaItem &m) {
     if (!make_proxy && !make_thumbs)
         return;
 
+    // Perf round 1 (item 1): the thumbnail strip comes first, from keyframes
+    // only (one picture decoded per thumbnail, LVE_EXACT_THUMBS=1 for the
+    // old exact frames), and is shown before any proxy is made.
+    const char *exact_env = std::getenv("LVE_EXACT_THUMBS");
+    const bool exact = exact_env && *exact_env == '1';
+    if (make_thumbs && !exact) {
+        if (!key_thumbs(m, tbase, stopping))
+            return;
+        notify(m.path);
+        if (!make_proxy)
+            return;
+    }
+
     VideoSource src(m.path, 2);
     const int sw = src.width(), sh = src.height();
     const Micros dur = m.duration > 0 ? m.duration : src.duration();
@@ -510,7 +588,7 @@ void Analyzer::work(const MediaItem &m) {
     const Micros interval = std::max<Micros>(kSecond, dur / 120);
     const int count = int(std::max<Micros>(1, (dur + interval - 1) / interval));
     const int tw = 128, th = std::clamp(even(128.0 * sh / std::max(1, sw)), 16, 128);
-    cairo_surface_t *strip = make_thumbs ? cairo_image_surface_create(CAIRO_FORMAT_ARGB32, tw * count, th) : nullptr;
+    cairo_surface_t *strip = make_thumbs && exact ? cairo_image_surface_create(CAIRO_FORMAT_ARGB32, tw * count, th) : nullptr;
 
     std::unique_ptr<Writer> writer;
     SwsContext *sws = nullptr;
@@ -540,6 +618,7 @@ void Analyzer::work(const MediaItem &m) {
     }
     int next_thumb = 0;
     bool ok = true;
+    SwsContext *thumb_sws = nullptr;
     const Micros step = make_proxy ? Micros(kSecond / fps) : interval;
     for (std::int64_t k = 0;; ++k) {
         const Micros t = make_proxy ? av_rescale(k, kSecond * fr.den, fr.num) : k * step;
@@ -570,12 +649,13 @@ void Analyzer::work(const MediaItem &m) {
             writer->video(pf.get());
         }
         while (strip && next_thumb < count && Micros(next_thumb) * interval <= t) {
-            blit(strip, next_thumb * tw, f, tw, th, &tags);
+            blit(strip, next_thumb * tw, f, tw, th, &tags, &thumb_sws);
             ++next_thumb;
         }
         progress_ = 0.1 + 0.9 * double(t) / double(dur);
     }
     sws_freeContext(sws);
+    sws_freeContext(thumb_sws);
     if (writer) {
         try {
             writer->finish();
@@ -605,6 +685,63 @@ void Analyzer::work(const MediaItem &m) {
         }
         cairo_surface_destroy(strip);
     }
+}
+
+// Perf round 1 (item 1): one thumbnail per interval from the keyframe at or
+// before each cell's time; cells that share a keyframe are copied.
+bool Analyzer::key_thumbs(const MediaItem &m, const std::string &tbase, const std::function<bool()> &stopping) {
+    VideoSource src(m.path, 1);
+    const int sw = src.width(), sh = src.height();
+    const Micros dur = m.duration > 0 ? m.duration : src.duration();
+    const Micros interval = std::max<Micros>(kSecond, dur / 120);
+    const int count = int(std::max<Micros>(1, (dur + interval - 1) / interval));
+    const int tw = 128, th = std::clamp(even(128.0 * sh / std::max(1, sw)), 16, 128);
+    const ColourTags tags = resolve_colour(src.colour(), sw, sh, src.pix_fmt());
+    cairo_surface_t *strip = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, tw * count, th);
+    SwsContext *sws = nullptr;
+    Micros last_key = INT64_MIN;
+    int made = 0;
+    bool ok = true;
+    for (int i = 0; i < count; ++i) {
+        if (paused_)
+            wait_unpaused();
+        if (stopping()) {
+            ok = false;
+            break;
+        }
+        const Micros t = Micros(i) * interval;
+        Micros kp = INT64_MIN;
+        const AVFrame *f = src.key_frame_at(t, &kp);
+        if (!f)
+            break;
+        if (i > 0 && kp == last_key) {
+            // Same keyframe as the cell before: copy that cell.
+            cairo_surface_flush(strip);
+            unsigned char *d = cairo_image_surface_get_data(strip);
+            const int stride = cairo_image_surface_get_stride(strip);
+            for (int y = 0; y < th; ++y)
+                std::memcpy(d + std::ptrdiff_t(y) * stride + 4 * i * tw, d + std::ptrdiff_t(y) * stride + 4 * (i - 1) * tw,
+                            std::size_t(4 * tw));
+            cairo_surface_mark_dirty(strip);
+        } else {
+            blit(strip, i * tw, f, tw, th, &tags, &sws);
+        }
+        last_key = kp;
+        made = i + 1;
+        progress_ = 0.1 + 0.9 * double(i + 1) / count;
+    }
+    sws_freeContext(sws);
+    if (ok && made > 0) {
+        const std::string tmp = tbase + ".part.png";
+        if (cairo_surface_write_to_png(strip, tmp.c_str()) == CAIRO_STATUS_SUCCESS &&
+            g_rename(tmp.c_str(), (tbase + ".png").c_str()) == 0) {
+            std::ofstream(tbase + ".txt") << made << " " << tw << " " << th << " " << (long long)interval << "\n";
+            std::lock_guard<std::mutex> lock(mutex_);
+            results_[m.path].thumbs = ThumbStrip{tbase + ".png", made, tw, th, interval};
+        }
+    }
+    cairo_surface_destroy(strip);
+    return ok;
 }
 
 }  // namespace lve

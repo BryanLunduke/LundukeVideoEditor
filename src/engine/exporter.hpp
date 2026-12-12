@@ -41,6 +41,11 @@ struct ExportSettings {
     double true_peak = -1.0;
     Micros start = 0;
     Micros end = -1;  // -1 = project end
+    // Perf round 1 (item 3): render workers (each with its own compositor)
+    // feeding the encoder in order. 0 = automatic (one render thread beside
+    // the encoder, two when frames are slow to render), 1 = the single loop
+    // of earlier versions, 2..8 = that many workers.
+    int render_threads = 0;
     // Called after each frame (or audio block) with 0..1; return false to cancel.
     std::function<bool(double)> progress;
 };
@@ -78,10 +83,15 @@ struct ExportResult {
     double wall_seconds = 0;
     double realtime_factor = 0;  // seconds_of_video / wall_seconds
     int graphs_built = 0;
+    std::string video_codec;  // the encoder used (item 15: after any fallback)
     int width = 0, height = 0;
     // PW4: the mix as measured before (when normalising) and as written.
     Loudness loudness_before, loudness_after;
 };
+
+// How many render workers export_project() will use for this many frames
+// (-1: automatic, decided by timing a few frames).
+int export_render_threads(const ExportSettings &s, std::int64_t frames);
 
 // Never throws; failures are in the result.
 ExportResult export_project(const Project &project, const ExportSettings &settings);
