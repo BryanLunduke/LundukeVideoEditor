@@ -57,6 +57,12 @@ public:
     Micros duration() const;
     int seeks() const { return seeks_; }
     int decoded() const { return decoded_; }
+    // Perf round 1 (item 8): frames served from the recent-frame cache.
+    int cache_hits() const { return cache_hits_; }
+    // Keep up to this many bytes of recently decoded frames, so stepping
+    // and scrubbing backwards is served from memory instead of a seek and a
+    // decode from the keyframe. 0 (the default) keeps none (export, proxies).
+    void set_frame_cache_bytes(std::size_t bytes);
     // Sequential reading (FW11 conform): the frame after the one last
     // returned, or null at the end; pts() is the source time of the frame
     // last returned by frame_at() or next_frame().
@@ -66,8 +72,10 @@ public:
 private:
     bool decode_next(AVFrame *out);
     Micros pts_of(const AVFrame *f) const;
-    void seek(Micros t);
+    void seek(Micros t, bool backward = false);
     const AVFrame *decoded_at(Micros t);
+    void remember(const FramePtr &f, Micros pts);
+    const AVFrame *cached_at(Micros t) const;
     const AVFrame *upright(const AVFrame *f);
     bool quarter_turn() const { return rotation_ == 90 || rotation_ == 270; }
 
@@ -90,6 +98,19 @@ private:
     Micros next_pts_ = INT64_MIN;
     int seeks_ = 0;
     int decoded_ = 0;
+    // Item 8: recently decoded frames, oldest first, each the frame after
+    // the one before it (cleared on a seek).
+    struct Cached {
+        Micros pts;
+        FramePtr frame;
+    };
+    std::deque<Cached> cache_;
+    std::size_t cache_bytes_ = 0, cache_budget_ = 0;
+    int cache_hits_ = 0;
+    // Item 9: after a forward seek, packets shown before this time are
+    // decoded with skip_frame = AVDISCARD_NONREF (nothing needs them).
+    Micros skip_until_ = INT64_MIN;
+    Micros frame_dur_ = 33333;
 };
 
 // Stereo float samples at 48 kHz by sample number (a file, or a nested

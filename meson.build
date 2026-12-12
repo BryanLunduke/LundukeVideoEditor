@@ -455,6 +455,15 @@ test_conform_flow = executable(
 )
 test('conform_flow', test_conform_flow, timeout: 300)
 
+# Perf round 1 (items 8, 9): recent-frame cache and seek preroll skipping.
+test_frame_cache = executable(
+  'test_frame_cache',
+  files('tests/test_frame_cache.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('frame_cache', test_frame_cache, timeout: 120)
+
 # FW7: roll, slip and slide.
 test_trim_edits = executable(
   'test_trim_edits',

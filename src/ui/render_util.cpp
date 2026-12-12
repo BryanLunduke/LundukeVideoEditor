@@ -23,6 +23,7 @@ Glib::RefPtr<Gdk::Pixbuf> frame_pixbuf(const Project &p, Micros t, int width, bo
         o.out_format = AV_PIX_FMT_RGBA;
         o.effects = effects;
         o.fast_scaling = true;
+        o.frame_cache_mb = 0;  // one frame, then gone
         Compositor c(p, o);
         FramePtr f = c.render(t);
         if (!f || f->width <= 0)

@@ -46,6 +46,9 @@ struct CompositorOptions {
     // Fix 6: proxy for a conformed clip (Analyzer::conform_proxy_for), "" for none.
     std::function<std::string(const std::string &, const ConformPlan &)> conform_proxy_for;
     int decoder_threads = 0;  // 0 = FFmpeg picks
+    // Perf round 1 (item 8): recent decoded frames kept per video source,
+    // for stepping and scrubbing backwards. 0 for export (it only goes forward).
+    int frame_cache_mb = 48;
     // Decoders for clips more than this far from the frame being rendered
     // are closed, and their memory returned. Reopening costs a seek.
     Micros keep_window = 3 * kSecond;
@@ -191,6 +194,7 @@ private:
         std::function<std::string(const std::string &)> proxy_for;
         std::function<std::string(const std::string &, const ConformPlan &)> conform_proxy_for;
         int threads = 0;
+        std::size_t cache_bytes = 0;
     };
     struct Opened {
         std::unique_ptr<FrameSource> src;

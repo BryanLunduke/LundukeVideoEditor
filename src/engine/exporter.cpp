@@ -263,6 +263,7 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
             export_working_space(project, s, co.depth, co.chroma);
             co.output_lut = !s.lut.empty() ? s.lut : s.lut_from_project ? project.output_lut : std::string();
             co.keep_window = kSecond / 2;  // export only goes forward
+            co.frame_cache_mb = 0;
             comp = std::make_unique<Compositor>(project, co);
             r.width = comp->width();
             r.height = comp->height();

@@ -261,6 +261,9 @@ Compositor::Opener Compositor::opener() const {
     op.proxy_for = opt_.proxy_for;
     op.conform_proxy_for = opt_.conform_proxy_for;
     op.threads = opt_.decoder_threads;
+    op.cache_bytes = std::size_t(std::max(0, opt_.frame_cache_mb)) << 20;
+    if (const char *env = std::getenv("LVE_FRAME_CACHE_MB"))
+        op.cache_bytes = std::size_t(std::max(0, std::atoi(env))) << 20;
     if (const char *env = std::getenv("LVE_DECODER_THREADS"))
         op.threads = std::atoi(env);
     return op;
@@ -297,7 +300,9 @@ Compositor::Opened Compositor::open_source(const Clip &clip, double project_fps,
         const std::string proxy = op.proxy_for ? op.proxy_for(clip.path) : std::string();
         if (proxy.empty())
             throw;
-        out.src = std::make_unique<VideoSource>(proxy, threads);
+        auto v = std::make_unique<VideoSource>(proxy, threads);
+        v->set_frame_cache_bytes(op.cache_bytes);
+        out.src = std::move(v);
         out.key = clip.path + "|offline";
         return out;
     }
@@ -346,6 +351,8 @@ Compositor::Opened Compositor::open_source(const Clip &clip, double project_fps,
             }
         }
     }
+    if (auto *v = dynamic_cast<VideoSource *>(src.get()))
+        v->set_frame_cache_bytes(op.cache_bytes);
     out.src = std::move(src);
     out.key = plan_key(plan);
     out.has_plan = true;
