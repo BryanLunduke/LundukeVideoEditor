@@ -491,6 +491,15 @@ test_graph_commands = executable(
 )
 test('graph_commands', test_graph_commands, timeout: 120)
 
+# Perf round 1 (item 15): hardware encode preset and its x264 fallback.
+test_hw_encode = executable(
+  'test_hw_encode',
+  files('tests/test_hw_encode.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('hw_encode', test_hw_encode, timeout: 300)
+
 # FW7: roll, slip and slide.
 test_trim_edits = executable(
   'test_trim_edits',

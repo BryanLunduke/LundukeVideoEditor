@@ -28,6 +28,8 @@ namespace lve {
 const std::vector<ExportPreset> &export_presets() {
     static const std::vector<ExportPreset> list = {
         {"youtube-1080p", "YouTube 1080p", "H.264 + AAC \u00b7 MP4 \u00b7 1920\u00d71080", "mp4"},
+        // Perf round 1 (item 15).
+        {"hardware-1080p", "Fast (hardware) 1080p", "H.264 on the GPU (VA-API / NVENC, else x264) + AAC \u00b7 MP4", "mp4"},
         {"youtube-4k", "YouTube 4K", "H.264 + AAC \u00b7 MP4 \u00b7 3840\u00d72160", "mp4"},
         {"small-720p", "Small / Web 720p", "H.264 + AAC \u00b7 MP4 \u00b7 1280\u00d7720", "mp4"},
         {"open-av1", "Open formats", "AV1 + Opus \u00b7 WebM", "webm"},
@@ -67,6 +69,12 @@ ExportSettings preset_settings(const std::string &id) {
         s.crf = 32;
         s.speed = "medium";
         s.audio_bitrate = 160000;
+    } else if (id == "hardware-1080p") {
+        // The GPU's encoder when one works here; x264 at its fastest else.
+        const std::string hw = Writer::hardware_h264_encoder();
+        s.video_codec = hw.empty() ? "libx264" : hw;
+        s.speed = hw.empty() ? "superfast" : "veryfast";
+        s.crf = hw.empty() ? 21 : 23;
     } else if (id == "archive") {
         s.crf = 12;
         s.speed = "fast";
@@ -314,7 +322,21 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
         discard();
         if (seq && g_mkdir_with_parents(seq_dir.c_str(), 0755) != 0)
             throw AvError("cannot write " + seq_dir);
-        auto writer = std::make_unique<Writer>(tmp, wo);
+        std::unique_ptr<Writer> writer;
+        try {
+            writer = std::make_unique<Writer>(tmp, wo);
+        } catch (const std::exception &err) {
+            if (!Writer::is_hardware_codec(wo.video_codec))
+                throw;
+            // Item 15: the GPU encoder would not open: x264 instead.
+            std::fprintf(stderr, "lunduke-video-editor: %s did not open (%s); using libx264\n", wo.video_codec.c_str(),
+                         err.what());
+            wo.video_codec = "libx264";
+            wo.x264_preset = "superfast";
+            discard();
+            writer = std::make_unique<Writer>(tmp, wo);
+        }
+        r.video_codec = wo.video ? wo.video_codec : std::string();
         // A sequence's sound goes to its own WAV.
         std::unique_ptr<Writer> wav;
         if (seq && s.audio) {

@@ -60,6 +60,11 @@ public:
 
     // Is this encoder in the FFmpeg we run on?
     static bool encoder_available(const std::string &name);
+    // Perf round 1 (item 15): VA-API or NVENC encoders.
+    static bool is_hardware_codec(const std::string &name);
+    // The hardware H.264 encoder that works on this machine, or "".
+    static std::string hardware_h264_encoder();
+    static std::string vaapi_device();  // LVE_VAAPI_DEVICE, else /dev/dri/renderD128
 
 private:
     void open(const std::string &path, const WriterOptions &o);
@@ -72,6 +77,10 @@ private:
     AVStream *vst_ = nullptr;
     AVStream *ast_ = nullptr;
     AVPacket *pkt_ = nullptr;
+    AVBufferRef *hw_device_ = nullptr;  // VA-API
+    AVBufferRef *hw_frames_ = nullptr;
+    struct SwsContext *hw_sws_ = nullptr;
+    FramePtr nv12_;
     bool finished_ = false;
     bool header_ = false;
 };

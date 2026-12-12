@@ -4,7 +4,16 @@
 
 extern "C" {
 #include <libavutil/display.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/opt.h>
+#include <libswscale/swscale.h>
 }
+
+#include <mutex>
+#include <vector>
+
+#include <glib.h>
+#include <glib/gstdio.h>
 
 #include <cstdlib>
 #include <cstring>
@@ -40,6 +49,67 @@ AVSampleFormat pick_sample_format(const AVCodecContext *ctx, const AVCodec *code
 
 bool Writer::encoder_available(const std::string &name) { return avcodec_find_encoder_by_name(name.c_str()) != nullptr; }
 
+bool Writer::is_hardware_codec(const std::string &name) {
+    return name.find("_vaapi") != std::string::npos || name.find("_nvenc") != std::string::npos;
+}
+
+std::string Writer::vaapi_device() {
+    if (const char *env = std::getenv("LVE_VAAPI_DEVICE"); env && *env)
+        return env;
+    return "/dev/dri/renderD128";
+}
+
+// Perf round 1 (item 15): the first hardware H.264 encoder that really opens
+// here (NVENC, then VA-API), found by encoding one small frame; "" when
+// there is none. Checked once. LVE_HW_ENCODE=0 hides them, LVE_HW_ENCODER
+// names one. Untested on real GPUs: the box this was written on has none.
+std::string Writer::hardware_h264_encoder() {
+    static std::once_flag once;
+    static std::string found;
+    std::call_once(once, [] {
+        if (const char *off = std::getenv("LVE_HW_ENCODE"); off && *off == '0')
+            return;
+        std::vector<std::string> names = {"h264_nvenc", "h264_vaapi"};
+        if (const char *env = std::getenv("LVE_HW_ENCODER"); env && *env)
+            names = {env};
+        for (const auto &n : names) {
+            if (!encoder_available(n))
+                continue;
+            char tmpl[] = "/tmp/lve-hwprobe-XXXXXX";
+            if (!g_mkdtemp(tmpl))
+                return;
+            const std::string path = std::string(tmpl) + "/probe.mp4";
+            try {
+                WriterOptions o;
+                o.width = 256;
+                o.height = 144;
+                o.audio = false;
+                o.video_codec = n;
+                Writer wr(path, o);
+                FramePtr f = make_frame();
+                f->width = 256;
+                f->height = 144;
+                f->format = AV_PIX_FMT_YUV420P;
+                if (av_frame_get_buffer(f.get(), 0) >= 0) {
+                    for (int p = 0; p < 3; ++p)
+                        for (int y = 0; y < (p ? 72 : 144); ++y)
+                            std::memset(f->data[p] + y * f->linesize[p], p ? 128 : 64, p ? 128 : 256);
+                    f->pts = 0;
+                    wr.video(f.get());
+                    wr.finish();
+                    found = n;
+                }
+            } catch (const std::exception &) {
+            }
+            g_unlink(path.c_str());
+            g_rmdir(tmpl);
+            if (!found.empty())
+                return;
+        }
+    });
+    return found;
+}
+
 // A constructor that throws never runs the destructor: free what was
 // opened so far, then rethrow (review-1 B4: an export into a missing folder
 // leaked the opened encoders, x264 threads included).
@@ -54,6 +124,11 @@ Writer::Writer(const std::string &path, const WriterOptions &o) {
 
 void Writer::release() {
     avcodec_free_context(&venc_);
+    av_buffer_unref(&hw_frames_);
+    av_buffer_unref(&hw_device_);
+    sws_freeContext(hw_sws_);
+    hw_sws_ = nullptr;
+    nv12_.reset();
     avcodec_free_context(&aenc_);
     if (fmt_ && !(fmt_->oformat->flags & AVFMT_NOFILE))
         avio_closep(&fmt_->pb);
@@ -76,6 +151,24 @@ void Writer::open(const std::string &path, const WriterOptions &o) {
         venc_->width = o.width;
         venc_->height = o.height;
         venc_->pix_fmt = o.pix_fmt;
+        if (o.video_codec.find("_vaapi") != std::string::npos) {
+            // Item 15: VA-API takes NV12 surfaces; frames are converted and
+            // uploaded in video().
+            check(av_hwdevice_ctx_create(&hw_device_, AV_HWDEVICE_TYPE_VAAPI, vaapi_device().c_str(), nullptr, 0),
+                  "open the VA-API device " + vaapi_device());
+            hw_frames_ = av_hwframe_ctx_alloc(hw_device_);
+            if (!hw_frames_)
+                throw AvError("VA-API frames");
+            auto *fc = reinterpret_cast<AVHWFramesContext *>(hw_frames_->data);
+            fc->format = AV_PIX_FMT_VAAPI;
+            fc->sw_format = AV_PIX_FMT_NV12;
+            fc->width = o.width;
+            fc->height = o.height;
+            fc->initial_pool_size = 20;
+            check(av_hwframe_ctx_init(hw_frames_), "VA-API frame pool");
+            venc_->pix_fmt = AV_PIX_FMT_VAAPI;
+            venc_->hw_frames_ctx = av_buffer_ref(hw_frames_);
+        }
         venc_->time_base = av_inv_q(o.fps);
         venc_->framerate = o.fps;
         venc_->gop_size = o.gop;
@@ -93,6 +186,16 @@ void Writer::open(const std::string &path, const WriterOptions &o) {
             av_opt_set_int(venc_->priv_data, "crf", o.crf, 0);
             if (o.gop == 1)
                 av_opt_set(venc_->priv_data, "x264-params", "keyint=1", 0);
+        } else if (o.video_codec.find("_nvenc") != std::string::npos) {
+            // Item 15: constant quality near x264's CRF.
+            av_opt_set(venc_->priv_data, "preset", speed_index(o.x264_preset) == 2 ? "p6" : speed_index(o.x264_preset) == 1 ? "p5" : "p4", 0);
+            av_opt_set(venc_->priv_data, "rc", "vbr", 0);
+            av_opt_set_int(venc_->priv_data, "cq", o.crf, 0);
+            venc_->bit_rate = 0;
+        } else if (o.video_codec.find("_vaapi") != std::string::npos) {
+            av_opt_set(venc_->priv_data, "rc_mode", "CQP", 0);
+            venc_->global_quality = o.crf;
+            venc_->max_b_frames = 0;
         } else if (o.video_codec == "libx265") {
             av_opt_set(venc_->priv_data, "preset", o.x264_preset.c_str(), 0);
             av_opt_set_int(venc_->priv_data, "crf", o.crf, 0);
@@ -202,6 +305,28 @@ void Writer::video(AVFrame *frame) {
     if (!venc_)
         return;
     frame->pict_type = AV_PICTURE_TYPE_NONE;
+    if (hw_frames_) {
+        // Item 15: to NV12, then up to a VA-API surface.
+        if (!nv12_) {
+            nv12_ = make_frame();
+            nv12_->width = frame->width;
+            nv12_->height = frame->height;
+            nv12_->format = AV_PIX_FMT_NV12;
+            check(av_frame_get_buffer(nv12_.get(), 0), "NV12 frame");
+        }
+        check(av_frame_make_writable(nv12_.get()), "NV12 writable");
+        hw_sws_ = sws_getCachedContext(hw_sws_, frame->width, frame->height, AVPixelFormat(frame->format), frame->width,
+                                       frame->height, AV_PIX_FMT_NV12, SWS_POINT, nullptr, nullptr, nullptr);
+        sws_scale(hw_sws_, frame->data, frame->linesize, 0, frame->height, nv12_->data, nv12_->linesize);
+        FramePtr hw = make_frame();
+        check(av_hwframe_get_buffer(hw_frames_, hw.get(), 0), "VA-API surface");
+        check(av_hwframe_transfer_data(hw.get(), nv12_.get(), 0), "upload to VA-API");
+        hw->pts = frame->pts;
+        av_frame_copy_props(hw.get(), frame);
+        check(avcodec_send_frame(venc_, hw.get()), "send video");
+        drain(venc_, vst_);
+        return;
+    }
     check(avcodec_send_frame(venc_, frame), "send video");
     drain(venc_, vst_);
 }
