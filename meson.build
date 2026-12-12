@@ -464,6 +464,15 @@ test_frame_cache = executable(
 )
 test('frame_cache', test_frame_cache, timeout: 120)
 
+# Perf round 1 (item 1): keyframe-only thumbnails and the waveform lane.
+test_key_thumbs = executable(
+  'test_key_thumbs',
+  files('tests/test_key_thumbs.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('key_thumbs', test_key_thumbs, timeout: 120)
+
 # FW7: roll, slip and slide.
 test_trim_edits = executable(
   'test_trim_edits',

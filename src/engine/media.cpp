@@ -129,6 +129,44 @@ AVRational VideoSource::sar() const {
 
 const AVFrame *VideoSource::frame_at(Micros t) { return upright(decoded_at(t)); }
 
+const AVFrame *VideoSource::key_frame_at(Micros t, Micros *pts) {
+    // Perf round 1 (item 1): seek to the keyframe at or before t, send only
+    // that packet and drain the decoder: one picture decoded, not a GOP.
+    seek(t, true);
+    FramePtr f = make_frame();
+    bool got = false;
+    for (int tries = 0; tries < 2000 && !got; ++tries) {
+        if (av_read_frame(fmt_, pkt_) < 0)
+            break;
+        const bool key = pkt_->stream_index == stream_ && (pkt_->flags & AV_PKT_FLAG_KEY);
+        if (key && avcodec_send_packet(dec_, pkt_) >= 0) {
+            avcodec_send_packet(dec_, nullptr);
+            got = avcodec_receive_frame(dec_, f.get()) == 0;
+        }
+        av_packet_unref(pkt_);
+        if (key)
+            break;
+    }
+    // The decoder was drained: the next frame_at() seeks afresh.
+    avcodec_flush_buffers(dec_);
+    cur_.reset();
+    next_.reset();
+    cur_pts_ = next_pts_ = INT64_MIN;
+    if (!got) {
+        // No usable keyframe (odd file): the exact frame instead.
+        const AVFrame *e = frame_at(t);
+        if (pts)
+            *pts = cur_pts_;
+        return e;
+    }
+    ++decoded_;
+    key_ = std::move(f);
+    if (pts)
+        *pts = pts_of(key_.get());
+    rotated_from_ = nullptr;  // a new picture, even at a reused address
+    return upright(key_.get());
+}
+
 const AVFrame *VideoSource::next_frame() {
     if (!cur_)
         return nullptr;

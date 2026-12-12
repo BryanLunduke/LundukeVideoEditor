@@ -41,6 +41,9 @@ public:
     // Frames come upright: a camera's rotation flag (portrait phone video)
     // is applied here, so thumbnails, proxies, preview and export agree.
     const AVFrame *frame_at(Micros t) override;
+    // Perf round 1 (item 1): the keyframe at or before t, decoded alone
+    // (thumbnails). Its source time goes to *pts. Valid until the next call.
+    const AVFrame *key_frame_at(Micros t, Micros *pts = nullptr);
 
     // Upright size (width and height swap for a 90 or 270 degree turn).
     int width() const override { return quarter_turn() ? dec_->height : dec_->width; }
@@ -94,6 +97,7 @@ private:
     bool eof_ = false;
     FramePtr cur_;
     FramePtr next_;
+    FramePtr key_;
     Micros cur_pts_ = INT64_MIN;
     Micros next_pts_ = INT64_MIN;
     int seeks_ = 0;
