@@ -473,6 +473,15 @@ test_key_thumbs = executable(
 )
 test('key_thumbs', test_key_thumbs, timeout: 120)
 
+# Perf round 1 (item 3): parallel export matches the single render loop.
+test_parallel_export = executable(
+  'test_parallel_export',
+  files('tests/test_parallel_export.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('parallel_export', test_parallel_export, timeout: 600, is_parallel: false)
+
 # FW7: roll, slip and slide.
 test_trim_edits = executable(
   'test_trim_edits',

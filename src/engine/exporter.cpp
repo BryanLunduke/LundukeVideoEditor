@@ -8,9 +8,18 @@
 #include "compositor.hpp"
 
 #include <glib.h>
+
+extern "C" {
+#include <libavutil/imgutils.h>
+}
 #include <glib/gstdio.h>
 
 #include <chrono>
+#include <condition_variable>
+#include <exception>
+#include <map>
+#include <mutex>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 
@@ -199,6 +208,22 @@ std::string temp_path_for(const std::string &path) {
 
 }  // namespace
 
+// Perf round 1 (item 3): how many render workers an export uses. 1 is the
+// old single loop. LVE_EXPORT_RENDER_THREADS overrides the settings.
+int export_render_threads(const ExportSettings &s, std::int64_t frames) {
+    int n = s.render_threads;
+    if (const char *env = std::getenv("LVE_EXPORT_RENDER_THREADS"); env && std::atoi(env) > 0)
+        n = std::atoi(env);
+    if (n <= 0) {
+        // Automatic: one render thread beside the encoder, a second one when
+        // rendering is slow (export_project measures; -1 asks it to).
+        return frames < 16 ? 1 : -1;
+    }
+    if (frames < 16)
+        n = 1;
+    return std::clamp(n, 1, 8);
+}
+
 ExportResult export_project(const Project &project, const ExportSettings &s) {
     const auto t0 = std::chrono::steady_clock::now();
     ExportResult r;
@@ -254,8 +279,8 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
             throw AvError("the timeline is empty");
 
         std::unique_ptr<Compositor> comp;
+        CompositorOptions co;
         if (s.video) {
-            CompositorOptions co;
             co.scale = s.width > 0 ? double(s.width) / project.width : 1.0;
             co.out_format = export_pix_fmt(s);
             if (co.out_format == AV_PIX_FMT_NONE)
@@ -394,19 +419,142 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
             const std::int64_t first = av_rescale(start, fps_num, kSecond * std::int64_t(fps_den));
             const std::int64_t last = av_rescale(end, fps_num, kSecond * std::int64_t(fps_den));
             const std::int64_t count = std::max<std::int64_t>(1, last - first);
-            for (std::int64_t k = 0; k < count; ++k) {
-                const Micros t = start + av_rescale(k, kSecond * fps_den, fps_num);
-                FramePtr f = comp->render(t);
-                f->pts = k;
-                writer->video(f.get());
-                ++r.frames;
-                feed_audio(av_rescale(k + 1, std::int64_t(AudioMixer::kRate) * fps_den, fps_num));
-                if (!progress(double(k + 1) / count)) {
-                    r.cancelled = true;
-                    break;
+            auto time_of = [&](std::int64_t k) { return start + av_rescale(k, kSecond * fps_den, fps_num); };
+            int workers = export_render_threads(s, count);
+            const bool automatic = workers < 0;
+            if (automatic) {
+                // The encoder and the filters already use every core; a
+                // second compositor only pays when each frame takes long to
+                // render (heavy effects). Time frames 3..8 (the first ones
+                // open the files and build the graphs).
+                const std::int64_t probe = std::min<std::int64_t>(count, 9);
+                auto t0 = std::chrono::steady_clock::now();
+                for (std::int64_t k = 0; k < probe; ++k) {
+                    if (k == 3)
+                        t0 = std::chrono::steady_clock::now();
+                    comp->render(time_of(k));
                 }
+                const double ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() /
+                    double(std::max<std::int64_t>(1, probe - 3));
+                const unsigned hc = std::max(1u, std::thread::hardware_concurrency());
+                workers = ms >= 12.0 && hc >= 4 ? 2 : 1;
+                if (std::getenv("LVE_EXPORT_DEBUG"))
+                    std::fprintf(stderr, "export: %.1f ms a frame, %d render worker(s)\n", ms, workers);
             }
-            r.graphs_built = comp->graphs_built();
+            if (workers <= 1 && !automatic) {
+                for (std::int64_t k = 0; k < count; ++k) {
+                    FramePtr f = comp->render(time_of(k));
+                    f->pts = k;
+                    writer->video(f.get());
+                    ++r.frames;
+                    feed_audio(av_rescale(k + 1, std::int64_t(AudioMixer::kRate) * fps_den, fps_num));
+                    if (!progress(double(k + 1) / count)) {
+                        r.cancelled = true;
+                        break;
+                    }
+                }
+                r.graphs_built = comp->graphs_built();
+            } else {
+                // Perf round 1 (item 3): render workers, each with its own
+                // Compositor, take chunks of consecutive frames in turn; this
+                // thread puts the frames back in order and encodes them while
+                // the workers render ahead (at most window frames).
+                const int fb = std::max(1, av_image_get_buffer_size(co.out_format, comp->width(), comp->height(), 1));
+                const std::int64_t budget = std::int64_t(192) << 20;
+                const int chunk = int(std::clamp<std::int64_t>(budget / (std::int64_t(workers) * fb), 4, 48));
+                const std::int64_t window = std::int64_t(chunk) * workers;
+                std::vector<std::unique_ptr<Compositor>> comps;
+                comps.push_back(std::move(comp));
+                for (int w = 1; w < workers; ++w)
+                    comps.push_back(std::make_unique<Compositor>(project, co));
+                std::mutex mu;
+                std::condition_variable cv;
+                std::map<std::int64_t, FramePtr> ready;
+                std::int64_t next_write = 0, next_chunk = 0;
+                bool stop = false;
+                std::exception_ptr failure;
+                std::vector<std::thread> pool;
+                for (int w = 0; w < workers; ++w) {
+                    pool.emplace_back([&, w] {
+                        Compositor &c = *comps[std::size_t(w)];
+                        try {
+                            for (;;) {
+                                std::int64_t from;
+                                {
+                                    std::lock_guard<std::mutex> lock(mu);
+                                    if (stop)
+                                        return;
+                                    from = next_chunk++ * chunk;
+                                }
+                                if (from >= count)
+                                    return;
+                                const std::int64_t to = std::min<std::int64_t>(count, from + chunk);
+                                for (std::int64_t k = from; k < to; ++k) {
+                                    {
+                                        std::unique_lock<std::mutex> lock(mu);
+                                        cv.wait(lock, [&] { return stop || k < next_write + window; });
+                                        if (stop)
+                                            return;
+                                    }
+                                    FramePtr f = c.render(time_of(k));
+                                    f->pts = k;
+                                    std::lock_guard<std::mutex> lock(mu);
+                                    ready[k] = std::move(f);
+                                    cv.notify_all();
+                                }
+                            }
+                        } catch (...) {
+                            std::lock_guard<std::mutex> lock(mu);
+                            if (!failure)
+                                failure = std::current_exception();
+                            stop = true;
+                            cv.notify_all();
+                        }
+                    });
+                }
+                auto halt = [&] {
+                    {
+                        std::lock_guard<std::mutex> lock(mu);
+                        stop = true;
+                    }
+                    cv.notify_all();
+                    for (auto &th : pool)
+                        th.join();
+                    pool.clear();
+                };
+                try {
+                    for (std::int64_t k = 0; k < count; ++k) {
+                        FramePtr f;
+                        {
+                            std::unique_lock<std::mutex> lock(mu);
+                            cv.wait(lock, [&] { return failure || ready.count(k); });
+                            if (failure)
+                                break;
+                            f = std::move(ready[k]);
+                            ready.erase(k);
+                            next_write = k + 1;
+                        }
+                        cv.notify_all();
+                        writer->video(f.get());
+                        f.reset();
+                        ++r.frames;
+                        feed_audio(av_rescale(k + 1, std::int64_t(AudioMixer::kRate) * fps_den, fps_num));
+                        if (!progress(double(k + 1) / count)) {
+                            r.cancelled = true;
+                            break;
+                        }
+                    }
+                } catch (...) {
+                    halt();
+                    throw;
+                }
+                halt();
+                if (failure)
+                    std::rethrow_exception(failure);
+                for (const auto &c : comps)
+                    r.graphs_built += c->graphs_built();
+            }
             r.seconds_of_video = double(r.frames) * fps_den / fps_num;
         } else {
             while (audio_samples < total_samples) {
