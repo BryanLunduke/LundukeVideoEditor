@@ -646,6 +646,42 @@ bool Compositor::retarget(Graph &g, const std::string &desc) {
     return true;
 }
 
+// Perf round 1 (item 6): the still in the working format, through the same
+// filters the graph used to run per frame, redone only when the picture
+// (or its opacity-scaled copy) changes.
+const AVFrame *Compositor::preconvert(LayerInput &in, const AVFrame *f) {
+    if (in.conv && in.conv_src && in.conv_src->data[0] == f->data[0] && in.conv_src->width == f->width &&
+        in.conv_src->height == f->height)
+        return in.conv.get();
+    if (!in.conv_graph || in.conv_w != f->width || in.conv_h != f->height) {
+        in.conv_graph.reset(avfilter_graph_alloc(), [](AVFilterGraph *g) { avfilter_graph_free(&g); });
+        char desc[1024];
+        std::snprintf(desc, sizeof desc,
+                      "buffer@c=video_size=%dx%d:pix_fmt=%d:time_base=1/25:pixel_aspect=1/1,%s,format=%s,buffersink@k",
+                      f->width, f->height, int(f->format), rgb_to_working().c_str(), av_get_pix_fmt_name(work_alpha_));
+        AVFilterInOut *ins = nullptr, *outs = nullptr;
+        int ret = avfilter_graph_parse_ptr(in.conv_graph.get(), desc, &ins, &outs, nullptr);
+        avfilter_inout_free(&ins);
+        avfilter_inout_free(&outs);
+        check(ret, "parse still conversion");
+        check(avfilter_graph_config(in.conv_graph.get(), nullptr), "configure still conversion");
+        in.conv_w = f->width;
+        in.conv_h = f->height;
+        in.conv_pts = 0;
+    }
+    AVFilterContext *src = avfilter_graph_get_filter(in.conv_graph.get(), "buffer@c");
+    AVFilterContext *sink = avfilter_graph_get_filter(in.conv_graph.get(), "buffersink@k");
+    FramePtr copy = make_frame();
+    check(av_frame_ref(copy.get(), f), "still ref");
+    copy->pts = in.conv_pts++;
+    check(av_buffersrc_add_frame_flags(src, copy.get(), AV_BUFFERSRC_FLAG_KEEP_REF), "still conversion in");
+    FramePtr out = make_frame();
+    check(av_buffersink_get_frame(sink, out.get()), "still conversion out");
+    in.conv = std::move(out);
+    in.conv_src = std::move(copy);  // held: its picture cannot be reused while we compare
+    return in.conv.get();
+}
+
 std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &layers, const std::string &key,
                                                      Graph *reuse) {
     auto g = std::make_unique<Graph>();
@@ -722,6 +758,18 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             in.h = f->height;
             in.fmt = AV_PIX_FMT_BGRA;
             in.still = true;
+            // Perf round 1 (item 6): a still with no effects, crop or zoom is
+            // converted to the working format once (when it or its opacity
+            // changes), not by the graph on every frame.
+            bool fx = false;
+            if (opt_.effects)
+                for (const auto &e : c.effects)
+                    fx |= !video_filter(e, opt_.scale, f->width, f->height).empty();
+            const char *noconv = std::getenv("LVE_NO_STILL_PRECONVERT");
+            in.preconv = !fx && !(opt_.effects && clip_crop(c).any()) && !c.has_keys("scale") &&
+                         !(noconv && *noconv == '1');
+            if (in.preconv)
+                in.fmt = work_alpha_;
         }
         if (in.fmt == AV_PIX_FMT_NONE)
             in.fmt = work_;
@@ -955,7 +1003,10 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
         if (in.still) {
             // Stills and text are full-range RGB: convert with the working
             // matrix (not FFmpeg's BT.601 default) and keep the alpha.
-            desc += cur + rgb_to_working() + ",format=" + av_get_pix_fmt_name(work_alpha_) + "[k" + si + "];";
+            if (in.preconv)
+                desc += cur + "null[k" + si + "];";  // converted already (item 6)
+            else
+                desc += cur + rgb_to_working() + ",format=" + av_get_pix_fmt_name(work_alpha_) + "[k" + si + "];";
             cur = "[k" + si + "]";
         }
         if (alpha_plane) {
@@ -1240,6 +1291,8 @@ FramePtr Compositor::render(Micros t) {
                 }
                 f = in.still_scaled.get();
             }
+            if (in.still && in.preconv && f)
+                f = preconvert(in, f);
             // Live zoom (P5): resize the scale and keep the picture centred.
             if (in.zoom_live && !in.scaler.empty()) {
                 const double z = zoom_of(c);

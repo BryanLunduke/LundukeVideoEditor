@@ -138,6 +138,12 @@ private:
         // from the unzoomed placement base_*; sent_w/h is its size now.
         double built_zoom = 1.0;
         bool zoom_live = false;
+        // Item 6: stills converted to the working format outside the graph.
+        bool preconv = false;
+        std::shared_ptr<AVFilterGraph> conv_graph;
+        int conv_w = 0, conv_h = 0;
+        std::int64_t conv_pts = 0;
+        FramePtr conv, conv_src;
         std::string scaler;
         int base_x = 0, base_y = 0, base_w = 0, base_h = 0;
         int sent_w = 0, sent_h = 0;
@@ -157,6 +163,7 @@ private:
     Graph *graph_for(const std::vector<Layer> &layers);
     std::unique_ptr<Graph> build(const std::vector<Layer> &layers, const std::string &key, Graph *reuse = nullptr);
     bool retarget(Graph &g, const std::string &desc);
+    const AVFrame *preconvert(LayerInput &in, const AVFrame *f);
     FrameSource &source(const Clip &clip);
     // The colour tags a layer is converted from (file tags, guesses).
     ColourTags layer_colour(const Clip &clip, FrameSource &src) const;

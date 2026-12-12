@@ -207,6 +207,40 @@ int main() {
         CHECK(seq.graphs_built() == 1);
         CHECK(zworst <= 2);
     }
+    // Item 6: a still without effects is converted once outside the graph;
+    // the picture is what the graph's own conversion gave, at any opacity.
+    {
+        Project s;
+        s.width = 640;
+        s.height = 360;
+        s.fps_num = 30;
+        s.fps_den = 1;
+        Track &st = s.tracks.emplace_back();
+        st.kind = TrackKind::Video;
+        Clip k;
+        k.id = 1;
+        k.kind = ClipKind::Image;
+        k.path = png;
+        k.in = 0;
+        k.out = 2 * kSecond;
+        k.keys["opacity"] = {Key{kSecond / 2, 1.0}, Key{kSecond, 0.4}};
+        st.clips.push_back(k);
+        s.touch();
+        CompositorOptions so;
+        so.out_format = AV_PIX_FMT_YUV420P;
+        Compositor pre(s, so);
+        g_setenv("LVE_NO_STILL_PRECONVERT", "1", TRUE);
+        Compositor old(s, so);
+        g_unsetenv("LVE_NO_STILL_PRECONVERT");
+        int sworst = 0;
+        for (int n = 0; n < 45; n += 4) {
+            const Micros zt = n * kSecond / 30;
+            FramePtr a = pre.render(zt), b = old.render(zt);
+            sworst = std::max(sworst, max_diff(a.get(), b.get()));
+        }
+        std::printf("still converted once vs in the graph: max difference %d\n", sworst);
+        CHECK(sworst == 0);
+    }
     std::printf("graph_commands OK (worst %d)\n", worst);
     return 0;
 }
