@@ -119,7 +119,7 @@ PreviewArea::PreviewArea() {
     set_has_alpha(false);
     set_hexpand(true);
     set_vexpand(true);
-    set_size_request(480, 270);
+    set_size_request(240, 135);
 }
 
 PreviewArea::~PreviewArea() = default;

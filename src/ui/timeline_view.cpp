@@ -162,6 +162,8 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
 
     changed_conn_ = editor_.signal_changed.connect([this] { refresh(); });
     selection_conn_ = editor_.signal_selection.connect([this] {
+        if (key_clip_ && !editor_.is_selected(key_clip_))
+            clear_key_selection();
         if (editor_.selected() && theme::animations())
             start_tick(sel_tick_, sel_t0_, 140);
         redraw();
@@ -398,7 +400,7 @@ void TimelineView::layout() {
         rows_.push_back({t.id, y, row_height(t.kind), short_name(t)});
         y += row_height(t.kind);
     }
-    canvas_.set_size_request(400, y + 4);
+    canvas_.set_size_request(200, y + 4);
 }
 
 const TimelineView::Row *TimelineView::row_at(int y) const {
@@ -706,6 +708,38 @@ int TimelineView::volume_point_at(double x, int y, int *index) const {
     return 0;
 }
 
+int TimelineView::key_diamond_at(double x, int y, Micros *kt) const {
+    const Row *r = row_at(y);
+    if (!r)
+        return 0;
+    const Track *t = editor_.project.track(r->track);
+    if (!t || t->kind == TrackKind::Audio || t->locked)
+        return 0;
+    const double cy = r->y + 2 + (r->h - 7) - 6;
+    if (std::fabs(y - cy) > 8)
+        return 0;
+    int best = 0;
+    Micros best_t = 0;
+    double best_d = 8;
+    for (const auto &c : t->clips) {
+        if (c.keys.empty())
+            continue;
+        for (Micros k : c.key_timeline_times()) {
+            const double x0 = x_of(c.start), x1 = x_of(c.end());
+            const double kx = std::clamp(x_of(k), x0 + 6, std::max(x0 + 6, x1 - 6));
+            const double d = std::fabs(x - kx);
+            if (d < best_d) {
+                best_d = d;
+                best = c.id;
+                best_t = k;
+            }
+        }
+    }
+    if (best && kt)
+        *kt = best_t;
+    return best;
+}
+
 int TimelineView::volume_line_at(double x, int y) const {
     const Row *r = row_at(y);
     if (!r)
@@ -971,6 +1005,10 @@ void TimelineView::draw_layer(const Cairo::RefPtr<Cairo::Context> &cr, int w, in
                                 {0.9, 0.92, 0.95}, 8, false);
                 }
     }
+    // Ripple: later clips will shift. Shown while a ripple trim is live.
+    if (ripple && drag_started_ && drag_ == Drag::TrimOut) {
+        theme::pill(cr, canvas_, 8, kRuler + 4, "Ripple: later clips shift", theme::kAccentHi, 8);
+    }
 
 }
 
@@ -1044,6 +1082,9 @@ void TimelineView::draw_overlay(const Cairo::RefPtr<Cairo::Context> &cr, int, in
         cr->set_source_rgb(1, 1, 1);
         cr->move_to(std::round(bl + (bw - tw) / 2.0), top + (17 - th) / 2.0);
         layout->show_in_cairo_context(cr);
+        if (ripple) {
+            theme::pill(cr, canvas_, bl + bw + 6, top, "Ripple", theme::kAccentHi, 7.5);
+        }
     }
 
     // Drag box.
@@ -1383,16 +1424,26 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
                     times.insert(kt);
             }
         for (Micros kt : times) {
-            const double kx = x_of(kt), ky = y + h - 6;
-            cr->move_to(kx, ky - 4);
-            cr->line_to(kx + 4, ky);
-            cr->line_to(kx, ky + 4);
-            cr->line_to(kx - 4, ky);
+            const double kx = std::clamp(x_of(kt), x0 + 6, x0 + cw - 6), ky = y + h - 6;
+            const bool picked = key_clip_ == c.id && std::llabs(key_time_ - kt) <= p.frame_time(1) / 2;
+            const bool hot = hover_key_clip_ == c.id && std::fabs(x_of(pointer_time_) - kx) < 8;
+            const double s = picked ? 5.5 : 4;
+            cr->move_to(kx, ky - s);
+            cr->line_to(kx + s, ky);
+            cr->line_to(kx, ky + s);
+            cr->line_to(kx - s, ky);
             cr->close_path();
-            cr->set_source_rgba(1, 0.85, 0.35, 1);
-            cr->fill_preserve();
-            cr->set_source_rgba(0.1, 0.08, 0.02, 0.9);
-            cr->set_line_width(1);
+            if (picked) {
+                cr->set_source_rgba(0.22, 0.95, 0.45, 1);
+                cr->fill_preserve();
+                cr->set_source_rgba(1, 1, 1, 0.95);
+                cr->set_line_width(1.6);
+            } else {
+                cr->set_source_rgba(1, 0.85, 0.35, hot ? 1 : 0.95);
+                cr->fill_preserve();
+                cr->set_source_rgba(0.1, 0.08, 0.02, 0.9);
+                cr->set_line_width(hot ? 1.4 : 1);
+            }
             cr->stroke();
         }
     }
@@ -1624,6 +1675,79 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
     }
 }
 
+void TimelineView::clear_key_selection() {
+    key_clip_ = 0;
+    key_time_ = -1;
+}
+
+bool TimelineView::jump_key(int dir) {
+    const Clip *c = editor_.project.clip(editor_.selected());
+    if (!c)
+        return false;
+    const Micros t = dir < 0 ? c->prev_key_time(editor_.playhead()) : c->next_key_time(editor_.playhead());
+    if (t < 0)
+        return false;
+    key_clip_ = c->id;
+    key_time_ = t;
+    editor_.set_playhead(t);
+    signal_seek.emit(t);
+    ensure_visible(t);
+    signal_hint.emit(dir < 0 ? "Previous keyframe" : "Next keyframe");
+    redraw();
+    return true;
+}
+
+bool TimelineView::delete_selected_key() {
+    if (!has_key_selection())
+        return false;
+    const int id = key_clip_;
+    const Micros t = key_time_;
+    const bool ok = editor_.edit("Delete keyframe", [&](Project &p) { return p.remove_keys_at(id, t); });
+    if (ok) {
+        clear_key_selection();
+        signal_hint.emit("Keyframe deleted");
+    }
+    return ok;
+}
+
+bool TimelineView::add_key_at(int clip, Micros t) {
+    bool ok = false;
+    editor_.edit("Add keyframe", [&](Project &p) {
+        ok = p.add_keys_at(clip, t);
+        return ok;
+    });
+    if (ok) {
+        editor_.select(clip);
+        key_clip_ = clip;
+        const Clip *c = editor_.project.clip(clip);
+        key_time_ = c ? editor_.project.frame_floor(std::clamp(t, c->start, std::max(c->start, c->end() - 1))) : t;
+        signal_hint.emit("Keyframe added");
+        redraw();
+    }
+    return ok;
+}
+
+bool TimelineView::add_key_at_playhead() {
+    int id = editor_.selected();
+    if (!id) {
+        // The clip under the playhead on the first unlocked picture or audio track.
+        for (const auto &tr : editor_.project.tracks) {
+            if (tr.locked)
+                continue;
+            for (const auto &c : tr.clips)
+                if (c.covers(editor_.playhead())) {
+                    id = c.id;
+                    break;
+                }
+            if (id)
+                break;
+        }
+    }
+    if (!id)
+        return false;
+    return add_key_at(id, editor_.playhead());
+}
+
 // ---------------------------------------------------------------- input
 
 bool TimelineView::on_press(GdkEventButton *e) {
@@ -1701,6 +1825,24 @@ bool TimelineView::on_press(GdkEventButton *e) {
         return true;
     }
     if (e->button == 1 && tool_ == Tool::Select && !(e->state & (GDK_CONTROL_MASK | GDK_SHIFT_MASK))) {
+        Micros kt = -1;
+        if (const int kid = key_diamond_at(e->x, int(e->y), &kt)) {
+            editor_.select(kid);
+            key_clip_ = kid;
+            key_time_ = kt;
+            drag_clip_ = kid;
+            drag_key_from_ = kt;
+            drag_x0_ = e->x;
+            drag_y0_ = int(e->y);
+            drag_base_ = editor_.project;
+            drag_started_ = false;
+            drag_bubble_.clear();
+            drag_ = Drag::Key;
+            signal_seek.emit(kt);
+            signal_hint.emit("Keyframe selected: drag to retime, Del to remove");
+            redraw();
+            return true;
+        }
         int idx = -1;
         int vid = volume_point_at(e->x, int(e->y), &idx);
         Project base = editor_.project;
@@ -1721,6 +1863,11 @@ bool TimelineView::on_press(GdkEventButton *e) {
         }
         if (vid) {
             editor_.select(vid);
+            if (const Clip *vc = editor_.project.clip(vid); vc && vc->has_keys("volume") && idx >= 0 &&
+                                                           idx < int(vc->keys.at("volume").size())) {
+                key_clip_ = vid;
+                key_time_ = vc->key_to_timeline(vc->keys.at("volume")[std::size_t(idx)].t);
+            }
             drag_clip_ = vid;
             drag_key_ = idx;
             drag_x0_ = e->x;
@@ -1747,11 +1894,27 @@ bool TimelineView::on_press(GdkEventButton *e) {
     int edge = 0;
     const int id = clip_at(e->x, int(e->y), &edge);
     if (e->button == 3) {
+        Micros kt = -1;
+        if (const int kid = key_diamond_at(e->x, int(e->y), &kt)) {
+            editor_.select(kid);
+            key_clip_ = kid;
+            key_time_ = kt;
+            signal_key_menu.emit(kid, kt, e);
+            redraw();
+            return true;
+        }
         if (id) {
             // Keep a multi-selection when right-clicking one of its clips.
             if (!editor_.is_selected(id))
                 editor_.select(id);
+            clear_key_selection();
             signal_clip_menu.emit(id, e);
+            return true;
+        }
+        if (const Row *r = row_at(int(e->y))) {
+            Micros a = 0, b = 0;
+            if (editor_.project.gap_at(r->track, pointer_time_, &a, &b))
+                signal_gap_menu.emit(r->track, pointer_time_, e);
         }
         return true;
     }
@@ -1765,6 +1928,7 @@ bool TimelineView::on_press(GdkEventButton *e) {
         box_before_ = (ctrl || shift) ? editor_.selection() : std::vector<int>{};
         if (!ctrl && !shift)
             editor_.select(0);
+        clear_key_selection();
         signal_seek.emit(editor_.project.frame_floor(pointer_time_));
         drag_ = Drag::Box;
         box_x0_ = box_x1_ = e->x;
@@ -1841,6 +2005,7 @@ bool TimelineView::on_press(GdkEventButton *e) {
         editor_.select(id);
     else
         editor_.select_set(editor_.selection(), id);
+    clear_key_selection();
     if (!editor_.project.editable(id)) {
         signal_hint.emit("That track is locked.");
         return true;
@@ -1982,7 +2147,28 @@ void TimelineView::apply_drag(double x, int y, guint state) {
             std::snprintf(b2, sizeof b2, "%+.1f s \u00b7 length %s", d,
                           format_time(tmp.clip(drag_clip_)->duration(), tmp.fps()).c_str());
             drag_bubble_ = b2;
+            if (rip)
+                drag_bubble_ += " \u00b7 Ripple";
         }
+        break;
+    }
+    case Drag::Key: {
+        Micros t = tmp.frame_floor(drag_key_from_ + dt);
+        bool s = false;
+        const Micros st = snap(t, exclude, &s);
+        if (s) {
+            t = st;
+            snap_guide_ = st;
+        }
+        t = tmp.frame_floor(std::clamp(t, base->start, std::max(base->start, base->end() - 1)));
+        ok = tmp.move_keys_at(drag_clip_, drag_key_from_, t) || t == drag_key_from_;
+        if (ok) {
+            key_clip_ = drag_clip_;
+            key_time_ = t;
+        }
+        std::snprintf(label, sizeof label, "Keyframe at %s", format_time(t, tmp.fps()).c_str());
+        signal_hint.emit(label);
+        drag_bubble_ = label;
         break;
     }
     case Drag::Roll:
@@ -2173,6 +2359,7 @@ bool TimelineView::on_motion(GdkEventMotion *e) {
                                 : drag_ == Drag::MoveMany ? "Move clips"
                                 : drag_ == Drag::Volume  ? "Clip volume"
                                 : drag_ == Drag::VolPoint ? "Volume point"
+                                : drag_ == Drag::Key     ? "Move keyframe"
                                 : drag_ == Drag::FadeIn  ? "Fade in"
                                 : drag_ == Drag::FadeOut ? "Fade out"
                                 : drag_ == Drag::TrimIn  ? "Trim clip start"
@@ -2188,10 +2375,16 @@ bool TimelineView::on_motion(GdkEventMotion *e) {
     int edge = 0;
     int fside = 0;
     const int fid = tool_ == Tool::Select ? fade_handle_at(e->x, int(e->y), &fside) : 0;
+    Micros hover_kt = -1;
+    const int kid = tool_ == Tool::Select ? key_diamond_at(e->x, int(e->y), &hover_kt) : 0;
     const int id = clip_at(e->x, int(e->y), &edge);
     if (fid)
         edge = 2 * fside;  // a fade handle: its own cursor
-    if (id != hover_clip_ || edge != hover_edge_ || tool_ == Tool::Razor) {
+    if (kid)
+        hover_key_clip_ = kid;
+    else
+        hover_key_clip_ = 0;
+    if (id != hover_clip_ || edge != hover_edge_ || tool_ == Tool::Razor || kid) {
         hover_clip_ = id;
         hover_edge_ = edge;
         if (auto win = canvas_.get_window()) {
@@ -2201,6 +2394,8 @@ bool TimelineView::on_motion(GdkEventMotion *e) {
                 win->set_cursor(Gdk::Cursor::create(canvas_.get_display(), edge ? "col-resize" : "ew-resize"));
             else if (edge == 2 || edge == -2)
                 win->set_cursor(Gdk::Cursor::create(canvas_.get_display(), "col-resize"));
+            else if (kid)
+                win->set_cursor(Gdk::Cursor::create(canvas_.get_display(), "ew-resize"));
             else if (edge)
                 win->set_cursor(Gdk::Cursor::create(canvas_.get_display(), edge < 0 ? "w-resize" : "e-resize"));
             else
@@ -2281,7 +2476,8 @@ bool TimelineView::cancel_drag() {
         return true;
     }
     if ((drag_ != Drag::Move && drag_ != Drag::MoveMany && drag_ != Drag::TrimIn && drag_ != Drag::TrimOut &&
-         drag_ != Drag::Volume && drag_ != Drag::FadeIn && drag_ != Drag::FadeOut && drag_ != Drag::VolPoint) ||
+         drag_ != Drag::Volume && drag_ != Drag::FadeIn && drag_ != Drag::FadeOut && drag_ != Drag::VolPoint &&
+         drag_ != Drag::Key && drag_ != Drag::Roll && drag_ != Drag::Slip && drag_ != Drag::Slide) ||
         !drag_started_)
         return false;
     drag_ = Drag::None;

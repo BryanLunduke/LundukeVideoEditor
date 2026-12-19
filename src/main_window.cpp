@@ -110,7 +110,7 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
 
     root_.pack_start(menubar_, Gtk::PACK_SHRINK);
     root_.pack_start(toolbar_, Gtk::PACK_SHRINK);
-    bin_->set_size_request(220, -1);
+    bin_->set_size_request(180, -1);
     // FW6: the source monitor sits left of the timeline's viewer, hidden
     // until a file is opened in it.
     source_ = std::make_unique<SourceMonitor>();
@@ -210,6 +210,8 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     });
     timeline_->signal_trim_view_end.connect([this] { preview_->hide_two_up(); });
     timeline_->signal_clip_menu.connect(sigc::mem_fun(*this, &MainWindow::clip_menu));
+    timeline_->signal_key_menu.connect(sigc::mem_fun(*this, &MainWindow::key_menu));
+    timeline_->signal_gap_menu.connect(sigc::mem_fun(*this, &MainWindow::gap_menu));
     timeline_->signal_clip_activate.connect([this](int id) {
         const Clip *c = editor_.project.clip(id);
         if (c && c->kind == ClipKind::Text)
@@ -289,6 +291,7 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
 
     show_all_children();
     hide_overlays();
+    apply_interface_mode();
     if (!app_settings::get_bool("tour-seen", false) && opt_.bench_out.empty() && opt_.open.empty())
         Glib::signal_timeout().connect_once([this] { show_tour(0); }, 600);
     update_title();
@@ -296,6 +299,7 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     update_status();
     // Pane sizes follow the window the first time it is laid out.
     signal_size_allocate().connect([this](Gtk::Allocation &a) {
+        apply_compact_layout(a.get_width());
         if (panes_set_ || a.get_width() < 600)
             return;
         panes_set_ = true;
@@ -463,6 +467,13 @@ void MainWindow::build_actions() {
     add_action("slide", [this] { cmd_transition(TransitionType::Slide); });
     add_action("command-search", [this] { show_palette(); });
     add_action("focus-mode", [this] { set_focus_mode(!focus_mode_); });
+    add_action("mode-simple", [this] { set_simple_mode(true); });
+    add_action("mode-advanced", [this] { set_simple_mode(false); });
+    add_action("prev-key", [this] { cmd_prev_key(); });
+    add_action("next-key", [this] { cmd_next_key(); });
+    add_action("add-key", [this] { cmd_add_key(); });
+    add_action("delete-key", [this] { cmd_delete_key(); });
+    add_action("close-gap", [this] { cmd_close_gap(gap_track_, gap_at_); });
     add_action("tour", [this] { show_tour(0); });
     add_action("sample", [this] { cmd_sample(); });
     add_action("no-crossfade", [this] { cmd_crossfade(false); });
@@ -474,7 +485,13 @@ void MainWindow::build_actions() {
     });
     add_action("paste-grade", [this] { inspector_->colour().paste_grade(); });
     add_action("reset-grade", [this] { inspector_->colour().reset_grade(); });
-    add_action("colour-tab", [this] { inspector_->show_colour_tab(); });
+    add_action("colour-tab", [this] {
+        if (simple_mode_) {
+            hint("Colour grading is in Advanced mode");
+            return;
+        }
+        inspector_->show_colour_tab();
+    });
     add_action("reset-placement", [this] {
         const int id = editor_.selected();
         editor_.edit("Reset placement", [id](Project &p) {
@@ -523,9 +540,17 @@ void MainWindow::build_actions() {
     add_action("proxy-half", [this] { set_proxy_size(2); });
     add_action("proxy-quarter", [this] { set_proxy_size(4); });
     add_action("zebras", [this] {
+        if (simple_mode_) {
+            hint("Zebras are in Advanced mode");
+            return;
+        }
         preview_->set_exposure_overlay(preview_->exposure_overlay() == "zebra" ? "off" : "zebra");
     });
     add_action("false-colour", [this] {
+        if (simple_mode_) {
+            hint("False colour is in Advanced mode");
+            return;
+        }
         preview_->set_exposure_overlay(preview_->exposure_overlay() == "false" ? "off" : "false");
     });
     add_action("shortcuts", [this] { cmd_shortcuts(); });
@@ -617,13 +642,14 @@ void MainWindow::build_menu() {
     item(*file, "_Export\u2026", "export", "<Primary>e");
     // FW5: hand the edit to a colourist or sound mixer.
     auto *handoff = Gtk::manage(new Gtk::MenuItem("Export the _Edit As", true));
+    handoff_item_ = handoff;
     auto *hsub = Gtk::manage(new Gtk::Menu());
     item(*hsub, "_EDL (CMX 3600, one per track)\u2026", "export-edl");
     item(*hsub, "_Final Cut Pro XML\u2026", "export-fcpxml");
     item(*hsub, "_OpenTimelineIO\u2026", "export-otio");
     handoff->set_submenu(*hsub);
     file->append(*handoff);
-    item(*file, "Import an E_DL\u2026", "import-edl");
+    import_edl_item_ = item(*file, "Import an E_DL\u2026", "import-edl");
     sep(*file);
     item(*file, "Project Se_ttings\u2026", "project-settings");
     sep(*file);
@@ -636,6 +662,7 @@ void MainWindow::build_menu() {
     item(*edit, "_Split at Playhead", "split", "s");
     item(*edit, "_Delete", "delete", "Delete");
     item(*edit, "Ripple Dele_te", "ripple-delete", "<Shift>Delete");
+    item(*edit, "_Close this Gap", "close-gap");
     sep(*edit);
     item(*edit, "Cu_t", "cut", "<Primary>x");
     item(*edit, "_Copy", "copy", "<Primary>c");
@@ -664,7 +691,7 @@ void MainWindow::build_menu() {
     sep(*clip);
     item(*clip, "_Link / Unlink Audio", "toggle-link", "<Primary>l");
     item(*clip, "_Detach Audio", "detach-audio");
-    item(*clip, "S_ync Sound from a Recorder\u2026", "sync-sound");
+    sync_item_ = item(*clip, "S_ync Sound from a Recorder\u2026", "sync-sound");
     sep(*clip);
     item(*clip, "_Insert from Source", "source-insert", "comma");
     item(*clip, "_Overwrite from Source", "source-overwrite", "period");
@@ -685,12 +712,16 @@ void MainWindow::build_menu() {
     sep(*clip);
     item(*clip, "Add _Text", "add-text", "t");
     item(*clip, "Reset _Placement", "reset-placement");
-    item(*clip, "Add Ad_justment Layer", "add-adjustment");
+    item(*clip, "Add _Keyframe at Playhead", "add-key");
+    item(*clip, "_Previous Keyframe", "prev-key", "bracketleft");
+    item(*clip, "_Next Keyframe", "next-key", "bracketright");
+    item(*clip, "Delete Key_frame", "delete-key");
+    adjust_item_ = item(*clip, "Add Ad_justment Layer", "add-adjustment");
     sep(*clip);
-    item(*clip, "Colou_r…", "colour-tab");
-    item(*clip, "Cop_y Grade", "copy-grade", "<Primary><Alt>c");
-    item(*clip, "Paste _Grade", "paste-grade", "<Primary><Alt>v");
-    item(*clip, "Reset Gr_ade", "reset-grade");
+    colour_item_ = item(*clip, "Colou_r…", "colour-tab");
+    copy_grade_item_ = item(*clip, "Cop_y Grade", "copy-grade", "<Primary><Alt>c");
+    paste_grade_item_ = item(*clip, "Paste _Grade", "paste-grade", "<Primary><Alt>v");
+    reset_grade_item_ = item(*clip, "Reset Gr_ade", "reset-grade");
 
     auto *caps = top(menubar_, "C_aptions");
     item(*caps, "_Import Captions (SRT)\u2026", "captions-import");
@@ -720,6 +751,7 @@ void MainWindow::build_menu() {
 
     // FW8: sequences.
     auto *seqm = top(menubar_, "_Sequence");
+    seq_top_ = dynamic_cast<Gtk::MenuItem *>(menubar_.get_children().back());
     item(*seqm, "_New Sequence", "seq-new");
     item(*seqm, "_Duplicate Sequence", "seq-duplicate");
     item(*seqm, "_Rename Sequence\u2026", "seq-rename");
@@ -746,9 +778,19 @@ void MainWindow::build_menu() {
     check(*view, "_Snapping", "snapping");
     check(*view, "Safe _Area Guide", "safe-area");
     sep(*view);
-    item(*view, "S_copes and Loudness…", "scopes", "<Primary><Shift>u");
-    item(*view, "_Zebras (95 IRE)", "zebras");
-    item(*view, "False _Colour", "false-colour");
+    scopes_item_ = item(*view, "S_copes and Loudness…", "scopes", "<Primary><Shift>u");
+    zebras_item_ = item(*view, "_Zebras (95 IRE)", "zebras");
+    false_item_ = item(*view, "False _Colour", "false-colour");
+    sep(*view);
+    {
+        Gtk::RadioMenuItem::Group g;
+        mode_simple_item_ = Gtk::manage(new Gtk::RadioMenuItem(g, "_Simple Mode", true));
+        mode_advanced_item_ = Gtk::manage(new Gtk::RadioMenuItem(g, "_Advanced Mode", true));
+        gtk_actionable_set_action_name(GTK_ACTIONABLE(mode_simple_item_->gobj()), "win.mode-simple");
+        gtk_actionable_set_action_name(GTK_ACTIONABLE(mode_advanced_item_->gobj()), "win.mode-advanced");
+        view->append(*mode_simple_item_);
+        view->append(*mode_advanced_item_);
+    }
     sep(*view);
     item(*view, "_Focus Mode (preview and timeline)", "focus-mode", "<Primary><Shift>f");
     item(*view, "Full_screen Preview", "fullscreen", "F11");
@@ -769,6 +811,10 @@ void MainWindow::set_proxy_size(int divisor) {
 }
 
 void MainWindow::cmd_scopes() {
+    if (simple_mode_) {
+        hint("Scopes are in Advanced mode");
+        return;
+    }
     if (!scopes_) {
         scopes_ = std::make_unique<ScopesWindow>(*this);
         scopes_->loudness_source = [this] { return preview_->engine().loudness(); };
@@ -829,9 +875,15 @@ void MainWindow::build_toolbar() {
     gtk_actionable_set_action_name(GTK_ACTIONABLE(help->gobj()), "win.shortcuts");
     toolbar_.pack_end(*help, Gtk::PACK_SHRINK, 4);
     auto *search = glyph::button("search", "Search every command (Ctrl+K)", "Search  Ctrl+K");
+    search_btn_ = search;
     gtk_actionable_set_action_name(GTK_ACTIONABLE(search->gobj()), "win.command-search");
     search->get_style_context()->add_class("dim");
     toolbar_.pack_end(*search, Gtk::PACK_SHRINK);
+    mode_switch_.add_item("simple", "Simple", "Simple: cut, trim, titles, music, transitions, effects, export");
+    mode_switch_.add_item("advanced", "Advanced", "Advanced: colour, sequences, scopes and interchange");
+    mode_switch_.set_tooltip_text("Simple or Advanced interface. The project is unchanged.");
+    mode_switch_.signal_changed.connect([this](const std::string &id) { set_simple_mode(id == "simple"); });
+    toolbar_.pack_end(mode_switch_, Gtk::PACK_SHRINK, 6);
 }
 
 void MainWindow::build_timeline_bar() {
@@ -927,8 +979,17 @@ void MainWindow::build_timeline_bar() {
         if (a)
             a->set_state(Glib::Variant<bool>::create(timeline_->snapping));
     });
-    ripple_ = glyph::toggle("ripple", "Trims and deletes move later clips so no gap is left", "Close gaps");
-    ripple_->signal_toggled().connect([this] { timeline_->ripple = ripple_->get_active(); });
+    ripple_ = glyph::toggle("ripple", "Ripple: trims and deletes move later clips so no gap is left", "Ripple");
+    ripple_->signal_toggled().connect([this] {
+        timeline_->ripple = ripple_->get_active();
+        if (timeline_->ripple)
+            ripple_->get_style_context()->add_class("ripple-on");
+        else
+            ripple_->get_style_context()->remove_class("ripple-on");
+        hint(timeline_->ripple ? "Ripple on: trims and deletes shift later clips"
+                               : "Ripple off: gaps stay");
+        timeline_->refresh();
+    });
     link_ = glyph::toggle("link", "Move and trim a clip's sound with its picture (hold Alt to move one)",
                           "Keep audio with video");
     link_->set_active(true);
@@ -990,6 +1051,11 @@ void MainWindow::update_actions() {
     const bool any = !editor_.selection().empty();
     enable("delete", editable || editor_.selection().size() > 1);
     enable("ripple-delete", editable || editor_.selection().size() > 1);
+    enable("prev-key", c && !c->keys.empty());
+    enable("next-key", c && !c->keys.empty());
+    enable("add-key", editable || p.duration() > 0);
+    enable("delete-key", timeline_ && timeline_->has_key_selection());
+    enable("close-gap", gap_track_ != 0);
     enable("copy", any);
     enable("cut", any);
     enable("duplicate", any);
@@ -1005,8 +1071,11 @@ void MainWindow::update_actions() {
         enable("speed-" + std::to_string(pc), timed && c->hold == 0);
     enable("toggle-link", editable && (c->link || (c->pair && p.clip(c->pair))));
     enable("detach-audio", editable && c->link && p.track_of(id)->kind != TrackKind::Audio);
-    enable("seq-delete", !p.sequences.empty());
-    enable("seq-nest", any);
+    enable("seq-delete", !simple_mode_ && !p.sequences.empty());
+    enable("seq-nest", !simple_mode_ && any);
+    enable("seq-new", !simple_mode_);
+    enable("seq-duplicate", !simple_mode_);
+    enable("seq-rename", !simple_mode_);
     refresh_sequences();
     const bool src = source_ && source_->loaded();
     if (src)
@@ -1015,7 +1084,7 @@ void MainWindow::update_actions() {
     enable("source-overwrite", src);
     enable("match-frame", p.duration() > 0);
     enable("replace-clip", src && editable && (c->kind == ClipKind::Media || c->kind == ClipKind::Image));
-    enable("sync-sound", editable && c->kind == ClipKind::Media && p.track_of(id)->picture());
+    enable("sync-sound", !simple_mode_ && editable && c->kind == ClipKind::Media && p.track_of(id)->picture());
     const bool can_trans = editable && p.previous_adjacent(id);
     for (const char *a : {"crossfade", "dip-black", "dip-white", "wipe", "slide"})
         enable(a, can_trans);
@@ -1027,15 +1096,20 @@ void MainWindow::update_actions() {
     const Track *ctr = c ? p.track_of(id) : nullptr;
     const bool gradeable = c && c->kind != ClipKind::Text && ctr && ctr->picture();
     const bool many = editor_.selection().size() > 1;
-    enable("colour-tab", gradeable);
-    enable("copy-grade", gradeable);
-    enable("paste-grade", ColourPanel::has_copied_grade() && ((gradeable && editable) || many));
-    enable("reset-grade", (gradeable && editable) || many);
+    enable("colour-tab", gradeable && !simple_mode_);
+    enable("copy-grade", gradeable && !simple_mode_);
+    enable("paste-grade", !simple_mode_ && ColourPanel::has_copied_grade() && ((gradeable && editable) || many));
+    enable("reset-grade", !simple_mode_ && ((gradeable && editable) || many));
+    enable("add-adjustment", !simple_mode_);
+    enable("scopes", !simple_mode_);
+    enable("zebras", !simple_mode_);
+    enable("false-colour", !simple_mode_);
+    enable("import-edl", !simple_mode_);
     enable("no-crossfade", editable && c->transition > 0);
     enable("reset-placement", editable && c->kind != ClipKind::Text && p.track_of(id)->picture());
     enable("export", p.duration() > 0);
     for (const char *a : {"export-edl", "export-fcpxml", "export-otio"})
-        enable(a, !edl_tracks(p).empty());
+        enable(a, !simple_mode_ && !edl_tracks(p).empty());
     enable("add-video-track", p.count_tracks(TrackKind::Video) < Project::kMaxVideoTracks);
     enable("add-overlay-track", p.count_tracks(TrackKind::Overlay) < Project::kMaxOverlayTracks);
     enable("add-audio-track", p.count_tracks(TrackKind::Audio) < Project::kMaxAudioTracks);
@@ -1790,7 +1864,7 @@ void MainWindow::refresh_sequences() {
     for (int id : p.sequence_ids())
         seq_combo_.append(std::to_string(id), p.sequence_title(id));
     seq_combo_.set_active_id(std::to_string(p.sequence_id));
-    seq_combo_.set_visible(p.sequence_ids().size() > 1);
+    seq_combo_.set_visible(!simple_mode_ && p.sequence_ids().size() > 1);
     seq_updating_ = false;
 }
 
@@ -2571,6 +2645,10 @@ void MainWindow::cmd_select_all() {
 }
 
 void MainWindow::cmd_delete(bool ripple) {
+    if (timeline_ && timeline_->has_key_selection() && !ripple) {
+        cmd_delete_key();
+        return;
+    }
     if (editor_.selection().size() > 1) {
         const auto ids = editor_.selection();
         const bool linked = timeline_->linked;
@@ -2702,6 +2780,10 @@ void MainWindow::open_trim_entry(const std::string &start) {
 // sound clip selected with it is used (moved into place); otherwise pick a
 // sound file from the bin or the disk.
 void MainWindow::cmd_sync_sound() {
+    if (simple_mode_) {
+        hint("Sync sound is in Advanced mode");
+        return;
+    }
     const Project &p0 = editor_.project;
     const int vid = editor_.selected();
     const Clip *v = p0.clip(vid);
@@ -2855,6 +2937,10 @@ void MainWindow::cmd_sync_sound() {
 }
 
 void MainWindow::cmd_add_adjustment() {
+    if (simple_mode_) {
+        hint("Adjustment layers are in Advanced mode");
+        return;
+    }
     const Micros t = editor_.project.frame_floor(editor_.playhead());
     int new_id = 0;
     editor_.edit("Add adjustment layer", [&](Project &p) {
@@ -3064,10 +3150,81 @@ void MainWindow::clip_menu(int clip, GdkEventButton *e) {
             inspector_->show_clip_tab();
     });
     context_menu_.append(*props);
+    sep(context_menu_);
+    item(context_menu_, "Add _Keyframe at Playhead", "add-key");
+    {
+        auto *here = Gtk::manage(new Gtk::MenuItem("Add Keyframe _Here", true));
+        const Micros at = timeline_->pointer_time();
+        here->signal_activate().connect([this, clip, at] { timeline_->add_key_at(clip, at); });
+        context_menu_.append(*here);
+    }
+    item(context_menu_, "_Previous Keyframe", "prev-key", "bracketleft");
+    item(context_menu_, "_Next Keyframe", "next-key", "bracketright");
     context_menu_.show_all();
     if (!context_menu_.get_attach_widget())
         context_menu_.attach_to_widget(*this);
     context_menu_.popup_at_pointer(reinterpret_cast<GdkEvent *>(e));
+}
+
+void MainWindow::key_menu(int clip, Micros t, GdkEventButton *e) {
+    key_menu_clip_ = clip;
+    key_menu_time_ = t;
+    gap_track_ = 0;
+    for (auto *w : context_menu_.get_children())
+        context_menu_.remove(*w);
+    item(context_menu_, "Delete Key_frame", "delete-key", "Delete");
+    item(context_menu_, "_Previous Keyframe", "prev-key", "bracketleft");
+    item(context_menu_, "_Next Keyframe", "next-key", "bracketright");
+    sep(context_menu_);
+    item(context_menu_, "Add _Keyframe at Playhead", "add-key");
+    context_menu_.show_all();
+    if (!context_menu_.get_attach_widget())
+        context_menu_.attach_to_widget(*this);
+    context_menu_.popup_at_pointer(reinterpret_cast<GdkEvent *>(e));
+}
+
+void MainWindow::gap_menu(int track, Micros at, GdkEventButton *e) {
+    gap_track_ = track;
+    gap_at_ = at;
+    update_actions();
+    for (auto *w : context_menu_.get_children())
+        context_menu_.remove(*w);
+    item(context_menu_, "_Close this Gap", "close-gap");
+    context_menu_.show_all();
+    if (!context_menu_.get_attach_widget())
+        context_menu_.attach_to_widget(*this);
+    context_menu_.popup_at_pointer(reinterpret_cast<GdkEvent *>(e));
+}
+
+void MainWindow::cmd_close_gap(int track, Micros at) {
+    if (!track)
+        return;
+    const bool linked = timeline_->linked;
+    if (editor_.edit("Close gap", [&](Project &p) { return p.close_gap(track, at, linked); }))
+        hint("Gap closed");
+    else
+        hint("That gap could not close");
+    gap_track_ = 0;
+}
+
+void MainWindow::cmd_prev_key() {
+    if (!timeline_->jump_key(-1))
+        hint("No previous keyframe on this clip");
+}
+
+void MainWindow::cmd_next_key() {
+    if (!timeline_->jump_key(1))
+        hint("No next keyframe on this clip");
+}
+
+void MainWindow::cmd_add_key() {
+    if (!timeline_->add_key_at_playhead())
+        hint("Select a clip to add a keyframe");
+}
+
+void MainWindow::cmd_delete_key() {
+    if (!timeline_->delete_selected_key())
+        hint("No keyframe selected");
 }
 
 bool MainWindow::on_key_press_event(GdkEventKey *e) {
@@ -3167,6 +3324,8 @@ bool MainWindow::on_key_press_event(GdkEventKey *e) {
             if (!alt && shift) { cmd_match_frame(); return true; }
             break;
         case GDK_KEY_Delete: case GDK_KEY_BackSpace: cmd_delete(shift); return true;
+        case GDK_KEY_bracketleft: cmd_prev_key(); return true;
+        case GDK_KEY_bracketright: cmd_next_key(); return true;
         case GDK_KEY_i: case GDK_KEY_I: cmd_set_in(true); return true;
         case GDK_KEY_o: case GDK_KEY_O: cmd_set_in(false); return true;
         case GDK_KEY_m: case GDK_KEY_M: cmd_marker(); return true;
@@ -3307,7 +3466,8 @@ void MainWindow::build_overlays() {
         {{"Space", "Play / pause"}, {"J K L", "Shuttle back / stop / forward"}, {"\u2190 \u2192", "One frame (Shift: 10)"},
          {"\u2191 \u2193", "Previous / next cut"}, {"Home End", "Start / end"}, {"I O", "In / out point"},
          {"M", "Add a marker"}, {", .", "Insert / overwrite from source"}, {"Shift F", "Match frame"}, {"F11", "Fullscreen preview"}, {"Ctrl Shift F", "Focus mode"}},
-        {{"S", "Split at the playhead"}, {"F", "Freeze frame (2 s hold)"}, {"Shift C", "Add a caption at the playhead"}, {"Del", "Delete clip"}, {"Shift Del", "Delete and close the gap"},
+        {{"S", "Split at the playhead"}, {"F", "Freeze frame (2 s hold)"}, {"Shift C", "Add a caption at the playhead"}, {"Del", "Delete clip or selected keyframe"}, {"Shift Del", "Delete and close the gap"},
+         {"[ ]", "Previous / next keyframe"},
          {"V C R", "Select / razor / trim tool"}, {"+ \u2212", "Trim by frames (trim tool)"}, {"N", "Snapping on / off"}, {"Alt \u2190 \u2192", "Nudge the clip"},
          {"T", "Add a title"}, {"= - \\", "Zoom in / out / fit"}, {"Ctrl L", "Link / unlink audio"}},
         {{"Ctrl C X V", "Copy / cut / paste clips"}, {"Ctrl D", "Duplicate"}, {"Ctrl Alt C V", "Copy / paste a grade"}, {"Ctrl A", "Select all"},
@@ -3336,7 +3496,7 @@ void MainWindow::build_overlays() {
                                     "one half of a linked clip, Ctrl+wheel zooms, drag the line in a sound clip to set "
                                     "its volume. Ctrl-click or Shift-click adds clips to the selection; drag on empty space for a box. "
                                     "Double-click a divider to reset it. Trim tool: drag a cut to roll it, drag a clip to slip "
-                                    "it, Shift+drag to slide it.");
+                                    "it, Shift+drag to slide it. Drag a keyframe diamond to retime it; right-click a gap to close it.");
     shint->set_line_wrap(true);
     shint->set_max_width_chars(110);
     shint->set_width_chars(60);
@@ -3402,7 +3562,7 @@ void MainWindow::build_overlays() {
 void MainWindow::collect_commands(Gtk::MenuShell &shell, const std::string &prefix) {
     for (auto *w : shell.get_children()) {
         auto *mi = dynamic_cast<Gtk::MenuItem *>(w);
-        if (!mi || dynamic_cast<Gtk::SeparatorMenuItem *>(w))
+        if (!mi || dynamic_cast<Gtk::SeparatorMenuItem *>(w) || !mi->get_visible())
             continue;
         std::string label = mi->get_label();
         label.erase(std::remove(label.begin(), label.end(), '_'), label.end());
@@ -3570,6 +3730,100 @@ void MainWindow::toast(const std::string &text, const std::string &path) {
             return false;
         },
         path.empty() ? 4 : 10);
+}
+
+void MainWindow::set_simple_mode(bool on) {
+    if (applying_mode_)
+        return;
+    if (simple_mode_ == on && simple_interface() == on)
+        return;
+    simple_mode_ = on;
+    set_simple_interface(on);
+    apply_interface_mode();
+    hint(on ? "Simple mode: cut, trim, titles, music, transitions, effects and export. Switch to Advanced for colour, sequences and scopes."
+            : "Advanced mode: colour grading, sequences, scopes and interchange.");
+}
+
+void MainWindow::apply_interface_mode() {
+    applying_mode_ = true;
+    simple_mode_ = simple_interface();
+    const bool simple = simple_mode_;
+    if (inspector_)
+        inspector_->set_simple_mode(simple);
+    mode_switch_.set_active(simple ? "simple" : "advanced");
+    if (mode_simple_item_)
+        mode_simple_item_->set_active(simple);
+    if (mode_advanced_item_)
+        mode_advanced_item_->set_active(!simple);
+    auto vis = [simple](Gtk::Widget *w) {
+        if (w)
+            w->set_visible(!simple);
+    };
+    vis(seq_top_);
+    vis(handoff_item_);
+    vis(import_edl_item_);
+    vis(sync_item_);
+    vis(adjust_item_);
+    vis(colour_item_);
+    vis(copy_grade_item_);
+    vis(paste_grade_item_);
+    vis(reset_grade_item_);
+    vis(scopes_item_);
+    vis(zebras_item_);
+    vis(false_item_);
+    if (simple) {
+        seq_combo_.set_visible(false);
+        if (scopes_)
+            scopes_->hide();
+        preview_->set_exposure_overlay("off");
+    } else {
+        refresh_sequences();
+        seq_key_.clear();
+        refresh_sequences();
+    }
+    commands_.clear();
+    for (auto *w : palette_list_.get_children())
+        palette_list_.remove(*w);
+    update_actions();
+    applying_mode_ = false;
+}
+
+void MainWindow::apply_compact_layout(int width) {
+    const bool compact = width < 1400;
+    auto hide_labels = [compact](Gtk::Widget *w) {
+        auto *btn = dynamic_cast<Gtk::Button *>(w);
+        if (!btn)
+            return;
+        auto *box = dynamic_cast<Gtk::Box *>(btn->get_child());
+        if (!box)
+            return;
+        for (auto *ch : box->get_children())
+            if (auto *lab = dynamic_cast<Gtk::Label *>(ch))
+                lab->set_visible(!compact);
+    };
+    if (search_btn_) {
+        if (auto *box = dynamic_cast<Gtk::Box *>(search_btn_->get_child()))
+            for (auto *ch : box->get_children())
+                if (auto *lab = dynamic_cast<Gtk::Label *>(ch))
+                    lab->set_visible(width >= 980);
+    }
+    for (auto *w : toolbar_.get_children())
+        hide_labels(w);
+    for (auto *w : timeline_bar_.get_children()) {
+        // Keep the Ripple label: it is the mode badge.
+        if (w == ripple_)
+            continue;
+        hide_labels(w);
+    }
+    zoom_.set_visible(!compact);
+    zoom_.set_size_request(compact ? 72 : 130, -1);
+    if (preview_)
+        preview_->set_compact(compact);
+    if (bin_)
+        bin_->set_compact(compact);
+    if (inspector_)
+        inspector_->set_compact(compact);
+    timeline_box_.set_size_request(-1, compact ? 160 : 220);
 }
 
 void MainWindow::set_focus_mode(bool on) {

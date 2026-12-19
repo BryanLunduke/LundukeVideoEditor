@@ -577,6 +577,34 @@ test_sequence_switch = executable(
 )
 test('sequence_switch', test_sequence_switch)
 
+# Phase 2: close a gap, timeline keyframes, undo/redo.
+test_phase2 = executable(
+  'test_phase2',
+  files('tests/test_phase2.cpp', 'src/editor.cpp'),
+  dependencies: [gtkmm_dep, engine_dep],
+  install: false,
+)
+test('phase2', test_phase2)
+
+# Phase 2 UI: Simple/Advanced persistence and timeline keyframe commands.
+test_phase2_ui = executable(
+  'test_phase2_ui',
+  files(
+    'tests/test_phase2_ui.cpp',
+    'src/editor.cpp',
+    'src/ui/timeline_view.cpp',
+    'src/ui/inspector.cpp',
+    'src/ui/colour_panel.cpp',
+    'src/ui/widgets.cpp',
+    'src/ui/glyphs.cpp',
+    'src/ui/theme.cpp',
+    'src/ui/render_util.cpp',
+  ),
+  dependencies: [gtkmm_dep, gdk_x11_dep, engine_dep, epoxy_dep, thread_dep],
+  install: false,
+)
+test('phase2_ui', test_phase2_ui, timeout: 60)
+
 # Fix 1: source monitor sound (shuttle resampling, the clock the picture follows).
 test_source_sound = executable(
   'test_source_sound',

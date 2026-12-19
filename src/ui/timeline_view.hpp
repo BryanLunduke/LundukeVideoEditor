@@ -57,10 +57,24 @@ public:
     bool trim_by_frames(int frames, std::string *what);
     std::string trim_target_name() const;
     sigc::signal<void(int, GdkEventButton *)> signal_clip_menu;
+    // Right-click a keyframe diamond: clip id, keyframe timeline time.
+    sigc::signal<void(int, lve::Micros, GdkEventButton *)> signal_key_menu;
+    // Right-click an empty gap on a track: track id, time in the gap.
+    sigc::signal<void(int, lve::Micros, GdkEventButton *)> signal_gap_menu;
     sigc::signal<void(int)> signal_clip_activate;  // double click
     sigc::signal<void(std::vector<std::string>, lve::Micros, int)> signal_drop;  // files, time, track
     sigc::signal<void(double)> signal_zoom_changed;
     sigc::signal<void(std::string)> signal_hint;  // status text
+    bool has_key_selection() const { return key_clip_ > 0 && key_time_ >= 0; }
+    int key_clip() const { return key_clip_; }
+    lve::Micros key_time() const { return key_time_; }
+    void clear_key_selection();
+    // Jump the playhead to the previous (-1) or next (+1) keyframe on the
+    // selected clip. False if there is none.
+    bool jump_key(int dir);
+    bool delete_selected_key();
+    bool add_key_at_playhead();
+    bool add_key_at(int clip, lve::Micros t);
     // A title or transition dragged from the bin: id ("title:<preset>",
     // "transition:<type>"), time, track, and for transitions the clip whose
     // cut it landed on (0 if none).
@@ -75,7 +89,7 @@ private:
         std::string short_name;
     };
     bool fit_pending_ = false;
-    enum class Drag { None, Scrub, Move, TrimIn, TrimOut, Volume, Box, MoveMany, FadeIn, FadeOut, VolPoint, Roll, Slip, Slide };
+    enum class Drag { None, Scrub, Move, TrimIn, TrimOut, Volume, Box, MoveMany, FadeIn, FadeOut, VolPoint, Key, Roll, Slip, Slide };
     // The last roll / slip / slide target (for numeric trims).
     Drag trim_mode_ = Drag::None;
     int trim_clip_ = 0;
@@ -97,6 +111,11 @@ private:
     int volume_point_at(double x, int y, int *index) const;
     int volume_line_at(double x, int y) const;
     int drag_key_ = -1;
+    // Picture keyframe diamond under the pointer: clip id, timeline time.
+    int key_diamond_at(double x, int y, lve::Micros *kt) const;
+    int key_clip_ = 0;
+    lve::Micros key_time_ = -1;
+    lve::Micros drag_key_from_ = -1;
     // Where a clip's fade handles sit.
     void fade_handles(const lve::Clip &c, const Row &r, double *in_x, double *out_x, double *cy) const;
     double x_of(lve::Micros t) const;
@@ -179,6 +198,7 @@ private:
     std::string snap_label_;
     int hover_clip_ = 0;
     int hover_edge_ = 0;
+    int hover_key_clip_ = 0;
     int drop_track_ = 0;
     lve::Micros drop_time_ = -1;
 

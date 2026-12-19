@@ -10,7 +10,8 @@ It is in the same family as Lunduke Paint and Lunduke Video: C++17, gtkmm-3 (GTK
 
 - **Projects:** `.lve` files (plain XML, media paths stored absolute and relative to the project), save and save as, recent files, autosave every minute, crash recovery at the next start, and undo/redo for every edit (300 steps).
 - **Media:** import from the dialog, by dragging files onto the window or the timeline, or with the `+` button; a media bin with thumbnails and search; Titles and Transitions tabs.
-- **Timeline:** video, overlay and audio tracks; move, trim, split (`S` or the razor tool), delete, ripple delete (`Shift+Delete`), snapping with a guide (`N` toggles, hold `Shift` to skip), zoom (`+`, `-`, `\` to fit), markers (`M`), In/Out points (`I`, `O`).
+- **Timeline:** video, overlay and audio tracks; move, trim, split (`S` or the razor tool), delete, ripple delete (`Shift+Delete`), snapping with a guide (`N` toggles, hold `Shift` to skip), zoom (`+`, `-`, `\` to fit), markers (`M`), In/Out points (`I`, `O`). Keyframe diamonds on a clip can be selected, dragged to retime, added and deleted; `[` and `]` jump to the previous and next keyframe. Right-click a gap to close it. The **Ripple** toggle is labelled and lights up when later clips will shift.
+- **Simple / Advanced:** a switcher on the toolbar and in View. Simple keeps cut, trim, titles, music, transitions, effects and Export. Advanced adds colour grading, sequences, scopes and interchange. The choice is remembered, and switching never changes the project.
 - **Linked audio and video:** clips keep their sound linked; unlink, detach audio, or `Alt`-drag to trim one side on its own.
 - **Tracks:** mute, solo, lock, hide and volume per track; add and remove tracks.
 - **Preview:** scrub, frame step (`Left`/`Right`), `Space`, `J`/`K`/`L` shuttle, Full/Half/Quarter quality, level meters, monitor volume, fullscreen (`F11`), and proxies that are made in the background so Half and Quarter stay smooth.

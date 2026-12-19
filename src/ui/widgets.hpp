@@ -80,4 +80,11 @@ int get_int(const std::string &key, int fallback);
 void set_int(const std::string &key, int value);
 bool get_bool(const std::string &key, bool fallback);
 void set_bool(const std::string &key, bool value);
+std::string get_string(const std::string &key, const std::string &fallback);
+void set_string(const std::string &key, const std::string &value);
 }  // namespace app_settings
+
+// Simple hides film/pro controls; Advanced shows everything. Persisted in
+// settings.ini. Switching never touches the project.
+bool simple_interface();
+void set_simple_interface(bool on);

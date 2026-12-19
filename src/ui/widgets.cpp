@@ -215,4 +215,19 @@ void set_bool(const std::string &key, bool value) {
     file().set_boolean("ui", key, value);
     save();
 }
+std::string get_string(const std::string &key, const std::string &fallback) {
+    try {
+        if (file().has_key("ui", key))
+            return file().get_string("ui", key);
+    } catch (...) {
+    }
+    return fallback;
+}
+void set_string(const std::string &key, const std::string &value) {
+    file().set_string("ui", key, value);
+    save();
+}
 }  // namespace app_settings
+
+bool simple_interface() { return app_settings::get_string("interface_mode", "advanced") == "simple"; }
+void set_simple_interface(bool on) { app_settings::set_string("interface_mode", on ? "simple" : "advanced"); }

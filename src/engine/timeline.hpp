@@ -231,6 +231,12 @@ struct Clip {
     // The un-keyed value of a property (what it is with no keys).
     double rest_value(const std::string &prop) const;
     const Effect *effect(const std::string &type) const;
+    // Unique keyframe times on the timeline, inside the clip, sorted.
+    std::vector<Micros> key_timeline_times() const;
+    // Previous / next keyframe on this clip relative to timeline time `now`
+    // (more than 1 ms away). -1 if there is none.
+    Micros prev_key_time(Micros now) const;
+    Micros next_key_time(Micros now) const;
 };
 
 struct Track {
@@ -431,6 +437,23 @@ public:
     // closes: later clips on the same tracks (and their partners) move left.
     // Returns false if nothing was removed. `rippled` says if the gap closed.
     bool remove(int clip_id, bool with_link = true, bool ripple = false, bool *rippled = nullptr);
+    // Empty space on a track at `at`: between two clips, or from the start
+    // of the track to the first clip. False if `at` is on a clip or after
+    // the last clip (trailing space is not a gap).
+    bool gap_at(int track_id, Micros at, Micros *gap_start, Micros *gap_end) const;
+    // Close the gap under `at` on `track_id`: later clips on that track
+    // (and linked partners if with_link) move left by the gap length.
+    // False, changing nothing, if there is no gap or a clip would overlap.
+    bool close_gap(int track_id, Micros at, bool with_link = true);
+    // Move every keyframe at timeline time `from` to `to`, clamped inside
+    // the clip. Keys of the same property already at `to` are replaced.
+    bool move_keys_at(int clip_id, Micros from, Micros to);
+    // Add a keyframe at timeline time t. Properties that already have keys
+    // get one at the current interpolated value; a clip with no keys gets
+    // opacity (picture) or volume (audio).
+    bool add_keys_at(int clip_id, Micros t);
+    // Remove every keyframe at timeline time t (within half a frame).
+    bool remove_keys_at(int clip_id, Micros t);
     // Change a clip's speed (and its linked partner's). The clip gets longer
     // or shorter from its start; later clips on the same tracks (and their
     // partners) move to make room or close up. False, changing nothing, if

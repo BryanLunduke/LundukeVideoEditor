@@ -36,6 +36,7 @@ public:
     void step(int frames);
     void seek(lve::Micros t);
     void set_quality(const std::string &id);  // "full", "half", "quarter"
+    void set_compact(bool on);
     std::string quality() const { return quality_.active(); }
     void set_compare(bool on);
     void set_safe_area(bool on);
@@ -116,6 +117,8 @@ private:
     Segmented quality_;
     // Start screen and busy note, over the picture.
     Gtk::Box start_screen_{Gtk::ORIENTATION_VERTICAL, 10};
+    Gtk::Box *start_buttons_ = nullptr;
+    Gtk::Button *start_sample_ = nullptr;
     Gtk::Box recent_box_{Gtk::ORIENTATION_HORIZONTAL, 4};
     Gtk::Box busy_{Gtk::ORIENTATION_HORIZONTAL, 10};
     Gtk::Spinner busy_spin_;
@@ -130,6 +133,7 @@ private:
     bool split_drag_ = false;
     bool guide_x_ = false, guide_y_ = false;
     Gtk::Scale volume_{Gtk::ORIENTATION_HORIZONTAL};
+    Gtk::Widget *vol_icon_ = nullptr;
     double unmuted_volume_ = -1;
     Gtk::Label speed_;
     sigc::connection tick_;

@@ -29,6 +29,10 @@ public:
     void show_effects_tab() { show_page("effects"); }
     void show_colour_tab() { show_page("colour"); }
     ColourPanel &colour() { return *colour_; }
+    // Simple mode hides the Colour tab (grade, LUT, interpret footage).
+    void set_simple_mode(bool on);
+    bool simple_mode() const { return simple_; }
+    void set_compact(bool on);
     sigc::signal<void(bool)> signal_compare;  // Before / After
     sigc::signal<void(lve::TransitionType)> signal_transition;  // "Starts with" picked
     sigc::signal<void()> signal_freeze;                         // "Freeze Frame" pressed
@@ -58,9 +62,10 @@ private:
     std::string effects_sig_;
 
     Segmented tabs_;
-    Gtk::ToggleButton *text_tab_ = nullptr;
+    Gtk::ToggleButton *text_tab_ = nullptr, *colour_tab_ = nullptr;
     Gtk::Stack stack_;
     ColourPanel *colour_ = nullptr;
+    bool simple_ = false;
 
     // Clip tab.
     Gtk::Box clip_box_{Gtk::ORIENTATION_VERTICAL, 10};

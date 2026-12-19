@@ -111,6 +111,33 @@ bool Clip::remove_key(const std::string &prop, Micros t, Micros tolerance) {
     return true;
 }
 
+std::vector<Micros> Clip::key_timeline_times() const {
+    std::set<Micros> times;
+    for (const auto &kv : keys)
+        for (const Key &k : kv.second) {
+            const Micros kt = key_to_timeline(k.t);
+            if (kt >= start && kt <= end())
+                times.insert(kt);
+        }
+    return {times.begin(), times.end()};
+}
+
+Micros Clip::prev_key_time(Micros now) const {
+    Micros best = -1;
+    for (Micros t : key_timeline_times())
+        if (t < now - 1000 && (best < 0 || t > best))
+            best = t;
+    return best;
+}
+
+Micros Clip::next_key_time(Micros now) const {
+    Micros best = -1;
+    for (Micros t : key_timeline_times())
+        if (t > now + 1000 && (best < 0 || t < best))
+            best = t;
+    return best;
+}
+
 void Project::touch() { revision_ = ++g_revision; }
 
 const Effect *Clip::effect(const std::string &type) const {
@@ -617,6 +644,161 @@ bool Project::remove(int clip_id, bool with_link, bool ripple, bool *rippled) {
     }
     erase(*this, ids);
     return true;
+}
+
+bool Project::gap_at(int track_id, Micros at, Micros *gap_start, Micros *gap_end) const {
+    const Track *t = track(track_id);
+    if (!t || t->clips.empty() || at < 0)
+        return false;
+    Micros a = 0, b = -1;
+    if (at < t->clips.front().start) {
+        a = 0;
+        b = t->clips.front().start;
+    } else {
+        for (std::size_t i = 0; i + 1 < t->clips.size(); ++i) {
+            if (at >= t->clips[i].end() && at < t->clips[i + 1].start) {
+                a = t->clips[i].end();
+                b = t->clips[i + 1].start;
+                break;
+            }
+        }
+    }
+    if (b <= a)
+        return false;
+    if (gap_start)
+        *gap_start = a;
+    if (gap_end)
+        *gap_end = b;
+    return true;
+}
+
+bool Project::close_gap(int track_id, Micros at, bool with_link) {
+    Micros gap_start = 0, gap_end = 0;
+    if (!gap_at(track_id, at, &gap_start, &gap_end))
+        return false;
+    const Track *tr = track(track_id);
+    if (!tr || tr->locked)
+        return false;
+    const Micros d = gap_end - gap_start;
+
+    auto apply = [&](bool links) -> bool {
+        Project tmp = *this;
+        std::set<int> shift;
+        for (const auto &k : tmp.track(track_id)->clips)
+            if (k.start >= gap_end)
+                shift.insert(k.id);
+        if (shift.empty())
+            return false;
+        if (links) {
+            for (int id : std::set<int>(shift)) {
+                const Clip *k = tmp.clip(id);
+                if (k && k->link)
+                    shift.insert(k->link);
+            }
+        }
+        for (int id : shift) {
+            if (!tmp.editable(id))
+                return false;
+            tmp.clip(id)->start -= d;
+            if (tmp.clip(id)->start < 0)
+                return false;
+        }
+        for (auto &t : tmp.tracks)
+            tmp.sort_track(t);
+        for (auto &t : tmp.tracks)
+            for (auto &k : t.clips)
+                if (k.transition > 0 && !tmp.previous_adjacent(k.id))
+                    k.transition = 0;
+        if (!tmp.validate().empty())
+            return false;
+        *this = std::move(tmp);
+        touch();
+        return true;
+    };
+
+    if (apply(with_link))
+        return true;
+    // A linked partner on another track is in the way: close this track only.
+    if (with_link)
+        return apply(false);
+    return false;
+}
+
+bool Project::move_keys_at(int clip_id, Micros from, Micros to) {
+    Clip *c = clip(clip_id);
+    if (!c || !editable(clip_id) || c->keys.empty())
+        return false;
+    const Micros tol = frame_time(1) / 2;
+    to = frame_floor(std::clamp(to, c->start, std::max(c->start, c->end() - 1)));
+    from = frame_floor(from);
+    if (std::llabs(from - to) <= tol)
+        return false;
+    std::vector<std::pair<std::string, double>> moved;
+    for (auto &kv : c->keys) {
+        for (const Key &k : kv.second) {
+            const Micros kt = c->key_to_timeline(k.t);
+            if (std::llabs(kt - from) <= tol)
+                moved.push_back({kv.first, k.v});
+        }
+    }
+    if (moved.empty())
+        return false;
+    for (const auto &m : moved)
+        c->remove_key(m.first, from, tol);
+    for (const auto &m : moved)
+        c->set_key(m.first, to, m.second, 0);
+    touch();
+    return true;
+}
+
+bool Project::add_keys_at(int clip_id, Micros t) {
+    Clip *c = clip(clip_id);
+    if (!c || !editable(clip_id))
+        return false;
+    t = frame_floor(std::clamp(t, c->start, std::max(c->start, c->end() - 1)));
+    const Micros tol = frame_time(1) / 2;
+    const Track *tr = track_of(clip_id);
+    const bool audio = tr && tr->kind == TrackKind::Audio;
+    std::vector<std::string> props;
+    if (c->keys.empty()) {
+        props.push_back(audio ? "volume" : "opacity");
+    } else {
+        for (const auto &kv : c->keys)
+            if (!kv.second.empty())
+                props.push_back(kv.first);
+    }
+    bool any = false;
+    for (const auto &prop : props) {
+        bool on = false;
+        if (c->has_keys(prop))
+            for (const Key &k : c->keys.at(prop))
+                if (std::llabs(c->key_to_timeline(k.t) - t) <= tol)
+                    on = true;
+        if (on)
+            continue;
+        c->set_key(prop, t, c->key_value(prop, t, c->rest_value(prop)), tol);
+        any = true;
+    }
+    if (any)
+        touch();
+    return any;
+}
+
+bool Project::remove_keys_at(int clip_id, Micros t) {
+    Clip *c = clip(clip_id);
+    if (!c || !editable(clip_id) || c->keys.empty())
+        return false;
+    const Micros tol = frame_time(1) / 2;
+    bool any = false;
+    std::vector<std::string> props;
+    for (const auto &kv : c->keys)
+        props.push_back(kv.first);
+    for (const auto &prop : props)
+        if (c->remove_key(prop, t, tol))
+            any = true;
+    if (any)
+        touch();
+    return any;
 }
 
 bool Project::interpret_rate(int clip_id, double fps, double file_fps) {

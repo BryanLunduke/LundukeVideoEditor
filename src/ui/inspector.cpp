@@ -40,7 +40,8 @@ Gtk::Label *row_label(const std::string &t) {
 
 Gtk::ScrolledWindow *scroller(Gtk::Widget &child) {
     auto *sc = Gtk::manage(new Gtk::ScrolledWindow());
-    sc->set_policy(Gtk::POLICY_NEVER, Gtk::POLICY_AUTOMATIC);
+    sc->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
+    sc->set_min_content_width(120);
     sc->add(child);
     return sc;
 }
@@ -57,11 +58,11 @@ const std::uint32_t kSwatches[] = {0xff39ff14, 0xff2fb344, 0xffffffff, 0xfff5d76
 Inspector::Inspector(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8), editor_(editor) {
     thumb_dispatch_.connect(sigc::mem_fun(*this, &Inspector::thumbs_ready));
     get_style_context()->add_class("lve-inspector");
-    set_size_request(300, -1);
+    set_size_request(180, -1);
     tabs_.add_item("clip", "Clip", "Size, position, sound and how the clip starts");
     text_tab_ = tabs_.add_item("text", "Text", "The title's words, look and animation");
     tabs_.add_item("effects", "Effects", "Colour, blur and sound effects for this clip");
-    tabs_.add_item("colour", "Colour", "Interpret footage, LUTs and the colour grade");
+    colour_tab_ = tabs_.add_item("colour", "Colour", "Interpret footage, LUTs and the colour grade");
     tabs_.set_active("clip");
     tabs_.set_margin_start(10);
     tabs_.set_margin_end(10);
@@ -94,7 +95,23 @@ Inspector::Inspector(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8), e
         w->set_no_show_all(true);
     }
     text_tab_->set_no_show_all(true);
+    colour_tab_->set_no_show_all(true);
+    set_simple_mode(simple_interface());
     sync();
+}
+
+void Inspector::set_compact(bool on) {
+    set_size_request(on ? 160 : 240, -1);
+    tabs_.set_margin_start(on ? 4 : 10);
+    tabs_.set_margin_end(on ? 4 : 10);
+}
+
+void Inspector::set_simple_mode(bool on) {
+    simple_ = on;
+    if (colour_tab_)
+        colour_tab_->set_visible(!on);
+    if (on && stack_.get_visible_child_name() == "colour")
+        show_page("clip");
 }
 
 void Inspector::key_edit(const std::string &prop, const std::string &label,
@@ -273,6 +290,8 @@ void Inspector::sync_anim() {
 
 void Inspector::show_page(const std::string &id) {
     if (id == "text" && text_tab_ && !text_tab_->get_visible())
+        return;
+    if (id == "colour" && (simple_ || (colour_tab_ && !colour_tab_->get_visible())))
         return;
     tabs_.set_active(id);
     stack_.set_visible_child(id);
@@ -1003,7 +1022,11 @@ void Inspector::sync() {
 
     const bool text = c && c->kind == ClipKind::Text;
     text_tab_->set_visible(text);
+    if (colour_tab_)
+        colour_tab_->set_visible(!simple_);
     if (!text && stack_.get_visible_child_name() == "text")
+        show_page("clip");
+    if (simple_ && stack_.get_visible_child_name() == "colour")
         show_page("clip");
     text_empty_.set_visible(!text);
     text_controls_.set_visible(text);

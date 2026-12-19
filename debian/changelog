@@ -1,3 +1,16 @@
+lunduke-video-editor (0.6.0~ux-1) UNRELEASED; urgency=medium
+
+  * Phase 2 usability and timeline (dev/test build):
+    - Simple / Advanced interface mode, persisted in settings.ini. Simple
+      keeps cut, trim, titles, music, transitions, basic effects and Export,
+      and hides colour grading, adjustment layers, sequences, interchange,
+      scopes and interpret/conform. Switching never changes the project.
+    - Keyframe diamonds on the timeline can be selected, dragged, added and
+      deleted; [ and ] jump to the previous and next keyframe.
+    - The ripple toggle is labelled Ripple; right-click a gap to close it.
+
+ -- Bryan Lunduke <bryanlunduke@gmail.com>  Sat, 19 Dec 2026 22:00:00 +0000
+
 lunduke-video-editor (0.6.0~perf-2) UNRELEASED; urgency=medium
 
   * Performance round 2 (dev/test build):
