@@ -9,14 +9,14 @@ It is in the same family as Lunduke Paint and Lunduke Video: C++17, gtkmm-3 (GTK
 ## What v0.1 does
 
 - **Projects:** `.lve` files (plain XML, media paths stored absolute and relative to the project), save and save as, recent files, autosave every minute, crash recovery at the next start, and undo/redo for every edit (300 steps).
-- **Media:** import from the dialog, by dragging files onto the window or the timeline, or with the `+` button; a media bin with thumbnails and search; Titles and Transitions tabs.
+- **Media:** import from the dialog, by dragging files onto the window or the timeline, or with the `+` button; a media bin with thumbnails, search, folders, colour labels, favourites, list view and sorting; Titles and Transitions tabs.
 - **Timeline:** video, overlay and audio tracks; move, trim, split (`S` or the razor tool), delete, ripple delete (`Shift+Delete`), snapping with a guide (`N` toggles, hold `Shift` to skip), zoom (`+`, `-`, `\` to fit), markers (`M`), In/Out points (`I`, `O`). Keyframe diamonds on a clip can be selected, dragged to retime, added and deleted; `[` and `]` jump to the previous and next keyframe. Right-click a gap to close it. The **Ripple** toggle is labelled and lights up when later clips will shift.
 - **Simple / Advanced:** a switcher on the toolbar and in View. Simple keeps cut, trim, titles, music, transitions, effects and Export. Advanced adds colour grading, sequences, scopes and interchange. The choice is remembered, and switching never changes the project.
 - **Linked audio and video:** clips keep their sound linked; unlink, detach audio, or `Alt`-drag to trim one side on its own.
 - **Tracks:** mute, solo, lock, hide and volume per track; add and remove tracks.
 - **Preview:** scrub, frame step (`Left`/`Right`), `Space`, `J`/`K`/`L` shuttle, Full/Half/Quarter quality, level meters, monitor volume, fullscreen (`F11`), and proxies that are made in the background so Half and Quarter stay smooth.
 - **Overlays:** text (title and subtitle, font, size, colours, outline, shadow, box, accent bar, animate in/out, presets such as Lower third) and images, moved and resized right on the preview with snapping to the centre, the edges and the safe area.
-- **Effects:** Brightness/Contrast, Colour, Blur, Sharpen, Vignette, Black & White, Sepia, Crop and Fade in/out for video; Volume, Fade in/out, Equalizer and Noise reduction for audio; plus a crossfade between clips; each with enable, reset and a Before/After split in the preview.
+- **Effects:** Brightness/Contrast, Colour, Blur, Sharpen, Vignette, Black & White, Sepia, Crop, Fade in/out, Chroma Key, Stabilize, Denoise, Retro CRT and Blurred fill for video; Volume, Fade in/out, Equalizer, Noise reduction, Compressor and Duck under voice for audio; clip pan and one-click normalize; plus a crossfade between clips; each with enable, reset and a Before/After split in the preview.
 - **Export:** presets (YouTube 1080p, YouTube 4K, Small/Web 720p, Open formats AV1 + Opus, Archive, Audio only) or custom format, size, frame rate, quality, speed, audio bitrate and loudness normalization (-14 LUFS); whole project or In/Out; progress with time left; Cancel. The output is written to a temporary file and only replaces an existing file when the export finishes.
 
 License: GPL-3.0-or-later. Copyright 2026 Bryan Lunduke.

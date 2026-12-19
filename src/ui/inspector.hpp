@@ -14,10 +14,10 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <thread>
-#include <map>
 #include <vector>
 
 class Inspector : public Gtk::Box {
@@ -39,6 +39,8 @@ public:
     sigc::signal<void()> signal_caption_style;                  // "Caption Style…" pressed
     // Add an effect to the selected clip (menus use it too).
     void add_effect(const std::string &type);
+    // Analyse the selected clip's audio off the UI thread and set its gain.
+    void normalize_clip();
 
 private:
     void show_page(const std::string &id);
@@ -100,9 +102,19 @@ private:
                   const std::function<bool(lve::Clip &, lve::Micros)> &fn);
     Card sound_card_{"Sound"};
     NumberSlider volume_{"Volume", 0, 400, 1, 0, "%"};  // 400 % = +12 dB
+    NumberSlider pan_{"Pan", -100, 100, 1, 0, "%"};
+    Gtk::Button *norm_btn_ = nullptr;
+    Gtk::CheckButton voice_track_{"Dialogue / voice track"};
+    Gtk::CheckButton duck_track_{"Duck under dialogue"};
     Gtk::Box link_row_{Gtk::ORIENTATION_HORIZONTAL, 6};
     Gtk::Label link_note_;
     Gtk::Button *link_btn_ = nullptr;
+    std::thread norm_thread_;
+    Glib::Dispatcher norm_dispatch_;
+    std::mutex norm_mutex_;
+    int norm_clip_ = 0;
+    double norm_gain_ = 1;
+    bool norm_busy_ = false;
     Card start_card_{"Starts with"};
     Gtk::ComboBoxText start_type_;
     Gtk::SpinButton *xfade_ = nullptr;

@@ -153,6 +153,18 @@ int fold_volume_effects(Project &p) {
 }
 
 int project_format_needed(const Project &p) {
+    if (!p.folders.empty())
+        return 4;
+    for (const auto &m : p.media)
+        if (m.folder || m.label || m.favorite)
+            return 4;
+    for (const auto &t : p.tracks) {
+        if (t.voice || t.duck)
+            return 4;
+        for (const auto &c : t.clips)
+            if (c.pan != 0.0)
+                return 4;
+    }
     if (!p.sequences.empty() || p.sequence_id != 1 || p.sequence_name != "Sequence 1")
         return 3;  // FW8
     if (p.precision != 8 || !p.output_lut.empty())
@@ -196,8 +208,14 @@ std::string project_to_xml(const Project &p, const std::string &base) {
         x += "  <media" + attr("path", m.path) + attr("rel", relative_path(m.path, base)) + attr("name", m.name) +
              attr("type", std::string(media_type_name(m.type))) + attr_i("duration", m.duration) +
              attr_i("width", m.width) + attr_i("height", m.height) + attr_i("audio", m.has_audio) +
-             attr_i("video", m.has_video) + attr("fps", m.fps) + attr("codecs", m.codecs) + "/>\n";
+             attr_i("video", m.has_video) + attr("fps", m.fps) + attr("codecs", m.codecs) +
+             (m.folder ? attr_i("folder", m.folder) : std::string()) +
+             (m.label ? attr_i("label", m.label) : std::string()) + (m.favorite ? attr_i("favorite", 1) : std::string()) +
+             (m.added ? attr_i("added", m.added) : std::string()) + "/>\n";
     }
+    for (const auto &f : p.folders)
+        x += "  <folder" + attr_i("id", f.id) + attr("name", f.name) +
+             (f.parent ? attr_i("parent", f.parent) : std::string()) + "/>\n";
     auto write_tracks = [&](const std::vector<Marker> &markers, const std::vector<Track> &tracks) {
     for (const auto &m : markers)
         x += "  <marker" + attr_i("t", m.time) + attr("name", m.name) + "/>\n";
@@ -206,6 +224,10 @@ std::string project_to_xml(const Project &p, const std::string &base) {
              attr("volume", t.volume) + attr_i("muted", t.muted) + attr_i("solo", t.solo) + attr_i("locked", t.locked) +
              attr_i("hidden", t.hidden) + (t.captions ? attr_i("captions", 1) + attr_i("caption-place", t.caption_place) : std::string()) +
              (t.lut.empty() ? std::string() : attr("lut", t.lut) + attr("lut-rel", relative_path(t.lut, base))) +
+             (t.voice ? attr_i("voice", 1) : std::string()) + (t.duck ? attr_i("duck", 1) : std::string()) +
+             (t.duck ? attr("duck-amount", t.duck_amount) + attr("duck-attack", t.duck_attack) +
+                           attr("duck-release", t.duck_release)
+                     : std::string()) +
              ">\n";
         if (t.captions) {
             const TextStyle &s = t.caption_style;
@@ -225,6 +247,7 @@ std::string project_to_xml(const Project &p, const std::string &base) {
                  attr_i("length", c.source_length) + attr_i("link", c.link) + attr_i("pair", c.pair) +
                  attr_i("fit", c.fit) + (c.fill ? attr_i("fill", 1) : std::string()) + attr("x", c.xf.x) + attr("y", c.xf.y) + attr("scale", c.xf.scale) +
                  attr("opacity", c.xf.opacity) + attr("rotation", c.xf.rotation) + attr("volume", c.volume) +
+                 (c.pan != 0.0 ? attr("pan", c.pan) : std::string()) +
                  attr_i("transition", c.transition) + (c.speed != 1.0 ? attr("speed", c.speed) : std::string()) +
                  (c.hold > 0 ? attr_i("hold", c.hold) : std::string()) +
                  (c.transition_type != TransitionType::Crossfade
@@ -416,7 +439,19 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
         m.has_video = get_i(n, v, "video", 0) != 0;
         m.fps = get_d(n, v, "fps", 0);
         m.codecs = get_s(n, v, "codecs");
+        m.folder = int(get_i(n, v, "folder", 0));
+        m.label = int(std::clamp<long long>(get_i(n, v, "label", 0), 0, 7));
+        m.favorite = get_i(n, v, "favorite", 0) != 0;
+        m.added = get_i(n, v, "added", 0);
         p.media.push_back(m);
+    } else if (std::strcmp(el, "folder") == 0) {
+        MediaFolder f;
+        f.id = int(get_i(n, v, "id", 0));
+        f.name = get_s(n, v, "name", "Folder");
+        f.parent = int(get_i(n, v, "parent", 0));
+        if (f.id > 0)
+            p.folders.push_back(f);
+        st.max_id = std::max(st.max_id, f.id);
     } else if (std::strcmp(el, "sequence") == 0) {
         Sequence sq;
         sq.id = int(get_i(n, v, "id", 0));
@@ -439,6 +474,11 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
         t.solo = get_i(n, v, "solo", 0) != 0;
         t.locked = get_i(n, v, "locked", 0) != 0;
         t.hidden = get_i(n, v, "hidden", 0) != 0;
+        t.voice = t.kind == TrackKind::Audio && get_i(n, v, "voice", 0) != 0;
+        t.duck = t.kind == TrackKind::Audio && get_i(n, v, "duck", 0) != 0;
+        t.duck_amount = get_d(n, v, "duck-amount", 12);
+        t.duck_attack = get_d(n, v, "duck-attack", 0.04);
+        t.duck_release = get_d(n, v, "duck-release", 0.28);
         t.captions = t.kind == TrackKind::Overlay && get_i(n, v, "captions", 0) != 0;
         t.caption_place = int(std::clamp<long long>(get_i(n, v, "caption-place", 0), 0, 1));
         if (get(n, v, "lut") || get(n, v, "lut-rel"))
@@ -478,6 +518,7 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
         c.xf.opacity = get_d(n, v, "opacity", 1);
         c.xf.rotation = get_d(n, v, "rotation", 0);
         c.volume = get_d(n, v, "volume", 1);
+        c.pan = std::clamp(get_d(n, v, "pan", 0), -1.0, 1.0);
         c.transition = get_i(n, v, "transition", 0);
         c.speed = finite_clamp(get_d(n, v, "speed", 1.0), Project::kMinSpeed, Project::kMaxSpeed, 1.0);
         c.hold = std::max<long long>(0, get_i(n, v, "hold", 0));

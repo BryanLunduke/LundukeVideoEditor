@@ -171,6 +171,7 @@ struct Clip {
     bool fill = false;
     Transform xf;
     double volume = 1.0;  // audio clips
+    double pan = 0.0;     // -1 left .. 0 centre .. +1 right
     TextStyle text;       // text clips
     std::vector<Effect> effects;
     // Transition from the clip before it on the same track (0 = a cut).
@@ -258,6 +259,12 @@ struct Track {
     std::string lut;
     TextStyle caption_style = default_caption_style();
     int caption_place = 0;  // 0 bottom, 1 top
+    // Phase 3 ducking: a voice/dialogue track, and a bed that dips under it.
+    bool voice = false;
+    bool duck = false;
+    double duck_amount = 12;     // dB of reduction while voice is active
+    double duck_attack = 0.04;   // seconds
+    double duck_release = 0.28;  // seconds
 
     bool picture() const { return kind != TrackKind::Audio; }
 };
@@ -331,6 +338,17 @@ struct MediaItem {
     double fps = 0;
     std::string codecs;  // "H.264 + AAC"
     bool pending = false;  // probe still running (not saved)
+    int folder = 0;        // MediaFolder id, 0 = the bin root
+    int label = 0;         // 0 none, 1..7 colour labels
+    bool favorite = false;
+    Micros added = 0;      // when it entered the bin (unix microseconds)
+};
+
+// A folder in the media bin. parent 0 = the bin root.
+struct MediaFolder {
+    int id = 0;
+    std::string name;
+    int parent = 0;
 };
 
 class Project {
@@ -356,6 +374,7 @@ public:
     std::vector<Track> tracks;
     std::vector<Marker> markers;  // sorted by time
     std::vector<MediaItem> media;
+    std::vector<MediaFolder> folders;
     Micros in_point = -1;   // export range, -1 = not set
     Micros out_point = -1;
     // FW8: the sequence being edited (tracks, markers and range above) and
@@ -551,6 +570,14 @@ public:
     int relink(const std::string &from, const MediaItem &item);
     // Media paths (bin and clips) that are not on this computer.
     std::vector<std::string> missing_media() const;
+    MediaItem *media_item_mut(const std::string &path);
+    int add_folder(const std::string &name, int parent = 0);
+    bool rename_folder(int id, const std::string &name);
+    bool delete_folder(int id);  // items and child folders move to the parent
+    bool move_media_to_folder(const std::string &path, int folder);
+    bool set_media_label(const std::string &path, int label);
+    bool set_media_favorite(const std::string &path, bool on);
+    const MediaFolder *folder(int id) const;
 
     Micros duration() const;
     double fps() const { return double(fps_num) / fps_den; }

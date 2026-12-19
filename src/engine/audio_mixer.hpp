@@ -62,7 +62,7 @@ private:
         std::string fx_key;
         std::array<Biquad, 3> eq;
         bool eq_on = false;
-        AVFilterGraph *dn = nullptr;  // noise reduction
+        AVFilterGraph *dn = nullptr;  // noise reduction, compressor, speed
         AVFilterContext *dn_in = nullptr, *dn_out = nullptr;
         std::int64_t dn_fed = 0;  // next source sample to feed
         std::int64_t dn_pts = 0;
@@ -96,6 +96,8 @@ private:
     std::vector<float> scratch_;
     std::vector<float> scratch2_;
     std::array<std::atomic<float>, 2> peaks_{};
+    double duck_env_ = 1.0;    // current bed gain, 1 = no duck
+    double voice_hold_ = 0.0;  // last voice peak
 };
 
 }  // namespace lve

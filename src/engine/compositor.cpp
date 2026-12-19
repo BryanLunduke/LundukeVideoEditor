@@ -719,7 +719,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
     g->graph->scale_sws_opts = av_strdup(sws);
 
     std::string desc;
-    char buf[640];
+    char buf[1024];
     const Clip *base = layers.empty() ? nullptr : layers.front().clip;
     const bool media_base = base && base->kind == ClipKind::Media && base->fit && !rotated(*base) && !base->moves() &&
                             (layers.front().outgoing || !project_.needs_alpha(*base));
@@ -790,7 +790,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             bool fx = false;
             if (opt_.effects)
                 for (const auto &e : c.effects)
-                    fx |= !video_filter(e, opt_.scale, f->width, f->height).empty();
+                    fx |= !video_filter(e, opt_.scale, f->width, f->height, &c).empty();
             const char *noconv = std::getenv("LVE_NO_STILL_PRECONVERT");
             in.preconv = !fx && !(opt_.effects && clip_crop(c).any()) && !c.has_keys("scale") &&
                          !(noconv && *noconv == '1');
@@ -919,7 +919,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             // scaled to the size at the clip's biggest zoom; the effects run
             // there and the live scale follows.
             in.zoom_live = c.has_keys("scale") && !in.outgoing && !project_.needs_alpha(c) && !rotated(c) &&
-                           cs.empty() &&
+                           cs.empty() && !(opt_.effects && clip_blurfill(c)) &&
                            (!opt_.effects || (grade_filter(c.grade, work_).empty() && (!ztr || ztr->lut.empty())));
             fx_ahead = in.zoom_live && opt_.effects && !c.effects.empty();
             if (fx_ahead) {
@@ -936,13 +936,28 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
                 }
                 const double fs = opt_.scale * double(mw) / std::max(1, unzoomed.w);
                 for (const auto &e : c.effects) {
-                    const std::string f = video_filter(e, fs, mw, mh);
+                    const std::string f = video_filter(e, fs, mw, mh, &c);
                     if (!f.empty())
                         parts.push_back(f);
                 }
             }
             in.built_zoom = zoom;
-            if (in.zoom_live) {
+            const bool fill_blur = opt_.effects && clip_blurfill(c) && !in.outgoing;
+            if (fill_blur) {
+                // Cover the frame with a blurred copy, then fit the sharp
+                // picture in the centre (portrait clips on a landscape film).
+                const double sigma = clip_blurfill_sigma(c, opt_.scale);
+                std::snprintf(buf, sizeof buf,
+                              "split[bfg%s][bbg%s];[bbg%s]scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
+                              "gblur=sigma=%.3f,setsar=1[bb%s];[bfg%s]scale=%d:%d:force_original_aspect_ratio=decrease,"
+                              "setsar=1[ff%s];[bb%s][ff%s]overlay=(W-w)/2:(H-h)/2",
+                              si.c_str(), si.c_str(), si.c_str(), cw_, ch_, cw_, ch_, std::max(0.4, sigma), si.c_str(),
+                              si.c_str(), cw_, ch_, si.c_str(), si.c_str(), si.c_str());
+                pl.w = cw_;
+                pl.h = ch_;
+                pl.x = 0;
+                pl.y = 0;
+            } else if (in.zoom_live) {
                 in.base_x = unzoomed.x;
                 in.base_y = unzoomed.y;
                 in.base_w = unzoomed.w;
@@ -990,12 +1005,22 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
         std::vector<std::string> fx;
         if (opt_.effects && !fx_ahead)
             for (const auto &e : c.effects) {
-                const std::string f = video_filter(e, opt_.scale, pl.w, pl.h);
+                const std::string f = video_filter(e, opt_.scale, pl.w, pl.h, &c);
                 if (!f.empty())
                     fx.push_back(f);
             }
+        if (opt_.effects && clip_chroma(c))
+            fx.push_back(std::string("format=") + av_get_pix_fmt_name(work_alpha_));
         const bool is_base = media_base && i == 0;
-        const bool alpha_plane = !in.still && !in.outgoing && project_.needs_alpha(c);
+        // Chroma key already carries its own alpha; a solid opacity plane
+        // would alphamerge it away. Opacity below 1 is baked into that alpha.
+        const bool chroma = opt_.effects && clip_chroma(c);
+        const bool alpha_plane = !in.still && !in.outgoing && project_.needs_alpha(c) && !chroma;
+        if (chroma && c.xf.opacity < 0.999) {
+            char abuf[64];
+            std::snprintf(abuf, sizeof abuf, "colorchannelmixer=aa=%.4f", std::clamp(c.xf.opacity, 0.0, 1.0));
+            fx.push_back(abuf);
+        }
         const bool rot = rotated(c);
         std::string joined;
         for (const auto &p : parts)

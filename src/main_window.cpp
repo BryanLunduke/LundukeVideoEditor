@@ -504,6 +504,10 @@ void MainWindow::build_actions() {
             return true;
         });
     });
+    add_action("normalize-clip", [this] {
+        if (inspector_)
+            inspector_->normalize_clip();
+    });
     add_action("add-video-track", [this] { cmd_add_track(TrackKind::Video); });
     add_action("add-overlay-track", [this] { cmd_add_track(TrackKind::Overlay); });
     add_action("add-audio-track", [this] { cmd_add_track(TrackKind::Audio); });
@@ -712,6 +716,7 @@ void MainWindow::build_menu() {
     sep(*clip);
     item(*clip, "Add _Text", "add-text", "t");
     item(*clip, "Reset _Placement", "reset-placement");
+    item(*clip, "_Normalize Clip Audio", "normalize-clip");
     item(*clip, "Add _Keyframe at Playhead", "add-key");
     item(*clip, "_Previous Keyframe", "prev-key", "bracketleft");
     item(*clip, "_Next Keyframe", "next-key", "bracketright");
@@ -1107,6 +1112,7 @@ void MainWindow::update_actions() {
     enable("import-edl", !simple_mode_);
     enable("no-crossfade", editable && c->transition > 0);
     enable("reset-placement", editable && c->kind != ClipKind::Text && p.track_of(id)->picture());
+    enable("normalize-clip", editable && c && p.track_of(id) && p.track_of(id)->kind == TrackKind::Audio);
     enable("export", p.duration() > 0);
     for (const char *a : {"export-edl", "export-fcpxml", "export-otio"})
         enable(a, !simple_mode_ && !edl_tracks(p).empty());

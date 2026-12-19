@@ -605,6 +605,34 @@ test_phase2_ui = executable(
 )
 test('phase2_ui', test_phase2_ui, timeout: 60)
 
+# Phase 3: effects pack, clip audio tools, media bin organisation.
+test_phase3 = executable(
+  'test_phase3',
+  files('tests/test_phase3.cpp', 'src/editor.cpp'),
+  dependencies: [gtkmm_dep, engine_dep],
+  install: false,
+)
+test('phase3', test_phase3, timeout: 300, is_parallel: false)
+
+test_phase3_ui = executable(
+  'test_phase3_ui',
+  files(
+    'tests/test_phase3_ui.cpp',
+    'src/editor.cpp',
+    'src/ui/media_bin.cpp',
+    'src/ui/timeline_view.cpp',
+    'src/ui/inspector.cpp',
+    'src/ui/colour_panel.cpp',
+    'src/ui/widgets.cpp',
+    'src/ui/glyphs.cpp',
+    'src/ui/theme.cpp',
+    'src/ui/render_util.cpp',
+  ),
+  dependencies: [gtkmm_dep, gdk_x11_dep, engine_dep, epoxy_dep, thread_dep],
+  install: false,
+)
+test('phase3_ui', test_phase3_ui, timeout: 60)
+
 # Fix 1: source monitor sound (shuttle resampling, the clock the picture follows).
 test_source_sound = executable(
   'test_source_sound',

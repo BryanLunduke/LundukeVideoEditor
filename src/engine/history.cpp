@@ -55,7 +55,7 @@ bool clip_equal(const Clip &a, const Clip &b) {
     return a.id == b.id && a.kind == b.kind && a.path == b.path && a.name == b.name && a.in == b.in && a.out == b.out &&
            a.start == b.start && a.source_length == b.source_length && a.link == b.link && a.pair == b.pair &&
            a.fit == b.fit && a.fill == b.fill && a.xf.x == b.xf.x && a.xf.y == b.xf.y && a.xf.scale == b.xf.scale &&
-           a.xf.opacity == b.xf.opacity && a.xf.rotation == b.xf.rotation && a.volume == b.volume &&
+           a.xf.opacity == b.xf.opacity && a.xf.rotation == b.xf.rotation && a.volume == b.volume && a.pan == b.pan &&
            text_equal(a.text, b.text) && a.effects == b.effects && a.transition == b.transition &&
            a.transition_type == b.transition_type && a.speed == b.speed && a.hold == b.hold && a.keys == b.keys &&
            a.interp == b.interp && a.grade == b.grade;
@@ -64,8 +64,9 @@ bool clip_equal(const Clip &a, const Clip &b) {
 bool track_equal(const Track &a, const Track &b) {
     if (a.id != b.id || a.kind != b.kind || a.name != b.name || a.volume != b.volume || a.muted != b.muted ||
         a.solo != b.solo || a.locked != b.locked || a.hidden != b.hidden || a.captions != b.captions || a.lut != b.lut ||
-        a.caption_place != b.caption_place || !text_equal(a.caption_style, b.caption_style) ||
-        a.clips.size() != b.clips.size())
+        a.caption_place != b.caption_place || !text_equal(a.caption_style, b.caption_style) || a.voice != b.voice ||
+        a.duck != b.duck || a.duck_amount != b.duck_amount || a.duck_attack != b.duck_attack ||
+        a.duck_release != b.duck_release || a.clips.size() != b.clips.size())
         return false;
     for (std::size_t i = 0; i < a.clips.size(); ++i)
         if (!clip_equal(a.clips[i], b.clips[i]))

@@ -13,6 +13,7 @@
 
 #include <map>
 #include <string>
+#include <vector>
 
 class MediaBin : public Gtk::Box {
 public:
@@ -25,13 +26,26 @@ public:
     sigc::signal<void(std::string)> signal_locate;  // find a missing file
     sigc::signal<void(std::string)> signal_remove;  // take it out of the project
 
+    // Tests: current folder, view and sort.
+    int current_folder() const { return folder_; }
+    bool list_view() const { return list_; }
+    std::string sort_key() const { return sort_; }
+
 private:
     void rebuild();
+    void rebuild_folders();
     void build_titles();
     void build_transitions();
     Gtk::Widget *make_tile(const lve::MediaItem &m);
+    Gtk::Widget *make_list_row(const lve::MediaItem &m);
+    Gtk::Widget *make_folder_tile(const lve::MediaFolder &f);
     Glib::RefPtr<Gdk::Pixbuf> strip_for(const std::string &path, lve::ThumbStrip &info);
     void make_draggable(Gtk::Widget &w, const std::string &payload);
+    void make_folder_drop(Gtk::Widget &w, int folder);
+    bool visible_item(const lve::MediaItem &m, const Glib::ustring &q) const;
+    std::vector<lve::MediaItem> shown_items() const;
+    void prompt_new_folder();
+    void prompt_rename_folder(int id);
 
     Editor &editor_;
     Segmented tabs_;
@@ -40,7 +54,17 @@ private:
     Gtk::Box empty_{Gtk::ORIENTATION_VERTICAL, 8};
     Gtk::ScrolledWindow media_scroll_, titles_scroll_, transitions_scroll_;
     Gtk::FlowBox media_box_, titles_box_, transitions_box_;
+    Gtk::ListBox media_list_;
     Gtk::SearchEntry search_;
+    Gtk::Box tools_{Gtk::ORIENTATION_HORIZONTAL, 4};
+    Gtk::Box folders_{Gtk::ORIENTATION_HORIZONTAL, 4};
+    Gtk::ComboBoxText sort_box_;
+    Gtk::ComboBoxText filter_box_;
+    Gtk::ToggleButton *fav_btn_ = nullptr;
+    Gtk::ToggleButton *list_btn_ = nullptr;
+    Gtk::Button *folder_btn_ = nullptr;
+    Gtk::Button *up_btn_ = nullptr;
+    Gtk::Label crumb_;
     Gtk::Label *empty_hint_ = nullptr;
     std::string signature_;    // rebuild tiles only when the media list changes
     std::string selected_;     // path of the selected tile
@@ -48,4 +72,11 @@ private:
     sigc::connection changed_, media_;
     Gtk::Menu menu_;
     void tile_menu(const std::string &path, GdkEventButton *e);
+    void folder_menu(int id, GdkEventButton *e);
+    int folder_ = 0;
+    bool list_ = false;
+    bool favorites_only_ = false;
+    int label_filter_ = 0;
+    std::string sort_ = "name";
+    bool compact_ = false;
 };
