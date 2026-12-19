@@ -86,7 +86,9 @@ int main() {
             budget.checkpoint(big, "b" + std::to_string(i));
             big.markers.push_back({Micros(i) * S, ""});
         }
-        CHECK(budget.undo_size() == 4);
+        // Round 2 shares unchanged tracks, so more marker-only steps fit
+        // than a full-project copy would; the newest step is still kept.
+        CHECK(budget.undo_size() >= 4);
         CHECK(budget.undo_label() == "b19");
         CHECK(budget.bytes() <= one * 4 + one / 2 + 4096);
         // Undo and redo move snapshots across without losing count.

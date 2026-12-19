@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 using namespace lve;
 using Clock = std::chrono::steady_clock;
@@ -407,13 +408,30 @@ void PreviewPanel::on_frame() {
         editor_.set_playhead(f.time, true);
     if (on_picture)
         on_picture(f.frame.get());
-    if (overlay_mode_ != "off" && f.frame->format == AV_PIX_FMT_RGBA && av_frame_make_writable(f.frame.get()) >= 0) {
-        if (overlay_mode_ == "zebra")
-            lve::apply_zebra(f.frame.get(), zebra_ire_, engine_->playing() ? (zebra_phase_ += 2) : 0);
-        else
-            lve::apply_false_colour(f.frame.get());
+    const int phase = engine_->playing() ? (zebra_phase_ += 2) : 0;
+    area_.set_overlay(overlay_mode_, zebra_ire_, phase);
+    if (!area_.shaders_ok()) {
+        if (f.compare && f.before && f.frame && f.before->width == f.frame->width) {
+            av_frame_make_writable(f.frame.get());
+            const int half = std::clamp(int(f.frame->width * f.compare_split), 0, f.frame->width);
+            for (int y = 0; y < f.frame->height; ++y) {
+                std::uint8_t *dst = f.frame->data[0] + std::ptrdiff_t(y) * f.frame->linesize[0];
+                const std::uint8_t *src = f.before->data[0] + std::ptrdiff_t(y) * f.before->linesize[0];
+                std::memcpy(dst, src, std::size_t(half) * 4);
+            }
+        }
+        if (overlay_mode_ != "off" && f.frame->format == AV_PIX_FMT_RGBA && av_frame_make_writable(f.frame.get()) >= 0) {
+            if (overlay_mode_ == "zebra")
+                lve::apply_zebra(f.frame.get(), zebra_ire_, phase);
+            else
+                lve::apply_false_colour(f.frame.get());
+        }
+        area_.show_frame(std::move(f.frame));
+    } else if (f.compare && f.before) {
+        area_.show_compare(std::move(f.frame), std::move(f.before), f.compare_split);
+    } else {
+        area_.show_frame(std::move(f.frame));
     }
-    area_.show_frame(std::move(f.frame));
     if (f.seek_id && f.seek_id == shown_seek_)
         shown_seek_ = ~0ull;  // mark: shown at the next draw
 }

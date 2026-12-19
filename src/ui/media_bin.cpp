@@ -201,7 +201,8 @@ Glib::RefPtr<Gdk::Pixbuf> MediaBin::strip_for(const std::string &path, ThumbStri
 Gtk::Widget *MediaBin::make_tile(const MediaItem &m) {
     auto *ev = Gtk::manage(new Gtk::EventBox());
     // Review-1 V5: an offline file says how to fix it here, not on the tile.
-    const std::string tip = m.name + (m.codecs.empty() ? "" : "\n" + m.codecs) + "\nDouble-click to add at the playhead";
+    const std::string tip = m.pending ? m.name + "\nReading this file…"
+                                      : m.name + (m.codecs.empty() ? "" : "\n" + m.codecs) + "\nDouble-click to add at the playhead";
     ev->set_has_tooltip(true);
     ev->signal_query_tooltip().connect(
         [tip, path = m.path](int, int, bool, const Glib::RefPtr<Gtk::Tooltip> &t) {
@@ -284,6 +285,20 @@ Gtk::Widget *MediaBin::make_tile(const MediaItem &m) {
             cr->set_source_rgb(1, 1, 1);
             cr->move_to(w - bw, h - 9);
             cr->show_text(d);
+        }
+        const MediaItem *live = editor_.project.media_item(path);
+        if (live && live->pending) {
+            cr->set_source_rgba(0.08, 0.10, 0.14, 0.55);
+            theme::rounded_rect(cr, 0, 0, w, h, 7);
+            cr->fill();
+            cr->select_font_face("Sans", Cairo::FONT_SLANT_NORMAL, Cairo::FONT_WEIGHT_BOLD);
+            cr->set_font_size(10);
+            Cairo::TextExtents te;
+            const std::string rd = "Reading…";
+            cr->get_text_extents(rd, te);
+            cr->set_source_rgb(1, 1, 1);
+            cr->move_to(std::max(4.0, (w - te.x_advance) / 2), h / 2 + 4);
+            cr->show_text(rd);
         }
         // A file that is not on this computer: red wash and a label.
         if (!Glib::file_test(path, Glib::FILE_TEST_EXISTS)) {
@@ -408,7 +423,7 @@ void MediaBin::rebuild() {
     const std::string q = search_.get_text().lowercase();
     std::string sig = q + "\n";
     for (const auto &m : editor_.project.media)
-        sig += m.path + "|" + std::to_string(m.duration) + "\n";
+        sig += m.path + "|" + std::to_string(m.duration) + "|" + (m.pending ? "1" : "0") + "\n";
     if (sig == signature_) {
         media_box_.queue_draw();
         return;

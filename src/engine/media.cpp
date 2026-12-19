@@ -4,14 +4,18 @@
 
 extern "C" {
 #include <libavutil/display.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/pixdesc.h>
 }
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <unistd.h>
 
 namespace lve {
 
@@ -32,6 +36,18 @@ AVCodecContext *open_decoder(AVStream *st, int threads) {
     ctx->pkt_timebase = st->time_base;
     check(avcodec_open2(ctx, codec, nullptr), "open decoder");
     return ctx;
+}
+
+bool hw_decode_wanted() {
+    if (const char *off = std::getenv("LVE_HW_DECODE"); off && *off == '0')
+        return false;
+    return true;
+}
+
+std::string vaapi_device_path() {
+    if (const char *env = std::getenv("LVE_VAAPI_DEVICE"); env && *env)
+        return env;
+    return "/dev/dri/renderD128";
 }
 
 }  // namespace
@@ -55,6 +71,55 @@ int stream_rotation(const AVStream *st) {
 
 // ---------------------------------------------------------------- video
 
+AVPixelFormat VideoSource::hw_get_format(AVCodecContext *ctx, const AVPixelFormat *fmts) {
+    const auto want = AVPixelFormat(reinterpret_cast<std::intptr_t>(ctx->opaque));
+    for (const AVPixelFormat *p = fmts; *p != AV_PIX_FMT_NONE; ++p)
+        if (*p == want)
+            return *p;
+    return fmts[0];
+}
+
+bool VideoSource::open_hardware() {
+    if (!hw_decode_wanted() || !dec_)
+        return false;
+    const AVCodec *codec = dec_->codec;
+    if (!codec)
+        return false;
+    AVPixelFormat hw = AV_PIX_FMT_NONE;
+    for (int i = 0;; ++i) {
+        const AVCodecHWConfig *cfg = avcodec_get_hw_config(codec, i);
+        if (!cfg)
+            break;
+        if ((cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) && cfg->device_type == AV_HWDEVICE_TYPE_VAAPI) {
+            hw = cfg->pix_fmt;
+            break;
+        }
+    }
+    if (hw == AV_PIX_FMT_NONE)
+        return false;
+    if (access(vaapi_device_path().c_str(), R_OK) != 0)
+        return false;
+    if (av_hwdevice_ctx_create(&hw_device_, AV_HWDEVICE_TYPE_VAAPI, vaapi_device_path().c_str(), nullptr, 0) < 0) {
+        hw_device_ = nullptr;
+        return false;
+    }
+    hw_pix_fmt_ = hw;
+    dec_->hw_device_ctx = av_buffer_ref(hw_device_);
+    dec_->opaque = reinterpret_cast<void *>(static_cast<std::intptr_t>(hw));
+    dec_->get_format = hw_get_format;
+    return true;
+}
+
+bool VideoSource::download_hw(AVFrame *hw, AVFrame *sw) {
+    if (!hw || !sw)
+        return false;
+    av_frame_unref(sw);
+    if (av_hwframe_transfer_data(sw, hw, 0) < 0)
+        return false;
+    av_frame_copy_props(sw, hw);
+    return sw->width > 0 && sw->height > 0;
+}
+
 VideoSource::VideoSource(const std::string &path, int threads) {
     open_input(path, &fmt_);
     stream_ = av_find_best_stream(fmt_, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
@@ -63,9 +128,33 @@ VideoSource::VideoSource(const std::string &path, int threads) {
     for (unsigned i = 0; i < fmt_->nb_streams; ++i)
         if (int(i) != stream_)
             fmt_->streams[i]->discard = AVDISCARD_ALL;
-    dec_ = open_decoder(fmt_->streams[stream_], threads);
+    AVStream *st = fmt_->streams[stream_];
+    const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
+    if (!codec)
+        throw AvError("no decoder for stream");
+    dec_ = avcodec_alloc_context3(codec);
+    check(avcodec_parameters_to_context(dec_, st->codecpar), "decoder params");
+    dec_->thread_count = threads;
+    dec_->pkt_timebase = st->time_base;
+    const bool want_hw = open_hardware();
+    int opened = avcodec_open2(dec_, codec, nullptr);
+    if (opened < 0 && want_hw) {
+        // VA-API would not open this codec/profile: software instead.
+        avcodec_free_context(&dec_);
+        av_buffer_unref(&hw_device_);
+        hw_pix_fmt_ = AV_PIX_FMT_NONE;
+        dec_ = avcodec_alloc_context3(codec);
+        check(avcodec_parameters_to_context(dec_, st->codecpar), "decoder params");
+        dec_->thread_count = threads;
+        dec_->pkt_timebase = st->time_base;
+        opened = avcodec_open2(dec_, codec, nullptr);
+    }
+    check(opened, "open decoder");
+    sw_pix_fmt_ = dec_->sw_pix_fmt != AV_PIX_FMT_NONE ? dec_->sw_pix_fmt : AVPixelFormat(st->codecpar->format);
+    if (sw_pix_fmt_ == AV_PIX_FMT_NONE)
+        sw_pix_fmt_ = dec_->pix_fmt;
     pkt_ = av_packet_alloc();
-    rotation_ = stream_rotation(fmt_->streams[stream_]);
+    rotation_ = stream_rotation(st);
     const AVRational fr = frame_rate();
     if (fr.num > 0 && fr.den > 0)
         frame_dur_ = std::max<Micros>(1000, av_rescale(kSecond, fr.den, fr.num));
@@ -74,47 +163,108 @@ VideoSource::VideoSource(const std::string &path, int threads) {
 void VideoSource::set_frame_cache_bytes(std::size_t bytes) {
     cache_budget_ = bytes;
     while (!cache_.empty() && cache_bytes_ > cache_budget_) {
-        const AVFrame *f = cache_.front().frame.get();
-        cache_bytes_ -= std::size_t(std::max(0, av_image_get_buffer_size(AVPixelFormat(f->format), f->width, f->height, 1)));
-        cache_.pop_front();
+        auto oldest = cache_.begin();
+        for (auto it = cache_.begin(); it != cache_.end(); ++it)
+            if (it->second.tick < oldest->second.tick)
+                oldest = it;
+        cache_bytes_ -= std::size_t(std::max(
+            0, av_image_get_buffer_size(AVPixelFormat(oldest->second.frame->format), oldest->second.frame->width,
+                                        oldest->second.frame->height, 1)));
+        cache_.erase(oldest);
     }
+}
+
+void VideoSource::set_shared_cache(SharedFrameCache *cache) {
+    if (shared_ && shared_ != cache)
+        shared_->drop(this);
+    shared_ = cache;
+}
+
+void VideoSource::set_cache_preview_size(int w, int h) {
+    cache_pw_ = w;
+    cache_ph_ = h;
 }
 
 void VideoSource::remember(const FramePtr &f, Micros pts) {
-    if (!cache_budget_ || !f)
+    if (!f)
         return;
-    if (skip_until_ != INT64_MIN && pts < skip_until_) {
-        cache_.clear();  // frames around skipped ones are not back to back
-        cache_bytes_ = 0;
+    if (skip_until_ != INT64_MIN && pts < skip_until_)
+        return;  // skipped non-reference pictures leave holes; don't cache them
+    FramePtr scaled;
+    const AVFrame *stored = f.get();
+    if (cache_pw_ > 0 && cache_ph_ > 0 && (f->width > cache_pw_ || f->height > cache_ph_)) {
+        FramePtr small = make_frame();
+        small->width = std::max(2, cache_pw_ & ~1);
+        small->height = std::max(2, cache_ph_ & ~1);
+        small->format = f->format;
+        if (av_frame_get_buffer(small.get(), 0) >= 0) {
+            cache_sws_ = sws_getCachedContext(cache_sws_, f->width, f->height, AVPixelFormat(f->format), small->width,
+                                              small->height, AVPixelFormat(f->format), SWS_FAST_BILINEAR, nullptr,
+                                              nullptr, nullptr);
+            if (cache_sws_) {
+                sws_scale(cache_sws_, f->data, f->linesize, 0, f->height, small->data, small->linesize);
+                av_frame_copy_props(small.get(), f.get());
+                scaled = std::move(small);
+                stored = scaled.get();
+            }
+        }
+    }
+    if (shared_) {
+        shared_->store(this, pts, pts + frame_dur_, stored);
         return;
     }
-    if (!cache_.empty() && pts <= cache_.back().pts) {
-        cache_.clear();
-        cache_bytes_ = 0;
-    }
-    const std::size_t b = std::size_t(std::max(0, av_image_get_buffer_size(AVPixelFormat(f->format), f->width, f->height, 1)));
+    if (!cache_budget_)
+        return;
+    const std::size_t b =
+        std::size_t(std::max(0, av_image_get_buffer_size(AVPixelFormat(stored->format), stored->width, stored->height, 1)));
     if (b > cache_budget_)
         return;
-    cache_.push_back({pts, ref_frame(f.get())});
+    auto prev = cache_.lower_bound(pts);
+    if (prev != cache_.begin()) {
+        --prev;
+        if (prev->second.next_pts == INT64_MIN || prev->second.next_pts > pts)
+            prev->second.next_pts = pts;
+    }
+    Cached c;
+    c.pts = pts;
+    c.next_pts = pts + frame_dur_;
+    c.frame = scaled ? std::move(scaled) : ref_frame(f.get());
+    c.tick = ++cache_tick_;
+    auto it = cache_.find(pts);
+    if (it != cache_.end()) {
+        cache_bytes_ -= std::size_t(std::max(
+            0, av_image_get_buffer_size(AVPixelFormat(it->second.frame->format), it->second.frame->width,
+                                        it->second.frame->height, 1)));
+        it->second = std::move(c);
+    } else {
+        cache_.emplace(pts, std::move(c));
+    }
     cache_bytes_ += b;
-    set_frame_cache_bytes(cache_budget_);  // trim the oldest
+    set_frame_cache_bytes(cache_budget_);
 }
 
 const AVFrame *VideoSource::cached_at(Micros t) const {
-    // The frame on screen at t is the last one with pts <= t; it is known
-    // only when the frame after it is in the cache too.
-    if (cache_.size() < 2 || t < cache_.front().pts)
+    if (shared_)
+        return shared_->lookup(this, t);
+    if (cache_.empty())
         return nullptr;
-    auto it = std::upper_bound(cache_.begin(), cache_.end(), t, [](Micros v, const Cached &c) { return v < c.pts; });
-    if (it == cache_.begin() || it == cache_.end())
+    auto it = cache_.upper_bound(t);
+    if (it == cache_.begin())
         return nullptr;
-    return std::prev(it)->frame.get();
+    --it;
+    if (it->second.next_pts != INT64_MIN && t >= it->second.next_pts)
+        return nullptr;
+    return it->second.frame.get();
 }
 
 VideoSource::~VideoSource() {
+    if (shared_)
+        shared_->drop(this);
+    sws_freeContext(cache_sws_);
     avfilter_graph_free(&rot_graph_);
     av_packet_free(&pkt_);
     avcodec_free_context(&dec_);
+    av_buffer_unref(&hw_device_);
     avformat_close_input(&fmt_);
 }
 
@@ -137,41 +287,61 @@ void VideoSource::set_draft(bool on) {
         dec_->flags2 &= ~AV_CODEC_FLAG2_FAST;
 }
 
-const AVFrame *VideoSource::key_frame_at(Micros t, Micros *pts) {
-    // Perf round 1 (item 1): seek to the keyframe at or before t, send only
-    // that packet and drain the decoder: one picture decoded, not a GOP.
+const AVFrame *VideoSource::key_frame_at(Micros t, Micros *pts, bool keep_decoder) {
     seek(t, true);
     FramePtr f = make_frame();
     bool got = false;
-    for (int tries = 0; tries < 2000 && !got; ++tries) {
-        if (av_read_frame(fmt_, pkt_) < 0)
-            break;
-        const bool key = pkt_->stream_index == stream_ && (pkt_->flags & AV_PKT_FLAG_KEY);
-        if (key && avcodec_send_packet(dec_, pkt_) >= 0) {
-            avcodec_send_packet(dec_, nullptr);
-            got = avcodec_receive_frame(dec_, f.get()) == 0;
+    if (keep_decoder) {
+        // Round 2: decode the first picture after the backward seek (the
+        // keyframe) and leave the decoder ready to walk forward to t.
+        got = decode_next(f.get());
+    } else {
+        // Perf round 1 (item 1): send only the key packet and drain: one
+        // picture decoded, not a GOP. Thumbnails take this path.
+        for (int tries = 0; tries < 2000 && !got; ++tries) {
+            if (av_read_frame(fmt_, pkt_) < 0)
+                break;
+            const bool key = pkt_->stream_index == stream_ && (pkt_->flags & AV_PKT_FLAG_KEY);
+            if (key && avcodec_send_packet(dec_, pkt_) >= 0) {
+                avcodec_send_packet(dec_, nullptr);
+                got = avcodec_receive_frame(dec_, f.get()) == 0;
+                if (got && hw_pix_fmt_ != AV_PIX_FMT_NONE && f->format == hw_pix_fmt_) {
+                    if (!hw_sw_)
+                        hw_sw_ = make_frame();
+                    if (download_hw(f.get(), hw_sw_.get())) {
+                        av_frame_unref(f.get());
+                        av_frame_ref(f.get(), hw_sw_.get());
+                    }
+                }
+            }
+            av_packet_unref(pkt_);
+            if (key)
+                break;
         }
-        av_packet_unref(pkt_);
-        if (key)
-            break;
+        avcodec_flush_buffers(dec_);
+        cur_.reset();
+        next_.reset();
+        cur_pts_ = next_pts_ = INT64_MIN;
+        if (got)
+            ++decoded_;
     }
-    // The decoder was drained: the next frame_at() seeks afresh.
-    avcodec_flush_buffers(dec_);
-    cur_.reset();
-    next_.reset();
-    cur_pts_ = next_pts_ = INT64_MIN;
     if (!got) {
-        // No usable keyframe (odd file): the exact frame instead.
         const AVFrame *e = frame_at(t);
         if (pts)
             *pts = cur_pts_;
         return e;
     }
-    ++decoded_;
     key_ = std::move(f);
+    if (keep_decoder) {
+        cur_ = ref_frame(key_.get());
+        cur_pts_ = pts_of(cur_.get());
+        next_.reset();
+        next_pts_ = INT64_MIN;
+        remember(cur_, cur_pts_);
+    }
     if (pts)
         *pts = pts_of(key_.get());
-    rotated_from_ = nullptr;  // a new picture, even at a reused address
+    rotated_from_ = nullptr;
     return upright(key_.get());
 }
 
@@ -214,11 +384,61 @@ AVRational VideoSource::frame_rate() const {
     return r;
 }
 
+FramePtr VideoSource::rotate_direct(const AVFrame *f) {
+    if (!f || !rotation_)
+        return {};
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(AVPixelFormat(f->format));
+    if (!desc || (desc->flags & AV_PIX_FMT_FLAG_HWACCEL))
+        return {};
+    const int sw = f->width, sh = f->height;
+    const int dw = quarter_turn() ? sh : sw;
+    const int dh = quarter_turn() ? sw : sh;
+    FramePtr out = make_frame();
+    out->width = dw;
+    out->height = dh;
+    out->format = f->format;
+    if (av_frame_get_buffer(out.get(), 32) < 0)
+        return {};
+    av_frame_copy_props(out.get(), f);
+    const int planes = av_pix_fmt_count_planes(AVPixelFormat(f->format));
+    for (int p = 0; p < planes; ++p) {
+        const int sx = (p == 1 || p == 2) ? desc->log2_chroma_w : 0;
+        const int sy = (p == 1 || p == 2) ? desc->log2_chroma_h : 0;
+        const int pw = std::max(1, sw >> sx), ph = std::max(1, sh >> sy);
+        const int step = std::max(1, desc->comp[std::min(p, desc->nb_components - 1)].step);
+        for (int y = 0; y < ph; ++y) {
+            const std::uint8_t *src = f->data[p] + std::ptrdiff_t(y) * f->linesize[p];
+            for (int x = 0; x < pw; ++x) {
+                int dx = x, dy = y;
+                if (rotation_ == 180) {
+                    dx = pw - 1 - x;
+                    dy = ph - 1 - y;
+                } else if (rotation_ == 90) {
+                    dx = ph - 1 - y;
+                    dy = x;
+                } else if (rotation_ == 270) {
+                    dx = y;
+                    dy = pw - 1 - x;
+                }
+                std::memcpy(out->data[p] + std::ptrdiff_t(dy) * out->linesize[p] + dx * step, src + x * step,
+                            std::size_t(step));
+            }
+        }
+    }
+    return out;
+}
+
 const AVFrame *VideoSource::upright(const AVFrame *f) {
     if (!rotation_ || !f)
         return f;
     if (f == rotated_from_ && cur_pts_ == rotated_pts_ && rotated_)
         return rotated_.get();
+    if (FramePtr direct = rotate_direct(f)) {
+        rotated_ = std::move(direct);
+        rotated_from_ = f;
+        rotated_pts_ = cur_pts_;
+        return rotated_.get();
+    }
     if (!rot_graph_ || f->width != rot_w_ || f->height != rot_h_ || f->format != rot_fmt_) {
         avfilter_graph_free(&rot_graph_);
         rot_graph_ = avfilter_graph_alloc();
@@ -290,6 +510,14 @@ bool VideoSource::decode_next(AVFrame *out) {
     for (;;) {
         int ret = avcodec_receive_frame(dec_, out);
         if (ret == 0) {
+            if (hw_pix_fmt_ != AV_PIX_FMT_NONE && out->format == hw_pix_fmt_) {
+                if (!hw_sw_)
+                    hw_sw_ = make_frame();
+                if (!download_hw(out, hw_sw_.get()))
+                    throw AvError("download VA-API frame");
+                av_frame_unref(out);
+                av_frame_ref(out, hw_sw_.get());
+            }
             ++decoded_;
             return true;
         }
@@ -329,8 +557,8 @@ bool VideoSource::decode_next(AVFrame *out) {
 
 void VideoSource::seek(Micros t, bool backward) {
     ++seeks_;
-    cache_.clear();
-    cache_bytes_ = 0;
+    // Round 2: keep the time-keyed cache across seeks so scrubbing back
+    // over the same region hits RAM.
     // Forward jumps skip non-reference pictures until close to t. A step
     // backwards decodes every picture, so the cache can serve the next steps.
     const char *noskip = std::getenv("LVE_NO_SEEK_SKIP");
@@ -355,12 +583,10 @@ const AVFrame *VideoSource::decoded_at(Micros t) {
     // Already showing it.
     if (cur_ && t >= cur_pts_ && (!next_ || t < next_pts_))
         return cur_.get();
-    // Item 8: a recent frame behind the decoder.
-    if (cur_ && t < cur_pts_) {
-        if (const AVFrame *f = cached_at(t)) {
-            ++cache_hits_;
-            return f;
-        }
+    // Item 8 / round 2: a cached frame at this time, including after a seek.
+    if (const AVFrame *f = cached_at(t)) {
+        ++cache_hits_;
+        return f;
     }
     // Far away, or backwards: seek. Close ahead: decode forward, which is
     // much cheaper than a seek on long-GOP files.
@@ -433,7 +659,22 @@ void AudioSource::seek(std::int64_t sample) {
     swr_init(swr_);
     eof_ = false;
     fifo_.clear();
+    fifo_off_ = 0;
     positioned_ = false;
+}
+
+void AudioSource::fifo_compact() {
+    if (!fifo_off_)
+        return;
+    if (fifo_off_ >= fifo_.size()) {
+        fifo_.clear();
+        fifo_off_ = 0;
+        return;
+    }
+    if (fifo_off_ > 4096 && fifo_off_ * 2 > fifo_.size()) {
+        fifo_.erase(fifo_.begin(), fifo_.begin() + std::ptrdiff_t(fifo_off_));
+        fifo_off_ = 0;
+    }
 }
 
 bool AudioSource::decode_more() {
@@ -481,30 +722,31 @@ bool AudioSource::decode_more() {
 void AudioSource::read(Micros t, int n, float *out) { read_samples(av_rescale(t, kRate, kSecond), n, out); }
 
 void AudioSource::read_samples(std::int64_t want, int n, float *out) {
-    const std::int64_t have_end = fifo_start_ + std::int64_t(fifo_.size() / 2);
+    const std::int64_t have_end = fifo_start_ + std::int64_t(fifo_avail() / 2);
     if (!positioned_ || want < fifo_start_ || want > have_end + kRate)
         seek(want);
     for (;;) {
-        const std::int64_t end = fifo_start_ + std::int64_t(fifo_.size() / 2);
+        const std::int64_t end = fifo_start_ + std::int64_t(fifo_avail() / 2);
         if (positioned_ && end >= want + n)
             break;
         if (!decode_more())
             break;
     }
-    // Drop what is before `want`.
+    // Drop what is before `want` by advancing the read offset.
     if (positioned_ && want > fifo_start_) {
-        const std::size_t drop = std::min<std::size_t>(fifo_.size(), std::size_t(want - fifo_start_) * 2);
-        fifo_.erase(fifo_.begin(), fifo_.begin() + std::ptrdiff_t(drop));
+        const std::size_t drop = std::min(fifo_avail(), std::size_t(want - fifo_start_) * 2);
+        fifo_off_ += drop;
         fifo_start_ += std::int64_t(drop / 2);
+        fifo_compact();
     }
     std::memset(out, 0, sizeof(float) * std::size_t(n) * 2);
     if (!positioned_)
         return;
     // fifo_start_ can be a little after want right after a seek (pre-roll).
     const std::int64_t lead = std::max<std::int64_t>(0, fifo_start_ - want);
-    const std::int64_t avail = std::int64_t(fifo_.size() / 2);
+    const std::int64_t avail = std::int64_t(fifo_avail() / 2);
     const std::int64_t count = std::max<std::int64_t>(0, std::min<std::int64_t>(n - lead, avail));
-    std::memcpy(out + lead * 2, fifo_.data(), sizeof(float) * std::size_t(count) * 2);
+    std::memcpy(out + lead * 2, fifo_.data() + fifo_off_, sizeof(float) * std::size_t(count) * 2);
 }
 
 }  // namespace lve

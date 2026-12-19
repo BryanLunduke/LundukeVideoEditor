@@ -2,6 +2,8 @@
 
 #include "history.hpp"
 
+#include <map>
+
 namespace lve {
 
 namespace {
@@ -20,13 +22,17 @@ std::size_t clip_bytes(const Clip &c) {
     return n;
 }
 
+std::size_t track_bytes(const Track &t) {
+    std::size_t n = sizeof(Track) + str_bytes(t.name) + (t.clips.capacity() - t.clips.size()) * sizeof(Clip);
+    for (const auto &c : t.clips)
+        n += clip_bytes(c);
+    return n;
+}
+
 std::size_t tracks_bytes(const std::vector<Track> &tracks) {
     std::size_t n = tracks.capacity() * sizeof(Track);
-    for (const auto &t : tracks) {
-        n += str_bytes(t.name) + (t.clips.capacity() - t.clips.size()) * sizeof(Clip);
-        for (const auto &c : t.clips)
-            n += clip_bytes(c);
-    }
+    for (const auto &t : tracks)
+        n += track_bytes(t);
     return n;
 }
 
@@ -35,6 +41,45 @@ std::size_t markers_bytes(const std::vector<Marker> &m) {
     for (const auto &k : m)
         n += str_bytes(k.name);
     return n;
+}
+
+bool text_equal(const TextStyle &a, const TextStyle &b) {
+    return a.text == b.text && a.font == b.font && a.size == b.size && a.bold == b.bold && a.italic == b.italic &&
+           a.align == b.align && a.color == b.color && a.outline == b.outline && a.outline_width == b.outline_width &&
+           a.shadow == b.shadow && a.box == b.box && a.box_color == b.box_color && a.accent == b.accent &&
+           a.padding == b.padding && a.anim_in == b.anim_in && a.anim_out == b.anim_out && a.even_lines == b.even_lines &&
+           a.wrap == b.wrap;
+}
+
+bool clip_equal(const Clip &a, const Clip &b) {
+    return a.id == b.id && a.kind == b.kind && a.path == b.path && a.name == b.name && a.in == b.in && a.out == b.out &&
+           a.start == b.start && a.source_length == b.source_length && a.link == b.link && a.pair == b.pair &&
+           a.fit == b.fit && a.fill == b.fill && a.xf.x == b.xf.x && a.xf.y == b.xf.y && a.xf.scale == b.xf.scale &&
+           a.xf.opacity == b.xf.opacity && a.xf.rotation == b.xf.rotation && a.volume == b.volume &&
+           text_equal(a.text, b.text) && a.effects == b.effects && a.transition == b.transition &&
+           a.transition_type == b.transition_type && a.speed == b.speed && a.hold == b.hold && a.keys == b.keys &&
+           a.interp == b.interp && a.grade == b.grade;
+}
+
+bool track_equal(const Track &a, const Track &b) {
+    if (a.id != b.id || a.kind != b.kind || a.name != b.name || a.volume != b.volume || a.muted != b.muted ||
+        a.solo != b.solo || a.locked != b.locked || a.hidden != b.hidden || a.captions != b.captions || a.lut != b.lut ||
+        a.caption_place != b.caption_place || !text_equal(a.caption_style, b.caption_style) ||
+        a.clips.size() != b.clips.size())
+        return false;
+    for (std::size_t i = 0; i < a.clips.size(); ++i)
+        if (!clip_equal(a.clips[i], b.clips[i]))
+            return false;
+    return true;
+}
+
+std::shared_ptr<Track> share_track(const Track &t, const std::vector<std::shared_ptr<Track>> *prev) {
+    if (prev) {
+        for (const auto &p : *prev)
+            if (p && p->id == t.id && track_equal(*p, t))
+                return p;
+    }
+    return std::make_shared<Track>(t);
 }
 
 }  // namespace
@@ -49,15 +94,91 @@ std::size_t approx_bytes(const Project &p) {
     return n;
 }
 
-void History::push(std::deque<Entry> &to, Project p, const std::string &label) {
-    const std::size_t b = approx_bytes(p) + label.size();
-    to.push_back({std::move(p), label, b});
-    bytes_ += b;
+History::TrackSnap History::snapshot_tracks(const Project &p) {
+    TrackSnap s;
+    s.shell = p;
+    s.shell.tracks.clear();
+    for (auto &seq : s.shell.sequences)
+        seq.tracks.clear();
+    for (const auto &t : p.tracks)
+        s.tracks.push_back(std::make_shared<Track>(t));
+    for (const auto &seq : p.sequences) {
+        std::vector<std::shared_ptr<Track>> st;
+        for (const auto &t : seq.tracks)
+            st.push_back(std::make_shared<Track>(t));
+        s.sequence_tracks.push_back(std::move(st));
+    }
+    return s;
+}
+
+void History::restore_tracks(Project &p, const TrackSnap &s) {
+    const auto rev_keep = p.revision();
+    (void)rev_keep;
+    p = s.shell;
+    p.tracks.clear();
+    for (const auto &t : s.tracks)
+        p.tracks.push_back(*t);
+    for (std::size_t i = 0; i < p.sequences.size() && i < s.sequence_tracks.size(); ++i) {
+        p.sequences[i].tracks.clear();
+        for (const auto &t : s.sequence_tracks[i])
+            p.sequences[i].tracks.push_back(*t);
+    }
+}
+
+History::Entry History::capture(const Project &p, const std::string &label, const Entry *share_with) const {
+    Entry e;
+    e.shell = p;
+    e.shell.tracks.clear();
+    for (auto &seq : e.shell.sequences)
+        seq.tracks.clear();
+    e.label = label;
+    e.revision = p.revision();
+    const auto *prev = share_with ? &share_with->tracks : nullptr;
+    for (const auto &t : p.tracks)
+        e.tracks.push_back(share_track(t, prev));
+    for (std::size_t i = 0; i < p.sequences.size(); ++i) {
+        const auto *prev_seq =
+            share_with && i < share_with->sequence_tracks.size() ? &share_with->sequence_tracks[i] : nullptr;
+        std::vector<std::shared_ptr<Track>> st;
+        for (const auto &t : p.sequences[i].tracks)
+            st.push_back(share_track(t, prev_seq));
+        e.sequence_tracks.push_back(std::move(st));
+    }
+    e.bytes = approx_bytes(e.shell) + label.size();
+    std::map<const Track *, bool> seen;
+    auto add = [&](const std::shared_ptr<Track> &t) {
+        if (!t || seen[t.get()])
+            return;
+        seen[t.get()] = true;
+        e.bytes += track_bytes(*t);
+    };
+    for (const auto &t : e.tracks)
+        add(t);
+    for (const auto &seq : e.sequence_tracks)
+        for (const auto &t : seq)
+            add(t);
+    return e;
+}
+
+Project History::materialise(const Entry &e) {
+    Project p = e.shell;
+    p.tracks.clear();
+    for (const auto &t : e.tracks)
+        p.tracks.push_back(*t);
+    for (std::size_t i = 0; i < p.sequences.size() && i < e.sequence_tracks.size(); ++i) {
+        p.sequences[i].tracks.clear();
+        for (const auto &t : e.sequence_tracks[i])
+            p.sequences[i].tracks.push_back(*t);
+    }
+    return p;
+}
+
+void History::push(std::deque<Entry> &to, Entry e) {
+    bytes_ += e.bytes;
+    to.push_back(std::move(e));
 }
 
 void History::trim() {
-    // Oldest undo steps go first, then the far end of redo; the newest undo
-    // step always stays.
     while (!undo_.empty() && (undo_.size() > limit_ || (bytes_ > budget_ && undo_.size() + redo_.size() > 1))) {
         if (undo_.size() > 1 || redo_.empty()) {
             bytes_ -= undo_.front().bytes;
@@ -75,7 +196,8 @@ void History::checkpoint(const Project &before, const std::string &label) {
     for (const auto &e : redo_)
         bytes_ -= e.bytes;
     redo_.clear();
-    push(undo_, before, label);
+    const Entry *prev = undo_.empty() ? nullptr : &undo_.back();
+    push(undo_, capture(before, label, prev));
     trim();
 }
 
@@ -92,9 +214,10 @@ bool History::undo(Project &current) {
     Entry e = std::move(undo_.back());
     undo_.pop_back();
     bytes_ -= e.bytes;
-    push(redo_, current, e.label);
-    restored_ = e.project.revision();
-    current = std::move(e.project);
+    const Entry *prev = redo_.empty() ? nullptr : &redo_.back();
+    push(redo_, capture(current, e.label, prev));
+    restored_ = e.revision;
+    current = materialise(e);
     current.touch();
     return true;
 }
@@ -105,9 +228,10 @@ bool History::redo(Project &current) {
     Entry e = std::move(redo_.back());
     redo_.pop_back();
     bytes_ -= e.bytes;
-    push(undo_, current, e.label);
-    restored_ = e.project.revision();
-    current = std::move(e.project);
+    const Entry *prev = undo_.empty() ? nullptr : &undo_.back();
+    push(undo_, capture(current, e.label, prev));
+    restored_ = e.revision;
+    current = materialise(e);
     current.touch();
     return true;
 }

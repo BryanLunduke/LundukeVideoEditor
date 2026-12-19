@@ -4,7 +4,9 @@
 
 #include <epoxy/gl.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <cstring>
 
 namespace {
 
@@ -16,6 +18,50 @@ void main() { v_uv = uv; gl_Position = vec4(pos, 0.0, 1.0); }
 )";
 
 const char *kFragment = R"(#version 150
+in vec2 v_uv;
+out vec4 color;
+uniform sampler2D tex;
+uniform sampler2D before;
+uniform int compare;
+uniform float split;
+uniform int overlay;
+uniform float zebra;
+uniform int phase;
+uniform vec2 tex_size;
+
+float luma(vec3 c) { return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b; }
+
+vec3 false_colour(float l) {
+    float ire = l * 100.0;
+    if (ire >= 95.0) return vec3(1.0, 0.15, 0.15);
+    if (ire >= 80.0) return vec3(1.0, 0.85, 0.15);
+    if (ire <= 5.0) return vec3(0.15, 0.25, 1.0);
+    if (ire <= 15.0) return vec3(0.15, 0.75, 1.0);
+    return vec3(l * 0.75 + 0.06);
+}
+
+void main() {
+    vec2 uv = v_uv;
+    vec4 src = texture(tex, uv);
+    if (compare != 0 && uv.x < split)
+        src = texture(before, uv);
+    vec3 rgb = src.rgb;
+    if (overlay == 1) {
+        float thr = clamp(zebra / 100.0, 0.0, 1.0);
+        if (luma(rgb) >= thr) {
+            float period = max(6.0, tex_size.x / 120.0);
+            float stripe = mod(floor((uv.x * tex_size.x + uv.y * tex_size.y + float(phase)) / max(1.0, period * 0.5)), 2.0);
+            if (stripe < 0.5)
+                rgb = vec3(30.0 / 255.0);
+        }
+    } else if (overlay == 2) {
+        rgb = false_colour(luma(rgb));
+    }
+    color = vec4(rgb, 1.0);
+}
+)";
+
+const char *kFragmentSimple = R"(#version 150
 in vec2 v_uv;
 out vec4 color;
 uniform sampler2D tex;
@@ -32,8 +78,37 @@ unsigned compile(unsigned type, const char *src) {
         char log[1024];
         glGetShaderInfoLog(s, sizeof log, nullptr, log);
         std::fprintf(stderr, "preview: shader: %s\n", log);
+        glDeleteShader(s);
+        return 0;
     }
     return s;
+}
+
+unsigned link_program(const char *fs_src) {
+    unsigned vs = compile(GL_VERTEX_SHADER, kVertex);
+    unsigned fs = compile(GL_FRAGMENT_SHADER, fs_src);
+    if (!vs || !fs) {
+        if (vs)
+            glDeleteShader(vs);
+        if (fs)
+            glDeleteShader(fs);
+        return 0;
+    }
+    unsigned p = glCreateProgram();
+    glAttachShader(p, vs);
+    glAttachShader(p, fs);
+    glBindAttribLocation(p, 0, "pos");
+    glBindAttribLocation(p, 1, "uv");
+    glLinkProgram(p);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    int ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        glDeleteProgram(p);
+        return 0;
+    }
+    return p;
 }
 
 }  // namespace
@@ -58,31 +133,38 @@ void PreviewArea::on_realize() {
     }
     const char *r = reinterpret_cast<const char *>(glGetString(GL_RENDERER));
     renderer_ = r ? r : "";
-    program_ = glCreateProgram();
-    unsigned vs = compile(GL_VERTEX_SHADER, kVertex);
-    unsigned fs = compile(GL_FRAGMENT_SHADER, kFragment);
-    glAttachShader(program_, vs);
-    glAttachShader(program_, fs);
-    glBindAttribLocation(program_, 0, "pos");
-    glBindAttribLocation(program_, 1, "uv");
-    glLinkProgram(program_);
-    glDeleteShader(vs);
-    glDeleteShader(fs);
+    program_ = link_program(kFragment);
+    shaders_ok_ = program_ != 0;
+    if (!program_)
+        program_ = link_program(kFragmentSimple);
+    if (!program_) {
+        std::fprintf(stderr, "preview: no usable GL program\n");
+        return;
+    }
 
     glGenVertexArrays(1, &vao_);
     glGenBuffers(1, &vbo_);
     glGenTextures(1, &tex_);
-    glBindTexture(GL_TEXTURE_2D, tex_);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glGenTextures(1, &tex_before_);
+    for (unsigned t : {tex_, tex_before_}) {
+        glBindTexture(GL_TEXTURE_2D, t);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    pbo_ok_ = epoxy_has_gl_extension("GL_ARB_pixel_buffer_object") || epoxy_gl_version() >= 21;
+    if (pbo_ok_)
+        glGenBuffers(2, pbo_);
 }
 
 void PreviewArea::on_unrealize() {
     make_current();
     if (!has_error()) {
         glDeleteTextures(1, &tex_);
+        glDeleteTextures(1, &tex_before_);
+        if (pbo_ok_)
+            glDeleteBuffers(2, pbo_);
         glDeleteBuffers(1, &vbo_);
         glDeleteVertexArrays(1, &vao_);
         glDeleteProgram(program_);
@@ -92,10 +174,61 @@ void PreviewArea::on_unrealize() {
 
 void PreviewArea::show_frame(lve::FramePtr frame) {
     pending_ = std::move(frame);
+    pending_before_.reset();
+    compare_ = false;
+    queue_render();
+}
+
+void PreviewArea::show_compare(lve::FramePtr after, lve::FramePtr before, double split) {
+    pending_ = std::move(after);
+    pending_before_ = std::move(before);
+    compare_ = bool(pending_before_);
+    split_ = std::clamp(split, 0.0, 1.0);
+    queue_render();
+}
+
+void PreviewArea::set_overlay(const std::string &mode, double zebra_ire, int zebra_phase) {
+    overlay_ = mode;
+    zebra_ire_ = zebra_ire;
+    zebra_phase_ = zebra_phase;
     queue_render();
 }
 
 double PreviewArea::displayed_fps() const { return double(recent_.size()); }
+
+void PreviewArea::upload(unsigned tex, int &tw, int &th, const AVFrame *f, int pbo_index) {
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, f->linesize[0] / 4);
+    const bool resize = f->width != tw || f->height != th;
+    if (pbo_ok_ && pbo_[pbo_index] && !resize) {
+        const std::size_t bytes = std::size_t(f->linesize[0]) * std::size_t(f->height);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo_[pbo_index]);
+        glBufferData(GL_PIXEL_UNPACK_BUFFER, GLsizeiptr(bytes), nullptr, GL_STREAM_DRAW);
+        if (void *dst = glMapBuffer(GL_PIXEL_UNPACK_BUFFER, GL_WRITE_ONLY)) {
+            if (f->linesize[0] == f->width * 4)
+                std::memcpy(dst, f->data[0], bytes);
+            else
+                for (int y = 0; y < f->height; ++y)
+                    std::memcpy(static_cast<std::uint8_t *>(dst) + std::size_t(y) * f->width * 4,
+                                f->data[0] + std::ptrdiff_t(y) * f->linesize[0], std::size_t(f->width) * 4);
+            glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, f->width, f->height, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        } else {
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, f->width, f->height, GL_RGBA, GL_UNSIGNED_BYTE, f->data[0]);
+        }
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    } else if (resize) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, f->width, f->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, f->data[0]);
+        tw = f->width;
+        th = f->height;
+    } else {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, f->width, f->height, GL_RGBA, GL_UNSIGNED_BYTE, f->data[0]);
+    }
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+}
 
 bool PreviewArea::on_render(const Glib::RefPtr<Gdk::GLContext> &) {
     const int sf = get_scale_factor();
@@ -107,26 +240,18 @@ bool PreviewArea::on_render(const Glib::RefPtr<Gdk::GLContext> &) {
     if (!program_)
         return true;
 
-    glBindTexture(GL_TEXTURE_2D, tex_);
     const bool fresh = bool(pending_);
     if (pending_) {
-        const AVFrame *f = pending_.get();
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, f->linesize[0] / 4);
-        if (f->width != tex_w_ || f->height != tex_h_) {
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, f->width, f->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, f->data[0]);
-            tex_w_ = f->width;
-            tex_h_ = f->height;
-        } else {
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, f->width, f->height, GL_RGBA, GL_UNSIGNED_BYTE, f->data[0]);
-        }
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        upload(tex_, tex_w_, tex_h_, pending_.get(), pbo_i_);
+        pbo_i_ ^= 1;
+        if (compare_ && pending_before_)
+            upload(tex_before_, before_w_, before_h_, pending_before_.get(), pbo_i_);
         pending_.reset();
+        pending_before_.reset();
     }
     if (tex_w_ == 0)
         return true;
 
-    // Letterbox to 16:9 of the project picture.
     const double aspect = double(tex_w_) / tex_h_;
     double qw = 1.0, qh = 1.0;
     if (double(w) / h > aspect)
@@ -147,6 +272,21 @@ bool PreviewArea::on_render(const Glib::RefPtr<Gdk::GLContext> &) {
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), nullptr);
     glEnableVertexAttribArray(1);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), reinterpret_cast<void *>(2 * sizeof(float)));
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex_);
+    glUniform1i(glGetUniformLocation(program_, "tex"), 0);
+    if (shaders_ok_) {
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, tex_before_ ? tex_before_ : tex_);
+        glUniform1i(glGetUniformLocation(program_, "before"), 1);
+        glUniform1i(glGetUniformLocation(program_, "compare"), compare_ ? 1 : 0);
+        glUniform1f(glGetUniformLocation(program_, "split"), float(split_));
+        const int ov = overlay_ == "zebra" ? 1 : overlay_ == "false" ? 2 : 0;
+        glUniform1i(glGetUniformLocation(program_, "overlay"), ov);
+        glUniform1f(glGetUniformLocation(program_, "zebra"), float(zebra_ire_));
+        glUniform1i(glGetUniformLocation(program_, "phase"), zebra_phase_);
+        glUniform2f(glGetUniformLocation(program_, "tex_size"), float(tex_w_), float(tex_h_));
+    }
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glBindVertexArray(0);
 

@@ -14,6 +14,8 @@ extern "C" {
 }
 #include <glib/gstdio.h>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <exception>
@@ -22,6 +24,7 @@ extern "C" {
 #include <thread>
 #include <cmath>
 #include <cstdio>
+#include <utility>
 
 namespace lve {
 
@@ -90,8 +93,9 @@ ExportSettings preset_settings(const std::string &id) {
         s.pix_fmt = id == "dnxhr-hq" ? "yuv422p" : "yuv422p10le";
         s.audio_codec = "pcm_s24le";
     } else if (id == "hevc-10bit") {
-        s.video_codec = "libx265";
-        s.pix_fmt = "yuv420p10le";
+        const std::string hw = Writer::hardware_hevc_encoder();
+        s.video_codec = hw.empty() ? "libx265" : hw;
+        s.pix_fmt = hw.find("vaapi") != std::string::npos ? "nv12" : "yuv420p10le";
         s.crf = 20;
         s.speed = "fast";
         s.audio_bitrate = 256000;
@@ -223,13 +227,55 @@ int export_render_threads(const ExportSettings &s, std::int64_t frames) {
     if (const char *env = std::getenv("LVE_EXPORT_RENDER_THREADS"); env && std::atoi(env) > 0)
         n = std::atoi(env);
     if (n <= 0) {
-        // Automatic: one render thread beside the encoder, a second one when
-        // rendering is slow (export_project measures; -1 asks it to).
+        // Automatic: decided after timing a few frames (-1 asks for that).
         return frames < 16 ? 1 : -1;
     }
     if (frames < 16)
         n = 1;
     return std::clamp(n, 1, 8);
+}
+
+// Round 2: contiguous ranges, snapped to clip cuts when that still leaves
+// every worker a useful stretch.
+std::vector<std::pair<std::int64_t, std::int64_t>> export_ranges(const Project &project, Micros start, Micros end,
+                                                                int fps_num, int fps_den, std::int64_t count,
+                                                                int workers) {
+    std::vector<std::pair<std::int64_t, std::int64_t>> ranges;
+    workers = std::max(1, workers);
+    std::vector<std::int64_t> cuts;
+    cuts.push_back(0);
+    for (const Track &tr : project.tracks) {
+        for (const Clip &c : tr.clips) {
+            if (c.end() <= start || c.start >= end)
+                continue;
+            const Micros rel = std::max<Micros>(0, c.start - start);
+            const std::int64_t k = av_rescale(rel, fps_num, kSecond * std::int64_t(fps_den));
+            if (k > 0 && k < count)
+                cuts.push_back(k);
+        }
+    }
+    std::sort(cuts.begin(), cuts.end());
+    cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+    for (int w = 0; w < workers; ++w) {
+        std::int64_t from = count * w / workers;
+        std::int64_t to = count * (w + 1) / workers;
+        if (!cuts.empty() && w > 0) {
+            auto it = std::lower_bound(cuts.begin(), cuts.end(), from);
+            if (it != cuts.end() && *it - from < std::max<std::int64_t>(8, count / (workers * 8)))
+                from = *it;
+            else if (it != cuts.begin() && from - *std::prev(it) < std::max<std::int64_t>(8, count / (workers * 8)))
+                from = *std::prev(it);
+        }
+        ranges.push_back({from, to});
+    }
+    ranges.front().first = 0;
+    ranges.back().second = count;
+    for (int w = 1; w < workers; ++w) {
+        if (ranges[std::size_t(w)].first < ranges[std::size_t(w - 1)].second)
+            ranges[std::size_t(w)].first = ranges[std::size_t(w - 1)].second;
+        ranges[std::size_t(w - 1)].second = ranges[std::size_t(w)].first;
+    }
+    return ranges;
 }
 
 ExportResult export_project(const Project &project, const ExportSettings &s) {
@@ -291,6 +337,9 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
         if (s.video) {
             co.scale = s.width > 0 ? double(s.width) / project.width : 1.0;
             co.out_format = export_pix_fmt(s);
+            if (Writer::is_hardware_codec(s.video_codec) && s.video_codec.find("_vaapi") != std::string::npos &&
+                co.out_format == AV_PIX_FMT_YUV420P)
+                co.out_format = AV_PIX_FMT_NV12;
             if (co.out_format == AV_PIX_FMT_NONE)
                 throw AvError("unknown pixel format " + s.pix_fmt);
             export_working_space(project, s, co.depth, co.chroma);
@@ -310,8 +359,12 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
         wo.video_codec = s.video_codec;
         wo.audio_codec = s.audio_codec;
         wo.profile = s.profile;
-        if (s.video)
+        if (s.video) {
             wo.pix_fmt = export_pix_fmt(s);
+            if (Writer::is_hardware_codec(s.video_codec) && s.video_codec.find("_vaapi") != std::string::npos &&
+                wo.pix_fmt == AV_PIX_FMT_YUV420P)
+                wo.pix_fmt = AV_PIX_FMT_NV12;
+        }
         if (seq)
             // RGB frames: full-range BT.709 (sRGB-ish) pictures.
             wo.colour = ColourTags{AVCOL_SPC_RGB, AVCOL_RANGE_JPEG, AVCOL_PRI_BT709, AVCOL_TRC_IEC61966_2_1};
@@ -328,11 +381,14 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
         } catch (const std::exception &err) {
             if (!Writer::is_hardware_codec(wo.video_codec))
                 throw;
-            // Item 15: the GPU encoder would not open: x264 instead.
-            std::fprintf(stderr, "lunduke-video-editor: %s did not open (%s); using libx264\n", wo.video_codec.c_str(),
-                         err.what());
-            wo.video_codec = "libx264";
-            wo.x264_preset = "superfast";
+            // Item 15: the GPU encoder would not open: software instead.
+            const bool hevc = wo.video_codec.find("hevc") != std::string::npos;
+            std::fprintf(stderr, "lunduke-video-editor: %s did not open (%s); using %s\n", wo.video_codec.c_str(),
+                         err.what(), hevc ? "libx265" : "libx264");
+            wo.video_codec = hevc ? "libx265" : "libx264";
+            wo.x264_preset = hevc ? "fast" : "superfast";
+            if (hevc)
+                wo.pix_fmt = AV_PIX_FMT_YUV420P10LE;
             discard();
             writer = std::make_unique<Writer>(tmp, wo);
         }
@@ -392,10 +448,15 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
         const double target = s.loudness_target != 0 ? s.loudness_target : s.loudnorm ? -14.0 : 0.0;
         const double share = s.audio && target != 0 ? 0.15 : 0.0;  // of the progress bar
         std::string post;
-        if (share > 0) {
-            r.loudness_before = measure_project(project, start, end, [&](double f) {
-                return !s.progress || s.progress(f * share);
-            });
+        std::thread loud_thread;
+        std::atomic<bool> loud_cancel{false};
+        Loudness loud_measured;
+        auto finish_loudness = [&] {
+            if (share <= 0)
+                return;
+            if (loud_thread.joinable())
+                loud_thread.join();
+            r.loudness_before = loud_measured;
             if (!r.loudness_before.valid) {
                 if (s.progress && !s.progress(0)) {
                     r.cancelled = true;
@@ -403,8 +464,6 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
                 }
             } else {
                 post = loudness_filter(r.loudness_before, target, s.true_peak);
-                // A limiter takes some loudness with it; measure the result
-                // and make up the difference (twice at most, audio only).
                 double extra = 0;
                 for (int pass = 0; pass < 2 && post.find("alimiter") != std::string::npos; ++pass) {
                     const Loudness got = measure_project(
@@ -415,15 +474,31 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
                     post = loudness_filter(r.loudness_before, target, s.true_peak, extra);
                 }
             }
+        };
+        if (share > 0 && s.video) {
+            // Round 2: measure loudness beside the video render instead of
+            // a full audio pass first.
+            loud_thread = std::thread([&] {
+                loud_measured = measure_project(project, start, end, [&](double) { return !loud_cancel.load(); });
+            });
+        } else if (share > 0) {
+            loud_measured = measure_project(project, start, end, [&](double f) {
+                return !s.progress || s.progress(f * share);
+            });
+            finish_loudness();
         }
         auto progress = [&](double f) { return !s.progress || s.progress(share + f * (1.0 - share)); };
         LoudnessMeter out_meter(AudioMixer::kRate);
 
         std::unique_ptr<AudioMixer> mixer;
-        if (s.audio) {
+        auto ensure_mixer = [&] {
+            if (!s.audio || mixer)
+                return;
             mixer = std::make_unique<AudioMixer>(project, audio_out->audio_format(), audio_out->audio_frame_size(), post);
             mixer->seek(start);
-        }
+        };
+        if (share <= 0)
+            ensure_mixer();
 
         const std::int64_t total_samples = av_rescale(end - start, AudioMixer::kRate, kSecond);
         std::int64_t audio_samples = 0;
@@ -460,7 +535,12 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() /
                     double(std::max<std::int64_t>(1, probe - 3));
                 const unsigned hc = std::max(1u, std::thread::hardware_concurrency());
-                workers = ms >= 12.0 && hc >= 4 ? 2 : 1;
+                if (ms >= 20.0 && hc >= 8)
+                    workers = int(std::min(8u, std::max(2u, hc / 2)));
+                else if (ms >= 12.0 && hc >= 4)
+                    workers = 2;
+                else
+                    workers = 1;
                 if (std::getenv("LVE_EXPORT_DEBUG"))
                     std::fprintf(stderr, "export: %.1f ms a frame, %d render worker(s)\n", ms, workers);
             }
@@ -478,14 +558,13 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
                 }
                 r.graphs_built = comp->graphs_built();
             } else {
-                // Perf round 1 (item 3): render workers, each with its own
-                // Compositor, take chunks of consecutive frames in turn; this
-                // thread puts the frames back in order and encodes them while
-                // the workers render ahead (at most window frames).
+                // Round 2: each worker owns one contiguous range (snapped to
+                // cuts when that helps), so long-GOP footage is not re-seeked
+                // at every interleaved chunk. Frames still leave in order.
                 const int fb = std::max(1, av_image_get_buffer_size(co.out_format, comp->width(), comp->height(), 1));
                 const std::int64_t budget = std::int64_t(192) << 20;
-                const int chunk = int(std::clamp<std::int64_t>(budget / (std::int64_t(workers) * fb), 4, 48));
-                const std::int64_t window = std::int64_t(chunk) * workers;
+                const std::int64_t window = std::max<std::int64_t>(8, budget / std::max(1, fb));
+                const auto ranges = export_ranges(project, start, end, fps_num, fps_den, count, workers);
                 std::vector<std::unique_ptr<Compositor>> comps;
                 comps.push_back(std::move(comp));
                 for (int w = 1; w < workers; ++w)
@@ -493,38 +572,26 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
                 std::mutex mu;
                 std::condition_variable cv;
                 std::map<std::int64_t, FramePtr> ready;
-                std::int64_t next_write = 0, next_chunk = 0;
                 bool stop = false;
                 std::exception_ptr failure;
                 std::vector<std::thread> pool;
                 for (int w = 0; w < workers; ++w) {
                     pool.emplace_back([&, w] {
                         Compositor &c = *comps[std::size_t(w)];
+                        const auto range = ranges[std::size_t(w)];
                         try {
-                            for (;;) {
-                                std::int64_t from;
+                            for (std::int64_t k = range.first; k < range.second; ++k) {
                                 {
-                                    std::lock_guard<std::mutex> lock(mu);
+                                    std::unique_lock<std::mutex> lock(mu);
+                                    cv.wait(lock, [&] { return stop || std::int64_t(ready.size()) < window; });
                                     if (stop)
                                         return;
-                                    from = next_chunk++ * chunk;
                                 }
-                                if (from >= count)
-                                    return;
-                                const std::int64_t to = std::min<std::int64_t>(count, from + chunk);
-                                for (std::int64_t k = from; k < to; ++k) {
-                                    {
-                                        std::unique_lock<std::mutex> lock(mu);
-                                        cv.wait(lock, [&] { return stop || k < next_write + window; });
-                                        if (stop)
-                                            return;
-                                    }
-                                    FramePtr f = c.render(time_of(k));
-                                    f->pts = k;
-                                    std::lock_guard<std::mutex> lock(mu);
-                                    ready[k] = std::move(f);
-                                    cv.notify_all();
-                                }
+                                FramePtr f = c.render(time_of(k));
+                                f->pts = k;
+                                std::lock_guard<std::mutex> lock(mu);
+                                ready[k] = std::move(f);
+                                cv.notify_all();
                             }
                         } catch (...) {
                             std::lock_guard<std::mutex> lock(mu);
@@ -555,7 +622,6 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
                                 break;
                             f = std::move(ready[k]);
                             ready.erase(k);
-                            next_write = k + 1;
                         }
                         cv.notify_all();
                         writer->video(f.get());
@@ -578,7 +644,14 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
                     r.graphs_built += c->graphs_built();
             }
             r.seconds_of_video = double(r.frames) * fps_den / fps_num;
+            if (share > 0) {
+                finish_loudness();
+                ensure_mixer();
+            }
+            if (!r.cancelled)
+                feed_audio(total_samples);
         } else {
+            ensure_mixer();
             while (audio_samples < total_samples) {
                 feed_audio(audio_samples + AudioMixer::kRate / 10);
                 if (!progress(double(audio_samples) / total_samples)) {
@@ -589,6 +662,9 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
             r.seconds_of_video = double(audio_samples) / AudioMixer::kRate;
         }
         if (r.cancelled) {
+            loud_cancel = true;
+            if (loud_thread.joinable())
+                loud_thread.join();
             writer.reset();
             wav.reset();
             discard();

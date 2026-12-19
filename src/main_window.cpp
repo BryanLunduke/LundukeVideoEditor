@@ -1291,32 +1291,39 @@ void MainWindow::cmd_import() {
 }
 
 void MainWindow::import_files(const std::vector<std::string> &files, Micros at, int track, bool place) {
-    std::vector<std::string> failed;
-    Micros t = at;
-    int n = 0;
+    if (files.empty())
+        return;
+    auto failed = std::make_shared<std::vector<std::string>>();
+    auto n = std::make_shared<int>(0);
+    auto left = std::make_shared<int>(int(files.size()));
+    auto t = std::make_shared<Micros>(at);
+    hint(files.size() == 1 ? "Reading media…" : "Reading " + std::to_string(files.size()) + " files…");
     for (const auto &f : files) {
-        std::string error;
-        if (!editor_.import(f, &error)) {
-            failed.push_back(import_problem(Glib::path_get_basename(f), error));
-            continue;
-        }
-        ++n;
-        if (place) {
-            const int id = editor_.place(f, t, track);
-            if (const Clip *c = editor_.project.clip(id)) {
-                t = c->end();
-                editor_.select(id);
+        editor_.import_async(f, [this, f, failed, n, left, t, track, place](bool ok, const std::string &error) {
+            if (!ok) {
+                failed->push_back(import_problem(Glib::path_get_basename(f), error));
+            } else {
+                ++*n;
+                if (place) {
+                    const int id = editor_.place(f, *t, track);
+                    if (const Clip *c = editor_.project.clip(id)) {
+                        *t = c->end();
+                        editor_.select(id);
+                    }
+                }
             }
-        }
-    }
-    if (n)
-        hint("Imported " + count_of(std::size_t(n), "file", "files") + (place ? " onto the timeline" : ""));
-    if (!failed.empty()) {
-        std::string list;
-        for (const auto &x : failed)
-            list += x + "\n";
-        message(*this, failed.size() == 1 ? "A file could not be imported" : "Some files could not be imported", list,
-                Gtk::MESSAGE_WARNING);
+            if (--*left == 0) {
+                if (*n)
+                    hint("Imported " + count_of(std::size_t(*n), "file", "files") + (place ? " onto the timeline" : ""));
+                if (!failed->empty()) {
+                    std::string list;
+                    for (const auto &x : *failed)
+                        list += x + "\n";
+                    message(*this, failed->size() == 1 ? "A file could not be imported" : "Some files could not be imported",
+                            list, Gtk::MESSAGE_WARNING);
+                }
+            }
+        });
     }
 }
 

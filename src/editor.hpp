@@ -13,9 +13,11 @@
 #include <glibmm.h>
 #include <sigc++/sigc++.h>
 
+#include <atomic>
 #include <functional>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 class Editor {
@@ -83,12 +85,19 @@ public:
     void reset();  // a new, empty project
     // Import a media file into the bin (and the analyzer). False with a reason.
     bool import(const std::string &path, std::string *error);
+    // Round 2: probe on a worker; the bin shows a placeholder until ready.
+    // `done` is called on the GUI thread with ok and an error string.
+    void import_async(const std::string &path, const std::function<void(bool, std::string)> &done = {});
+    void cancel_imports();
+    bool import_pending() const;
     // Put a bin item on the timeline at t. Returns the new (video) clip id.
     int place(const std::string &path, lve::Micros t, int track_hint = 0);
 
     // Autosave: a copy every minute while there are unsaved changes, so a
     // crash loses at most a minute. Removed on a clean close.
+    // Round 2: XML serialization runs off the GTK thread.
     bool autosave();
+    void wait_autosave();
     void remove_autosave();
     std::string autosave_time() const { return autosave_time_; }
     struct Recovery {
@@ -132,9 +141,32 @@ private:
     std::string merge_key_;
     std::size_t merge_size_ = 0;
     gint64 merge_time_ = 0;
-    lve::Project drag_before_;
+    lve::History::TrackSnap drag_before_;
     std::string drag_label_;
     bool drag_changed_ = false;
     bool drag_cancelled_ = false;
     Glib::Dispatcher analyzed_;
+    Glib::Dispatcher imported_;
+    Glib::Dispatcher autosaved_;
+    void on_imported();
+    void on_autosaved();
+    struct ImportDone {
+        std::string path;
+        bool ok = false;
+        std::string error;
+        lve::MediaItem item;
+        std::function<void(bool, std::string)> done;
+        std::uint64_t gen = 0;
+    };
+    std::mutex import_mutex_;
+    std::vector<ImportDone> import_done_;
+    std::atomic<int> import_jobs_{0};
+    std::atomic<std::uint64_t> import_gen_{1};
+    std::vector<std::thread> import_threads_;
+    std::thread autosave_thread_;
+    std::atomic<bool> autosave_busy_{false};
+    std::mutex autosave_mutex_;
+    std::string autosave_error_;
+    std::uint64_t autosave_wrote_ = 0;
+    bool autosave_ok_ = false;
 };

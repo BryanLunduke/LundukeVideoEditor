@@ -64,6 +64,7 @@ public:
     static bool is_hardware_codec(const std::string &name);
     // The hardware H.264 encoder that works on this machine, or "".
     static std::string hardware_h264_encoder();
+    static std::string hardware_hevc_encoder();
     static std::string vaapi_device();  // LVE_VAAPI_DEVICE, else /dev/dri/renderD128
 
 private:

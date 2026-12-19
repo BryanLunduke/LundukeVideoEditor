@@ -1,3 +1,21 @@
+lunduke-video-editor (0.6.0~perf-2) UNRELEASED; urgency=medium
+
+  * Performance round 2 (dev/test build):
+    - Autosave XML and media import probing run off the GTK thread; the
+      media bin shows a Reading placeholder until a file is ready.
+    - Keyframe-first scrubbing keeps the decoder so the exact frame walks
+      forward; decoded frames stay in a time-keyed cache across small seeks.
+    - VA-API hardware decode with software fallback; hardware HEVC when a
+      GPU encoder opens; VA-API export composites to NV12 when it can.
+    - Parallel export uses contiguous ranges per worker; loudness
+      measurement overlaps the video render; multi-layer decode is parallel.
+    - Preview upload uses PBOs; Before/After, zebras and false colour run
+      in GL shaders, with the old CPU path on basic renderers.
+    - Shared preview frame-cache budget, audio FIFO read offset, cheaper
+      rotation, gated scopes refresh, and track-level undo snapshots.
+
+ -- Bryan Lunduke <bryanlunduke@gmail.com>  Sat, 19 Dec 2026 21:10:00 +0000
+
 lunduke-video-editor (0.6.0~perf-1) UNRELEASED; urgency=medium
 
   * Performance round 1 (dev/test build):

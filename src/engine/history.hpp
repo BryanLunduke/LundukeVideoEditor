@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// Undo and redo by whole-project snapshots. A project is small (a few
-// hundred clips at most), so a copy per edit is cheap and can never get out
-// of step with the edit code.
+// Undo and redo. Round 2 keeps track-level snapshots with structural
+// sharing: unchanged tracks are shared between steps, so a one-clip edit
+// does not copy the whole project. A project is still restored as a whole
+// so the edit code cannot get out of step.
 
 #include "timeline.hpp"
 
 #include <deque>
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace lve {
 
@@ -43,13 +46,27 @@ public:
     // the saved state (review-1 U5).
     std::uint64_t restored_revision() const { return restored_; }
 
+    // Track-level snapshot used by timeline drags (round 2).
+    struct TrackSnap {
+        Project shell;
+        std::vector<std::shared_ptr<Track>> tracks;
+        std::vector<std::vector<std::shared_ptr<Track>>> sequence_tracks;
+    };
+    static TrackSnap snapshot_tracks(const Project &p);
+    static void restore_tracks(Project &p, const TrackSnap &s);
+
 private:
     struct Entry {
-        Project project;
+        Project shell;  // everything but tracks (tracks live in `tracks`)
+        std::vector<std::shared_ptr<Track>> tracks;
+        std::vector<std::vector<std::shared_ptr<Track>>> sequence_tracks;
         std::string label;
         std::size_t bytes = 0;
+        std::uint64_t revision = 0;
     };
-    void push(std::deque<Entry> &to, Project p, const std::string &label);
+    Entry capture(const Project &p, const std::string &label, const Entry *share_with) const;
+    static Project materialise(const Entry &e);
+    void push(std::deque<Entry> &to, Entry e);
     void trim();
     std::deque<Entry> undo_, redo_;
     std::size_t limit_;
