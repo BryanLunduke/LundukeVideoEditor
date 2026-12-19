@@ -71,6 +71,8 @@ button.flat, .tbtn { background-color: transparent; border-color: transparent; }
 button.flat:hover, .tbtn:hover { background-color: @lve_hover; }
 .tbtn { padding: 4px 8px; border-radius: 6px; min-height: 22px; min-width: 18px; }
 .tbtn.on, .tbtn:checked { background-color: #2f4a35; border-color: @lve_accent; }
+.tbtn.ripple-on, .tbtn.ripple-on:checked { background-color: #3d5a28; border-color: #7be08f; color: #ffffff; }
+.tbtn.ripple-on label { color: #ffffff; font-weight: bold; }
 .tbtn:disabled { background-color: transparent; border-color: transparent; }
 button.accent, button.suggested-action { background-color: @lve_accent; background-image: none; color: #ffffff; border: 1px solid #1f8a33;
   border-radius: 16px; padding: 5px 18px; font-weight: bold; box-shadow: 0 1px 2px rgba(0,0,0,0.35); }

@@ -14,6 +14,7 @@
 #include "ui/media_bin.hpp"
 #include "ui/preview_panel.hpp"
 #include "ui/timeline_view.hpp"
+#include "ui/widgets.hpp"
 
 #include <gtkmm.h>
 
@@ -57,6 +58,9 @@ private:
     void show_tour(int step);
     void toast(const std::string &text, const std::string &path = "");
     void set_focus_mode(bool on);
+    void set_simple_mode(bool on);
+    void apply_interface_mode();
+    void apply_compact_layout(int width);
     void restore_layout();
     int default_top_height(int pane_height);
     void save_layout();
@@ -94,6 +98,13 @@ private:
     std::unique_ptr<Gtk::Dialog> vo_dialog_;
     void cmd_freeze();
     void cmd_delete(bool ripple);
+    void cmd_close_gap(int track, lve::Micros at);
+    void cmd_prev_key();
+    void cmd_next_key();
+    void cmd_add_key();
+    void cmd_delete_key();
+    void key_menu(int clip, lve::Micros t, GdkEventButton *e);
+    void gap_menu(int track, lve::Micros at, GdkEventButton *e);
     void cmd_toggle_link();
     void cmd_detach_audio();
     void cmd_crossfade(bool on);
@@ -181,6 +192,15 @@ private:
     std::string toast_path_;
     sigc::connection toast_timer_, layout_timer_;
     bool focus_mode_ = false;
+    bool simple_mode_ = false;
+    bool applying_mode_ = false;
+    Segmented mode_switch_;
+    Gtk::MenuItem *seq_top_ = nullptr, *handoff_item_ = nullptr, *import_edl_item_ = nullptr;
+    Gtk::MenuItem *sync_item_ = nullptr, *adjust_item_ = nullptr, *colour_item_ = nullptr;
+    Gtk::MenuItem *copy_grade_item_ = nullptr, *paste_grade_item_ = nullptr, *reset_grade_item_ = nullptr;
+    Gtk::MenuItem *scopes_item_ = nullptr, *zebras_item_ = nullptr, *false_item_ = nullptr;
+    Gtk::RadioMenuItem *mode_simple_item_ = nullptr, *mode_advanced_item_ = nullptr;
+    Gtk::Button *search_btn_ = nullptr;
     Gtk::Button export_chip_;
     std::thread sample_thread_;
     std::string sample_result_;
@@ -209,6 +229,10 @@ private:
     Gtk::Label status_left_, status_right_;
     Gtk::Menu recent_menu_;
     Gtk::Menu context_menu_;
+    int gap_track_ = 0;
+    lve::Micros gap_at_ = 0;
+    int key_menu_clip_ = 0;
+    lve::Micros key_menu_time_ = 0;
     std::unique_ptr<ExportDialog> export_;
     std::unique_ptr<ScopesWindow> scopes_;
     void cmd_scopes();

@@ -35,7 +35,7 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
     engine_->set_notify([this] { frame_ready_.emit(); });
     frame_ready_.connect(sigc::mem_fun(*this, &PreviewPanel::on_frame));
     area_.on_drawn = [this] { on_drawn(); };
-    area_.set_size_request(320, 180);
+    area_.set_size_request(240, 135);
 
     handles_.add_events(Gdk::BUTTON_PRESS_MASK | Gdk::BUTTON_RELEASE_MASK | Gdk::POINTER_MOTION_MASK);
     handles_.signal_draw().connect(sigc::mem_fun(*this, &PreviewPanel::on_overlay_draw));
@@ -78,6 +78,7 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
     ss->set_max_width_chars(50);
     start_screen_.pack_start(*ss, Gtk::PACK_SHRINK);
     auto *sb = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 10));
+    start_buttons_ = sb;
     sb->set_halign(Gtk::ALIGN_CENTER);
     sb->set_margin_top(6);
     auto *imp = glyph::button("import", "Import video, music and pictures (Ctrl+I)", "Import media\u2026", "accent");
@@ -85,6 +86,7 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
         icon->set_color(1, 1, 1);
     auto *opn = glyph::button("open", "Open a saved project (Ctrl+O)", "Open project\u2026", "ghost");
     auto *smp = glyph::button("sparkle", "Open a short demo project to play with", "Try a sample", "ghost");
+    start_sample_ = smp;
     imp->signal_clicked().connect([this] { signal_start.emit("import"); });
     opn->signal_clicked().connect([this] { signal_start.emit("open"); });
     smp->signal_clicked().connect([this] { signal_start.emit("sample"); });
@@ -204,6 +206,7 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
     volume_.signal_value_changed().connect([this] { engine_->set_monitor_volume(volume_.get_value() / 100.0); });
     bar_.pack_end(volume_, Gtk::PACK_SHRINK);
     auto *vol_icon = Gtk::manage(new glyph::Icon("speaker", 14));
+    vol_icon_ = vol_icon;
     vol_icon->set_color(0.85, 0.88, 0.91);
     bar_.pack_end(*vol_icon, Gtk::PACK_SHRINK);
     pack_start(bar_, Gtk::PACK_SHRINK);
@@ -380,6 +383,26 @@ void PreviewPanel::seek(Micros t) {
 }
 
 void PreviewPanel::set_quality(const std::string &id) { quality_.set_active(id); }
+
+void PreviewPanel::set_compact(bool on) {
+    duration_.set_visible(!on);
+    quality_.set_visible(!on);
+    volume_.set_visible(!on);
+    if (vol_icon_)
+        vol_icon_->set_visible(!on);
+    if (start_)
+        start_->set_visible(!on);
+    if (end_)
+        end_->set_visible(!on);
+    speed_.set_visible(!on);
+    overlay_.set_margin_start(on ? 4 : 14);
+    overlay_.set_margin_top(on ? 6 : 12);
+    overlay_.set_margin_bottom(on ? 6 : 12);
+    if (start_buttons_)
+        start_buttons_->set_orientation(on ? Gtk::ORIENTATION_VERTICAL : Gtk::ORIENTATION_HORIZONTAL);
+    if (start_sample_)
+        start_sample_->set_visible(!on);
+}
 
 void PreviewPanel::set_compare(bool on) {
     compare_ = on;

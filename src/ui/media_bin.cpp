@@ -132,6 +132,7 @@ MediaBin::MediaBin(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 6), edi
     h->get_style_context()->add_class("h2");
     empty_.pack_start(*h, Gtk::PACK_SHRINK);
     auto *d = dim_text("Import clips, music and pictures, or drop files here from the file manager.", true);
+    empty_hint_ = d;
     d->set_justify(Gtk::JUSTIFY_CENTER);
     d->set_max_width_chars(24);
     empty_.pack_start(*d, Gtk::PACK_SHRINK);
@@ -168,6 +169,23 @@ MediaBin::MediaBin(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 6), edi
 void MediaBin::refresh() {
     signature_.clear();
     rebuild();
+}
+
+void MediaBin::set_compact(bool on) {
+    const int n = on ? 1 : 2;
+    for (auto *fb : {&media_box_, &titles_box_, &transitions_box_})
+        fb->set_min_children_per_line(n);
+    search_.set_width_chars(on ? 6 : 12);
+    if (empty_hint_)
+        empty_hint_->set_max_width_chars(on ? 12 : 24);
+    for (auto *ch : tabs_.get_children()) {
+        if (auto *b = dynamic_cast<Gtk::ToggleButton *>(ch)) {
+            const std::string t = b->get_label();
+            if (t == "Transitions" || t == "Trans.")
+                b->set_label(on ? "Trans." : "Transitions");
+        }
+    }
+    set_size_request(on ? 120 : 180, -1);
 }
 
 void MediaBin::make_draggable(Gtk::Widget &w, const std::string &payload) {
