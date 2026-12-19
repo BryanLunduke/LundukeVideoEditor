@@ -142,6 +142,8 @@ void AudioMixer::build() {
 void AudioMixer::seek(Micros t) {
     pos_ = samples(std::max<Micros>(0, t));
     states_.clear();
+    duck_env_ = 1.0;
+    voice_hold_ = 0.0;
     build();  // drops whatever amix had queued
 }
 
@@ -287,6 +289,8 @@ void AudioMixer::read_clip(const Clip &c, std::int64_t off, int n, float *out) {
     ClipState &st = *slot;
     const Effect *eq = c.effect("eq");
     const Effect *dn = c.effect("denoise");
+    const Effect *cp = c.effect("compress");
+    const bool compress = cp && cp->enabled;
     const bool tempo = c.speed != 1.0;
     // Source sample for timeline offset `off`.
     const std::int64_t src = samples(c.in) + (tempo ? std::int64_t(std::llround(double(off) * c.speed)) : off);
@@ -303,6 +307,11 @@ void AudioMixer::read_clip(const Clip &c, std::int64_t off, int n, float *out) {
     }
     if (dn) {
         std::snprintf(buf, sizeof buf, "dn%.2f;", effect_value(*dn, "amount"));
+        key += buf;
+    }
+    if (compress) {
+        std::snprintf(buf, sizeof buf, "cp%.2f/%.2f/%.2f/%.0f;", effect_value(*cp, "threshold"), effect_value(*cp, "ratio"),
+                      effect_value(*cp, "makeup"), effect_value(*cp, "limit"));
         key += buf;
     }
     const bool changed = key != st.fx_key;
@@ -329,7 +338,7 @@ void AudioMixer::read_clip(const Clip &c, std::int64_t off, int n, float *out) {
     // Noise reduction and speed run through a small graph per clip, fed
     // from the source in order. A jump (seek) rebuilds it, starting a little
     // early so the filters have settled by the first sample we keep.
-    if (dn || tempo) {
+    if (dn || tempo || compress) {
         if (!continuous || !st.dn) {
             avfilter_graph_free(&st.dn);
             st.dn = avfilter_graph_alloc();
@@ -337,6 +346,16 @@ void AudioMixer::read_clip(const Clip &c, std::int64_t off, int n, float *out) {
             if (dn) {
                 std::snprintf(buf, sizeof buf, "afftdn=nr=%.2f:nf=-40,", effect_value(*dn, "amount"));
                 chain += buf;
+            }
+            if (compress) {
+                const double thr = std::pow(10.0, effect_value(*cp, "threshold") / 20.0);
+                const double ratio = std::max(1.0, effect_value(*cp, "ratio"));
+                const double makeup = std::pow(10.0, effect_value(*cp, "makeup") / 20.0);
+                std::snprintf(buf, sizeof buf, "acompressor=threshold=%.5f:ratio=%.2f:makeup=%.3f:attack=20:release=180,",
+                              std::clamp(thr, 0.000976, 1.0), ratio, std::clamp(makeup, 1.0, 8.0));
+                chain += buf;
+                if (effect_value(*cp, "limit") >= 0.5)
+                    chain += "alimiter=limit=0.89:attack=5:release=50,";
             }
             if (tempo)
                 chain += tempo_chain(c.speed);
@@ -372,7 +391,7 @@ void AudioMixer::read_clip(const Clip &c, std::int64_t off, int n, float *out) {
             }
         }
     }
-    if ((dn || tempo) && st.dn) {
+    if ((dn || tempo || compress) && st.dn) {
         SampleSource &as = source(c);
         FramePtr got = make_frame();
         for (int guard = 0; st.dn_fifo.size() / 2 < std::size_t(n) && guard < 400; ++guard) {
@@ -470,6 +489,11 @@ void AudioMixer::fill(const Track &track, std::int64_t at, int n, float *out) {
         const double base = c.volume * db;
         const bool keyed = c.has_keys("volume");
         const bool has_fade = c.effect("afade") != nullptr;
+        const double pan = std::clamp(c.pan, -1.0, 1.0);
+        const double pan_l = pan > 0 ? 1.0 - pan : 1.0;
+        const double pan_r = pan < 0 ? 1.0 + pan : 1.0;
+        const Effect *dk = c.effect("duck");
+        const bool clip_duck = dk && dk->enabled;
         float *dst = out + (a - at) * 2;
         double kg = base;  // volume keyframes, looked up every 32 samples
         for (int i = 0; i < count; ++i) {
@@ -477,6 +501,8 @@ void AudioMixer::fill(const Track &track, std::int64_t at, int n, float *out) {
             if (keyed && (i & 31) == 0)
                 kg = std::max(0.0, c.key_value("volume", c.start + av_rescale(s - cs, kSecond, kRate), c.volume)) * db;
             double g = kg;
+            if (clip_duck)
+                g *= duck_env_;
             if (s >= ce) {
                 g *= std::max(0.0, 1.0 - double(s - ce) / double(std::max<std::int64_t>(1, tail_fade)));
             } else if (has_fade && s >= cs) {
@@ -486,8 +512,8 @@ void AudioMixer::fill(const Track &track, std::int64_t at, int n, float *out) {
                 g *= double(ce - s) / double(early_out);
             if (xin > 0 && s - (cs - lead) < xin)
                 g *= double(s - (cs - lead)) / double(xin);
-            dst[2 * i] += float(scratch_[std::size_t(2 * i)] * g);
-            dst[2 * i + 1] += float(scratch_[std::size_t(2 * i + 1)] * g);
+            dst[2 * i] += float(scratch_[std::size_t(2 * i)] * g * pan_l);
+            dst[2 * i + 1] += float(scratch_[std::size_t(2 * i + 1)] * g * pan_r);
         }
     }
 }
@@ -519,7 +545,54 @@ FramePtr AudioMixer::next() {
         }
         if (ret != AVERROR(EAGAIN))
             throw AvError("audio pull", ret);
-        // Feed one block to every input.
+        // Fill every track, measure dialogue, then duck beds before the mix.
+        std::vector<std::vector<float>> blocks(inputs_.size(), std::vector<float>(std::size_t(kBlock) * 2, 0.f));
+        double voice_peak = 0;
+        bool any_voice = false, any_duck = false;
+        for (const auto &tr : project_.tracks) {
+            if (tr.kind != TrackKind::Audio)
+                continue;
+            any_voice |= tr.voice;
+            any_duck |= tr.duck;
+            for (const auto &cl : tr.clips)
+                any_duck |= cl.effect("duck") && cl.effect("duck")->enabled;
+        }
+        for (std::size_t i = 0; i < inputs_.size(); ++i) {
+            const Track *t = input_track_[i] ? project_.track(input_track_[i]) : nullptr;
+            if (t)
+                fill(*t, pos_, kBlock, blocks[i].data());
+            if (t && project_.audible(*t) && (t->voice || (!any_voice && !t->duck))) {
+                if (t->voice || any_duck) {
+                    for (float s : blocks[i])
+                        voice_peak = std::max(voice_peak, double(std::fabs(s)));
+                }
+            }
+        }
+        if (any_duck) {
+            const bool active = voice_peak > 0.02;
+            voice_hold_ = active ? voice_peak : voice_hold_ * 0.92;
+            double amount = 12, attack = 0.04, release = 0.28;
+            for (const auto &tr : project_.tracks) {
+                if (tr.kind == TrackKind::Audio && tr.duck) {
+                    amount = tr.duck_amount;
+                    attack = tr.duck_attack;
+                    release = tr.duck_release;
+                }
+            }
+            const double target = (active || voice_hold_ > 0.02) ? std::pow(10.0, -std::max(0.0, amount) / 20.0) : 1.0;
+            const double tau = target < duck_env_ ? std::max(0.005, attack) : std::max(0.02, release);
+            const double coeff = 1.0 - std::exp(-double(kBlock) / (tau * kRate));
+            duck_env_ += (target - duck_env_) * coeff;
+            for (std::size_t i = 0; i < inputs_.size(); ++i) {
+                const Track *t = input_track_[i] ? project_.track(input_track_[i]) : nullptr;
+                if (t && t->duck) {
+                    for (float &s : blocks[i])
+                        s = float(s * duck_env_);
+                }
+            }
+        } else {
+            duck_env_ = 1.0;
+        }
         for (std::size_t i = 0; i < inputs_.size(); ++i) {
             FramePtr f = make_frame();
             f->nb_samples = kBlock;
@@ -528,11 +601,7 @@ FramePtr AudioMixer::next() {
             AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
             av_channel_layout_copy(&f->ch_layout, &stereo);
             check(av_frame_get_buffer(f.get(), 0), "audio block");
-            const Track *t = input_track_[i] ? project_.track(input_track_[i]) : nullptr;
-            if (t)
-                fill(*t, pos_, kBlock, reinterpret_cast<float *>(f->data[0]));
-            else
-                std::memset(f->data[0], 0, sizeof(float) * kBlock * 2);
+            std::memcpy(f->data[0], blocks[i].data(), sizeof(float) * kBlock * 2);
             f->pts = in_pts_;
             check(av_buffersrc_add_frame_flags(inputs_[i], f.get(), 0), "audio push");
         }

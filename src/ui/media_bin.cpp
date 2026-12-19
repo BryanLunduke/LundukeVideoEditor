@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <memory>
 
 using namespace lve;
@@ -105,6 +106,69 @@ MediaBin::MediaBin(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 6), edi
     top->pack_start(*add, Gtk::PACK_SHRINK);
     media_page_.pack_start(*top, Gtk::PACK_SHRINK);
 
+    up_btn_ = glyph::button("chev", "Up one folder", "Up");
+    folder_btn_ = glyph::button("folder", "New folder", "Folder");
+    fav_btn_ = glyph::toggle("sparkle", "Show favourites only", "Star");
+    list_btn_ = glyph::toggle("film", "List view", "List");
+    folder_btn_->signal_clicked().connect([this] { prompt_new_folder(); });
+    up_btn_->signal_clicked().connect([this] {
+        if (const auto *f = editor_.project.folder(folder_))
+            folder_ = f->parent;
+        else
+            folder_ = 0;
+        signature_.clear();
+        rebuild();
+    });
+    fav_btn_->signal_toggled().connect([this] {
+        favorites_only_ = fav_btn_->get_active();
+        signature_.clear();
+        rebuild();
+    });
+    list_btn_->signal_toggled().connect([this] {
+        list_ = list_btn_->get_active();
+        signature_.clear();
+        rebuild();
+    });
+    sort_box_.append("name", "Name");
+    sort_box_.append("duration", "Duration");
+    sort_box_.append("type", "Type");
+    sort_box_.append("added", "Date added");
+    sort_box_.append("favorite", "Favourites");
+    sort_box_.set_active_id("name");
+    sort_box_.signal_changed().connect([this] {
+        sort_ = sort_box_.get_active_id();
+        signature_.clear();
+        rebuild();
+    });
+    filter_box_.append("0", "All colours");
+    filter_box_.append("1", "Red");
+    filter_box_.append("2", "Orange");
+    filter_box_.append("3", "Yellow");
+    filter_box_.append("4", "Green");
+    filter_box_.append("5", "Blue");
+    filter_box_.append("6", "Purple");
+    filter_box_.append("7", "Grey");
+    filter_box_.set_active_id("0");
+    filter_box_.signal_changed().connect([this] {
+        label_filter_ = std::atoi(filter_box_.get_active_id().c_str());
+        signature_.clear();
+        rebuild();
+    });
+    crumb_.set_xalign(0);
+    crumb_.set_ellipsize(Pango::ELLIPSIZE_END);
+    tools_.pack_start(*up_btn_, Gtk::PACK_SHRINK);
+    tools_.pack_start(*folder_btn_, Gtk::PACK_SHRINK);
+    tools_.pack_start(*fav_btn_, Gtk::PACK_SHRINK);
+    tools_.pack_start(*list_btn_, Gtk::PACK_SHRINK);
+    media_page_.pack_start(tools_, Gtk::PACK_SHRINK);
+    auto *filters = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
+    filters->pack_start(sort_box_, Gtk::PACK_EXPAND_WIDGET);
+    filters->pack_start(filter_box_, Gtk::PACK_EXPAND_WIDGET);
+    media_page_.pack_start(*filters, Gtk::PACK_SHRINK);
+    media_page_.pack_start(crumb_, Gtk::PACK_SHRINK);
+    folders_.set_halign(Gtk::ALIGN_START);
+    media_page_.pack_start(folders_, Gtk::PACK_SHRINK);
+
     for (auto *fb : {&media_box_, &titles_box_, &transitions_box_}) {
         fb->set_selection_mode(Gtk::SELECTION_NONE);
         fb->set_homogeneous(true);
@@ -115,6 +179,7 @@ MediaBin::MediaBin(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 6), edi
         fb->set_valign(Gtk::ALIGN_START);
     }
     media_scroll_.add(media_box_);
+    media_list_.set_selection_mode(Gtk::SELECTION_NONE);
     titles_scroll_.add(titles_box_);
     transitions_scroll_.add(transitions_box_);
     for (auto *sc : {&media_scroll_, &titles_scroll_, &transitions_scroll_})
@@ -172,10 +237,14 @@ void MediaBin::refresh() {
 }
 
 void MediaBin::set_compact(bool on) {
+    compact_ = on;
     const int n = on ? 1 : 2;
     for (auto *fb : {&media_box_, &titles_box_, &transitions_box_})
         fb->set_min_children_per_line(n);
     search_.set_width_chars(on ? 6 : 12);
+    if (folder_btn_)
+        folder_btn_->set_tooltip_text("New folder");
+    (void)on;
     if (empty_hint_)
         empty_hint_->set_max_width_chars(on ? 12 : 24);
     for (auto *ch : tabs_.get_children()) {
@@ -343,6 +412,21 @@ Gtk::Widget *MediaBin::make_tile(const MediaItem &m) {
             cr->set_source_rgb(theme::kAccentHi.r, theme::kAccentHi.g, theme::kAccentHi.b);
             cr->fill();
         }
+        if (live && live->favorite) {
+            cr->set_source_rgb(1.0, 0.84, 0.2);
+            cr->select_font_face("Sans", Cairo::FONT_SLANT_NORMAL, Cairo::FONT_WEIGHT_BOLD);
+            cr->set_font_size(12);
+            cr->move_to(w - 24, 14);
+            cr->show_text("★");
+        }
+        if (live && live->label) {
+            static const double cols[][3] = {{0, 0, 0},       {0.86, 0.22, 0.22}, {0.92, 0.52, 0.16}, {0.90, 0.78, 0.18},
+                                            {0.28, 0.70, 0.32}, {0.24, 0.48, 0.86}, {0.62, 0.34, 0.78}, {0.55, 0.55, 0.58}};
+            const int li = std::clamp(live->label, 0, 7);
+            cr->arc(12, h - 12, 4.5, 0, 2 * M_PI);
+            cr->set_source_rgb(cols[li][0], cols[li][1], cols[li][2]);
+            cr->fill();
+        }
         // Selection ring.
         if (selected_ == path) {
             theme::rounded_rect(cr, 1, 1, w - 2, h - 2, 7);
@@ -423,6 +507,45 @@ void MediaBin::tile_menu(const std::string &path, GdkEventButton *e) {
         menu_.append(*loc);
     }
     menu_.append(*Gtk::manage(new Gtk::SeparatorMenuItem()));
+    const MediaItem *item = editor_.project.media_item(path);
+    auto *fav = Gtk::manage(new Gtk::MenuItem(item && item->favorite ? "Remove from _Favourites" : "Add to _Favourites", true));
+    fav->signal_activate().connect([this, path] {
+        editor_.edit("Favourite", [path](Project &p) {
+            const MediaItem *m = p.media_item(path);
+            return m && p.set_media_favorite(path, !m->favorite);
+        });
+    });
+    menu_.append(*fav);
+    auto *labels = Gtk::manage(new Gtk::MenuItem("_Colour label", true));
+    auto *lm = Gtk::manage(new Gtk::Menu());
+    const char *names[] = {"None", "Red", "Orange", "Yellow", "Green", "Blue", "Purple", "Grey"};
+    for (int i = 0; i < 8; ++i) {
+        auto *mi = Gtk::manage(new Gtk::MenuItem(names[i]));
+        mi->signal_activate().connect([this, path, i] {
+            editor_.edit("Colour label", [path, i](Project &p) { return p.set_media_label(path, i); });
+        });
+        lm->append(*mi);
+    }
+    labels->set_submenu(*lm);
+    menu_.append(*labels);
+    auto *move = Gtk::manage(new Gtk::MenuItem("_Move to folder", true));
+    auto *mm = Gtk::manage(new Gtk::Menu());
+    auto *root = Gtk::manage(new Gtk::MenuItem("Media bin"));
+    root->signal_activate().connect([this, path] {
+        editor_.edit("Move to folder", [path](Project &p) { return p.move_media_to_folder(path, 0); });
+    });
+    mm->append(*root);
+    for (const auto &f : editor_.project.folders) {
+        auto *mi = Gtk::manage(new Gtk::MenuItem(f.name));
+        const int id = f.id;
+        mi->signal_activate().connect([this, path, id] {
+            editor_.edit("Move to folder", [path, id](Project &p) { return p.move_media_to_folder(path, id); });
+        });
+        mm->append(*mi);
+    }
+    move->set_submenu(*mm);
+    menu_.append(*move);
+    menu_.append(*Gtk::manage(new Gtk::SeparatorMenuItem()));
     auto *rm = Gtk::manage(new Gtk::MenuItem(used ? "Remove from Project (used on the timeline)" : "_Remove from Project", true));
     rm->set_sensitive(!used);
     if (used)
@@ -435,31 +558,116 @@ void MediaBin::tile_menu(const std::string &path, GdkEventButton *e) {
     menu_.popup_at_pointer(reinterpret_cast<GdkEvent *>(e));
 }
 
+bool MediaBin::visible_item(const MediaItem &m, const Glib::ustring &q) const {
+    if (m.folder != folder_ && q.empty())
+        return false;
+    if (!q.empty() && Glib::ustring(m.name).lowercase().find(q) == Glib::ustring::npos)
+        return false;
+    if (favorites_only_ && !m.favorite)
+        return false;
+    if (label_filter_ && m.label != label_filter_)
+        return false;
+    return true;
+}
+
+std::vector<MediaItem> MediaBin::shown_items() const {
+    const Glib::ustring q = search_.get_text().lowercase();
+    std::vector<MediaItem> out;
+    for (const auto &m : editor_.project.media)
+        if (visible_item(m, q))
+            out.push_back(m);
+    std::sort(out.begin(), out.end(), [this](const MediaItem &a, const MediaItem &b) {
+        if (sort_ == "duration")
+            return a.duration < b.duration;
+        if (sort_ == "type")
+            return a.type < b.type || (a.type == b.type && a.name < b.name);
+        if (sort_ == "added")
+            return a.added < b.added;
+        if (sort_ == "favorite")
+            return a.favorite != b.favorite ? a.favorite > b.favorite : a.name < b.name;
+        return a.name < b.name;
+    });
+    return out;
+}
+
+void MediaBin::rebuild_folders() {
+    for (auto *c : folders_.get_children())
+        folders_.remove(*c);
+    for (const auto &f : editor_.project.folders) {
+        if (f.parent != folder_)
+            continue;
+        folders_.pack_start(*make_folder_tile(f), Gtk::PACK_SHRINK);
+    }
+    folders_.set_visible(!folders_.get_children().empty());
+    folders_.show_all();
+    std::string crumb = "Media";
+    int id = folder_;
+    std::vector<std::string> parts;
+    while (id) {
+        const MediaFolder *f = editor_.project.folder(id);
+        if (!f)
+            break;
+        parts.push_back(f->name);
+        id = f->parent;
+    }
+    for (auto it = parts.rbegin(); it != parts.rend(); ++it)
+        crumb += " / " + *it;
+    crumb_.set_text(crumb);
+    if (up_btn_)
+        up_btn_->set_sensitive(folder_ != 0);
+}
+
 void MediaBin::rebuild() {
     // Rebuild the tiles only when the media list changes; otherwise just
     // redraw (the "used" dots follow timeline edits).
     const std::string q = search_.get_text().lowercase();
-    std::string sig = q + "\n";
+    std::string sig = q + "|" + std::to_string(folder_) + "|" + sort_ + "|" + (list_ ? "L" : "G") + "|" +
+                      (favorites_only_ ? "F" : "") + std::to_string(label_filter_) + "\n";
+    for (const auto &f : editor_.project.folders)
+        sig += "f" + std::to_string(f.id) + f.name + "\n";
     for (const auto &m : editor_.project.media)
-        sig += m.path + "|" + std::to_string(m.duration) + "|" + (m.pending ? "1" : "0") + "\n";
+        sig += m.path + "|" + std::to_string(m.duration) + "|" + (m.pending ? "1" : "0") + "|" +
+               std::to_string(m.folder) + "|" + std::to_string(m.label) + (m.favorite ? "*" : "") + "\n";
     if (sig == signature_) {
         media_box_.queue_draw();
+        media_list_.queue_draw();
         return;
     }
     signature_ = sig;
+    rebuild_folders();
+    if (auto *topw = get_toplevel())
+        topw->queue_draw();
     for (auto *c : media_box_.get_children())
         media_box_.remove(*c);
+    for (auto *c : media_list_.get_children())
+        media_list_.remove(*c);
     int shown = 0;
-    for (const auto &m : editor_.project.media) {
-        if (!q.empty() && Glib::ustring(m.name).lowercase().find(q) == Glib::ustring::npos)
-            continue;
-        media_box_.add(*make_tile(m));
+    for (const auto &m : shown_items()) {
+        if (list_)
+            media_list_.append(*make_list_row(m));
+        else
+            media_box_.add(*make_tile(m));
         ++shown;
     }
-    const bool empty = editor_.project.media.empty();
+    const bool empty = editor_.project.media.empty() && editor_.project.folders.empty();
     empty_.set_visible(empty);
     media_scroll_.set_visible(!empty);
-    media_box_.show_all();
+    if (list_) {
+        if (media_scroll_.get_child() != &media_list_) {
+            media_scroll_.remove();
+            media_scroll_.add(media_list_);
+        }
+        media_list_.show_all();
+    } else {
+        if (media_scroll_.get_child() != &media_box_) {
+            media_scroll_.remove();
+            media_scroll_.add(media_box_);
+        }
+        media_box_.show_all();
+    }
+    media_page_.show_all();
+    media_page_.queue_resize();
+    media_page_.queue_draw();
     (void)shown;
 }
 
@@ -606,4 +814,159 @@ void MediaBin::build_transitions() {
         transitions_box_.add(*ev);
     }
     transitions_box_.show_all();
+}
+
+void MediaBin::make_folder_drop(Gtk::Widget &w, int folder) {
+    std::vector<Gtk::TargetEntry> targets = {Gtk::TargetEntry(TimelineView::kMediaTarget, Gtk::TARGET_SAME_APP, 1)};
+    w.drag_dest_set(targets, Gtk::DEST_DEFAULT_ALL, Gdk::ACTION_COPY);
+    w.signal_drag_data_received().connect(
+        [this, folder](const Glib::RefPtr<Gdk::DragContext> &ctx, int, int, const Gtk::SelectionData &d, guint, guint time) {
+            const std::string path = d.get_data_as_string();
+            if (!path.empty() && path.find(':') == std::string::npos) {
+                editor_.edit("Move to folder", [path, folder](Project &p) { return p.move_media_to_folder(path, folder); });
+            }
+            ctx->drag_finish(true, false, time);
+        });
+}
+
+Gtk::Widget *MediaBin::make_folder_tile(const MediaFolder &f) {
+    auto *ev = Gtk::manage(new Gtk::EventBox());
+    auto *box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
+    auto *name = Gtk::manage(new Gtk::Label("📁 " + f.name));
+    name->set_ellipsize(Pango::ELLIPSIZE_END);
+    name->set_max_width_chars(compact_ ? 8 : 14);
+    box->pack_start(*name, Gtk::PACK_SHRINK);
+    ev->add(*box);
+    ev->set_tooltip_text("Open folder " + f.name);
+    const int id = f.id;
+    ev->signal_button_press_event().connect([this, id](GdkEventButton *e) {
+        if (e->button == 3) {
+            folder_menu(id, e);
+            return true;
+        }
+        if (e->button == 1 && e->type == GDK_2BUTTON_PRESS) {
+            folder_ = id;
+            signature_.clear();
+            rebuild();
+            return true;
+        }
+        return false;
+    });
+    make_folder_drop(*ev, id);
+    return ev;
+}
+
+Gtk::Widget *MediaBin::make_list_row(const MediaItem &m) {
+    auto *ev = Gtk::manage(new Gtk::EventBox());
+    auto *row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
+    auto *star = Gtk::manage(new Gtk::Label(m.favorite ? "★" : "☆"));
+    auto *dot = Gtk::manage(new Gtk::Label());
+    static const char *kLabelCss[] = {"#8b929a", "#db3838", "#eb8530", "#e6c72e", "#47b352", "#3d7adb", "#9e57c7", "#8c8c94"};
+    const int li = std::clamp(m.label, 0, 7);
+    dot->set_markup(std::string("<span foreground=\"") + kLabelCss[li] + "\">●</span>");
+    auto *text = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 1));
+    auto *name = Gtk::manage(new Gtk::Label(m.name));
+    name->set_ellipsize(Pango::ELLIPSIZE_END);
+    name->set_xalign(0);
+    std::string meta = m.type == MediaType::Image ? "Picture" : m.type == MediaType::Audio ? "Audio" : "Video";
+    if (m.duration)
+        meta += "  " + short_time(m.duration);
+    if (m.width)
+        meta += "  " + std::to_string(m.width) + "×" + std::to_string(m.height);
+    auto *info = Gtk::manage(new Gtk::Label(meta));
+    info->set_xalign(0);
+    info->set_ellipsize(Pango::ELLIPSIZE_END);
+    info->get_style_context()->add_class("dim-label");
+    text->pack_start(*name, Gtk::PACK_SHRINK);
+    text->pack_start(*info, Gtk::PACK_SHRINK);
+    row->set_margin_top(3);
+    row->set_margin_bottom(3);
+    row->pack_start(*star, Gtk::PACK_SHRINK);
+    row->pack_start(*dot, Gtk::PACK_SHRINK);
+    row->pack_start(*text, Gtk::PACK_EXPAND_WIDGET);
+    ev->add(*row);
+    const std::string path = m.path;
+    make_draggable(*ev, path);
+    ev->signal_button_press_event().connect([this, path](GdkEventButton *e) {
+        if (e->button == 3) {
+            selected_ = path;
+            tile_menu(path, e);
+            return true;
+        }
+        if (e->button == 1 && e->type == GDK_2BUTTON_PRESS) {
+            signal_activate.emit(path);
+            return true;
+        }
+        selected_ = path;
+        return false;
+    });
+    return ev;
+}
+
+void MediaBin::folder_menu(int id, GdkEventButton *e) {
+    for (auto *w : menu_.get_children())
+        menu_.remove(*w);
+    auto *open = Gtk::manage(new Gtk::MenuItem("_Open", true));
+    open->signal_activate().connect([this, id] {
+        folder_ = id;
+        signature_.clear();
+        rebuild();
+    });
+    menu_.append(*open);
+    auto *ren = Gtk::manage(new Gtk::MenuItem("_Rename…", true));
+    ren->signal_activate().connect([this, id] { prompt_rename_folder(id); });
+    menu_.append(*ren);
+    auto *del = Gtk::manage(new Gtk::MenuItem("_Delete folder", true));
+    del->signal_activate().connect([this, id] {
+        editor_.edit("Delete folder", [id](Project &p) { return p.delete_folder(id); });
+        if (folder_ == id)
+            folder_ = 0;
+    });
+    menu_.append(*del);
+    menu_.show_all();
+    if (!menu_.get_attach_widget())
+        menu_.attach_to_widget(*this);
+    menu_.popup_at_pointer(reinterpret_cast<GdkEvent *>(e));
+}
+
+void MediaBin::prompt_new_folder() {
+    Gtk::Dialog dlg("New folder", true);
+    if (auto *win = dynamic_cast<Gtk::Window *>(get_toplevel()))
+        dlg.set_transient_for(*win);
+    dlg.set_position(Gtk::WIN_POS_CENTER_ON_PARENT);
+    dlg.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
+    dlg.add_button("_Create", Gtk::RESPONSE_OK);
+    Gtk::Entry entry;
+    entry.set_text("Folder");
+    entry.set_activates_default(true);
+    dlg.set_default_response(Gtk::RESPONSE_OK);
+    dlg.get_content_area()->pack_start(entry, Gtk::PACK_SHRINK);
+    dlg.show_all();
+    if (dlg.run() != Gtk::RESPONSE_OK)
+        return;
+    const std::string name = entry.get_text();
+    const int parent = folder_;
+    editor_.edit("New folder", [name, parent](Project &p) { return p.add_folder(name, parent) != 0; });
+}
+
+void MediaBin::prompt_rename_folder(int id) {
+    const MediaFolder *f = editor_.project.folder(id);
+    if (!f)
+        return;
+    Gtk::Dialog dlg("Rename folder", true);
+    if (auto *win = dynamic_cast<Gtk::Window *>(get_toplevel()))
+        dlg.set_transient_for(*win);
+    dlg.set_position(Gtk::WIN_POS_CENTER_ON_PARENT);
+    dlg.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
+    dlg.add_button("_Rename", Gtk::RESPONSE_OK);
+    Gtk::Entry entry;
+    entry.set_text(f->name);
+    entry.set_activates_default(true);
+    dlg.set_default_response(Gtk::RESPONSE_OK);
+    dlg.get_content_area()->pack_start(entry, Gtk::PACK_SHRINK);
+    dlg.show_all();
+    if (dlg.run() != Gtk::RESPONSE_OK)
+        return;
+    const std::string name = entry.get_text();
+    editor_.edit("Rename folder", [id, name](Project &p) { return p.rename_folder(id, name); });
 }

@@ -3,6 +3,7 @@
 #include "timeline.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <atomic>
@@ -1204,15 +1205,117 @@ const MediaItem *Project::media_item(const std::string &path) const {
     return nullptr;
 }
 
+MediaItem *Project::media_item_mut(const std::string &path) {
+    for (auto &m : media)
+        if (m.path == path)
+            return &m;
+    return nullptr;
+}
+
+const MediaFolder *Project::folder(int id) const {
+    for (const auto &f : folders)
+        if (f.id == id)
+            return &f;
+    return nullptr;
+}
+
+int Project::add_folder(const std::string &name, int parent) {
+    if (name.empty())
+        return 0;
+    if (parent && !folder(parent))
+        return 0;
+    MediaFolder f;
+    f.id = next_id_++;
+    f.name = name;
+    f.parent = parent;
+    folders.push_back(f);
+    touch();
+    return f.id;
+}
+
+bool Project::rename_folder(int id, const std::string &name) {
+    if (name.empty())
+        return false;
+    for (auto &f : folders) {
+        if (f.id == id) {
+            if (f.name == name)
+                return false;
+            f.name = name;
+            touch();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Project::delete_folder(int id) {
+    const MediaFolder *f = folder(id);
+    if (!f)
+        return false;
+    const int parent = f->parent;
+    for (auto &m : media)
+        if (m.folder == id)
+            m.folder = parent;
+    for (auto &c : folders)
+        if (c.parent == id)
+            c.parent = parent;
+    folders.erase(std::remove_if(folders.begin(), folders.end(), [id](const MediaFolder &x) { return x.id == id; }),
+                  folders.end());
+    touch();
+    return true;
+}
+
+bool Project::move_media_to_folder(const std::string &path, int folder_id) {
+    if (folder_id && !folder(folder_id))
+        return false;
+    MediaItem *m = media_item_mut(path);
+    if (!m || m->folder == folder_id)
+        return false;
+    m->folder = folder_id;
+    touch();
+    return true;
+}
+
+bool Project::set_media_label(const std::string &path, int label) {
+    MediaItem *m = media_item_mut(path);
+    label = std::clamp(label, 0, 7);
+    if (!m || m->label == label)
+        return false;
+    m->label = label;
+    touch();
+    return true;
+}
+
+bool Project::set_media_favorite(const std::string &path, bool on) {
+    MediaItem *m = media_item_mut(path);
+    if (!m || m->favorite == on)
+        return false;
+    m->favorite = on;
+    touch();
+    return true;
+}
+
 void Project::add_media(const MediaItem &item) {
     for (auto &m : media) {
         if (m.path == item.path) {
+            const int folder = m.folder, label = m.label;
+            const bool favorite = m.favorite;
+            const Micros added = m.added;
             m = item;
+            m.folder = folder;
+            m.label = label;
+            m.favorite = favorite;
+            m.added = added ? added : item.added;
             touch();
             return;
         }
     }
-    media.push_back(item);
+    MediaItem copy = item;
+    if (copy.added <= 0)
+        copy.added = std::chrono::duration_cast<std::chrono::microseconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    media.push_back(copy);
     touch();
 }
 
@@ -1238,7 +1341,14 @@ int Project::relink(const std::string &from, const MediaItem &item) {
     for (auto it = media.begin(); it != media.end();) {
         if (it->path == from || it->path == item.path) {
             if (!had) {
+                const int folder = it->folder, label = it->label;
+                const bool favorite = it->favorite;
+                const Micros added = it->added;
                 *it = item;
+                it->folder = folder;
+                it->label = label;
+                it->favorite = favorite;
+                it->added = added;
                 had = true;
                 ++it;
             } else {
@@ -1469,6 +1579,9 @@ bool Project::needs_alpha(const Clip &c) const {
             return true;
     if (c.kind == ClipKind::Text && (c.text.anim_in != TextAnim::None || c.text.anim_out != TextAnim::None))
         return true;
+    if (const Effect *k = c.effect("chroma"))
+        if (k->enabled)
+            return true;
     return false;
 }
 

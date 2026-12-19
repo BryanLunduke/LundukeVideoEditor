@@ -1,3 +1,14 @@
+lunduke-video-editor (0.6.0~feat-3) UNRELEASED; urgency=medium
+
+  * Phase 3 effects, clip audio tools and media bin (dev/test build):
+    - Chroma key, stabilize (vidstab when linked, otherwise deshake),
+      denoise, retro CRT and blurred fill for vertical clips.
+    - Clip compressor, stereo pan, automatic ducking and one-click normalize.
+    - Media bin folders, colour labels, favourites, list view and sorting,
+      saved in .lve format 4 with older files still opening.
+
+ -- Bryan Lunduke <bryanlunduke@gmail.com>  Sat, 19 Dec 2026 23:00:00 +0000
+
 lunduke-video-editor (0.6.0~ux-1) UNRELEASED; urgency=medium
 
   * Phase 2 usability and timeline (dev/test build):

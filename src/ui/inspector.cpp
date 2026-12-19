@@ -4,6 +4,7 @@
 #include "../engine/compositor.hpp"
 #include "../engine/effects.hpp"
 #include "../engine/overlay_render.hpp"
+#include "../engine/timeline.hpp"
 #include "glyphs.hpp"
 #include "render_util.hpp"
 #include "theme.hpp"
@@ -13,7 +14,9 @@
 #include <cmath>
 #include <cstring>
 #include <iomanip>
+#include <mutex>
 #include <set>
+#include <thread>
 
 using namespace lve;
 
@@ -87,9 +90,34 @@ Inspector::Inspector(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8), e
             sync_anim();
     });
     stack_.property_visible_child_name().signal_changed().connect([this] { sync_gallery(); });
+    norm_dispatch_.connect([this] {
+        int id = 0;
+        double gain = 1;
+        {
+            std::lock_guard<std::mutex> lk(norm_mutex_);
+            id = norm_clip_;
+            gain = norm_gain_;
+        }
+        if (norm_thread_.joinable())
+            norm_thread_.join();
+        norm_busy_ = false;
+        if (!id)
+            return;
+        editor_.edit("Normalize clip", [id, gain](Project &p) {
+            Clip *c = p.clip(id);
+            if (!c || !p.editable(id))
+                return false;
+            if (std::fabs(c->volume - gain) < 1e-4)
+                return false;
+            c->volume = std::clamp(gain, 0.0, Project::kMaxClipVolume);
+            p.touch();
+            return true;
+        });
+    });
     // sync() shows and hides these; keep the window's show_all() off them.
     for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{
-             &clip_empty_, &clip_head_, &clip_info_, &size_card_, &fit_seg_, &xf_grid_, &sound_card_, &volume_, &link_row_,
+             &clip_empty_, &clip_head_, &clip_info_, &size_card_, &fit_seg_, &xf_grid_, &sound_card_, &volume_, &pan_,
+             &voice_track_, &duck_track_, &link_row_,
              &start_card_, &text_empty_, &text_controls_, &speed_card_, &anim_card_}) {
         w->show_all();
         w->set_no_show_all(true);
@@ -501,6 +529,47 @@ void Inspector::build_clip_tab() {
         change("Clip volume", [v](Project &, Clip &c) { c.volume = v; });
     });
     ab.pack_start(volume_, Gtk::PACK_SHRINK);
+    pan_.add_mark(0);
+    bind_drag(pan_.scale(), "Clip pan");
+    pan_.adjustment()->signal_value_changed().connect([this] {
+        const double v = pan_.value() / 100.0;
+        change("Clip pan", [v](Project &, Clip &c) { c.pan = std::clamp(v, -1.0, 1.0); });
+    });
+    ab.pack_start(pan_, Gtk::PACK_SHRINK);
+    norm_btn_ = glyph::button("speaker", "Analyse this clip and set its gain so peaks sit near -1 dBFS",
+                              "Normalize", "ghost");
+    norm_btn_->signal_clicked().connect([this] { normalize_clip(); });
+    ab.pack_start(*norm_btn_, Gtk::PACK_SHRINK);
+    voice_track_.signal_toggled().connect([this] {
+        if (syncing_)
+            return;
+        const int id = editor_.selected();
+        const bool on = voice_track_.get_active();
+        editor_.edit("Dialogue track", [id, on](Project &p) {
+            Track *t = p.track_of(id);
+            if (!t || t->kind != TrackKind::Audio || t->voice == on)
+                return false;
+            t->voice = on;
+            p.touch();
+            return true;
+        });
+    });
+    duck_track_.signal_toggled().connect([this] {
+        if (syncing_)
+            return;
+        const int id = editor_.selected();
+        const bool on = duck_track_.get_active();
+        editor_.edit("Duck track", [id, on](Project &p) {
+            Track *t = p.track_of(id);
+            if (!t || t->kind != TrackKind::Audio || t->duck == on)
+                return false;
+            t->duck = on;
+            p.touch();
+            return true;
+        });
+    });
+    ab.pack_start(voice_track_, Gtk::PACK_SHRINK);
+    ab.pack_start(duck_track_, Gtk::PACK_SHRINK);
     auto *li = Gtk::manage(new glyph::Icon("link", 14));
     link_row_.pack_start(*li, Gtk::PACK_SHRINK);
     link_note_.set_xalign(0);
@@ -1002,6 +1071,16 @@ void Inspector::sync() {
         sound_card_.set_visible(audio || (c->kind == ClipKind::Media && can_link));
         volume_.set_visible(audio);
         volume_.set_value(c->volume * 100);
+        pan_.set_visible(audio);
+        pan_.set_value(c->pan * 100);
+        if (norm_btn_)
+            norm_btn_->set_visible(audio);
+        voice_track_.set_visible(audio);
+        duck_track_.set_visible(audio);
+        if (t) {
+            voice_track_.set_active(t->voice);
+            duck_track_.set_active(t->duck);
+        }
         link_row_.set_visible(c->kind == ClipKind::Media && can_link);
         link_note_.set_text(c->link ? "Moves and trims with its video" : "Not linked: moves on its own");
         glyph::set_button_glyph(*link_btn_, c->link ? "unlink" : "link");
@@ -1274,6 +1353,31 @@ Inspector::~Inspector() {
     thumb_cv_.notify_all();
     if (thumb_thread_.joinable())
         thumb_thread_.join();
+    if (norm_thread_.joinable())
+        norm_thread_.join();
+}
+
+void Inspector::normalize_clip() {
+    const int id = editor_.selected();
+    const Clip *c = editor_.project.clip(id);
+    if (!c || !editor_.project.editable(id) || c->path.empty())
+        return;
+    if (norm_busy_)
+        return;
+    if (norm_thread_.joinable())
+        norm_thread_.join();
+    norm_busy_ = true;
+    Clip copy = *c;
+    norm_thread_ = std::thread([this, copy, id] {
+        const double peak = clip_audio_peak(copy);
+        const double gain = normalize_gain_for_peak(peak);
+        {
+            std::lock_guard<std::mutex> lk(norm_mutex_);
+            norm_clip_ = id;
+            norm_gain_ = gain;
+        }
+        norm_dispatch_.emit();
+    });
 }
 
 void Inspector::sync_effects() {
@@ -1381,6 +1485,84 @@ void Inspector::sync_effects() {
             });
             card->body().pack_start(*s, Gtk::PACK_SHRINK);
             fc.sliders.push_back({key, s});
+        }
+        if (e.type == "chroma") {
+            auto *row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
+            auto *green = Gtk::manage(new Gtk::Button("Green"));
+            auto *blue = Gtk::manage(new Gtk::Button("Blue"));
+            auto *pick = Gtk::manage(new Gtk::ColorButton());
+            Gdk::RGBA rgba;
+            rgba.set_rgba(effect_value(e, "r") / 255.0, effect_value(e, "g") / 255.0, effect_value(e, "b") / 255.0, 1);
+            pick->set_rgba(rgba);
+            green->signal_clicked().connect([this] {
+                change("Chroma key colour", [](Project &, Clip &cl) {
+                    for (auto &x : cl.effects)
+                        if (x.type == "chroma") {
+                            x.params["r"] = 0;
+                            x.params["g"] = 255;
+                            x.params["b"] = 0;
+                        }
+                });
+            });
+            blue->signal_clicked().connect([this] {
+                change("Chroma key colour", [](Project &, Clip &cl) {
+                    for (auto &x : cl.effects)
+                        if (x.type == "chroma") {
+                            x.params["r"] = 0;
+                            x.params["g"] = 0;
+                            x.params["b"] = 255;
+                        }
+                });
+            });
+            pick->signal_color_set().connect([this, pick] {
+                const auto c = pick->get_rgba();
+                change("Chroma key colour", [c](Project &, Clip &cl) {
+                    for (auto &x : cl.effects)
+                        if (x.type == "chroma") {
+                            x.params["r"] = std::clamp(c.get_red() * 255.0, 0.0, 255.0);
+                            x.params["g"] = std::clamp(c.get_green() * 255.0, 0.0, 255.0);
+                            x.params["b"] = std::clamp(c.get_blue() * 255.0, 0.0, 255.0);
+                        }
+                });
+            });
+            row->pack_start(*green, Gtk::PACK_SHRINK);
+            row->pack_start(*blue, Gtk::PACK_SHRINK);
+            row->pack_start(*pick, Gtk::PACK_SHRINK);
+            card->body().pack_start(*row, Gtk::PACK_SHRINK);
+        }
+        if (e.type == "compress") {
+            auto *pre = Gtk::manage(new Gtk::ComboBoxText());
+            pre->append("0", "Custom");
+            pre->append("1", "Voice");
+            pre->append("2", "Gentle");
+            pre->append("3", "Broadcast");
+            pre->set_active_id(std::to_string(int(std::lround(effect_value(e, "preset")))));
+            pre->signal_changed().connect([this, pre] {
+                if (syncing_)
+                    return;
+                const int p = std::atoi(pre->get_active_id().c_str());
+                change("Compressor preset", [p](Project &, Clip &cl) {
+                    for (auto &x : cl.effects)
+                        if (x.type == "compress") {
+                            x.params["preset"] = p;
+                            if (p == 1) {
+                                x.params["threshold"] = -18;
+                                x.params["ratio"] = 3;
+                                x.params["makeup"] = 3;
+                            } else if (p == 2) {
+                                x.params["threshold"] = -24;
+                                x.params["ratio"] = 2;
+                                x.params["makeup"] = 2;
+                            } else if (p == 3) {
+                                x.params["threshold"] = -12;
+                                x.params["ratio"] = 4;
+                                x.params["makeup"] = 4;
+                            }
+                            x.params["limit"] = 1;
+                        }
+                });
+            });
+            card->body().pack_start(*pre, Gtk::PACK_SHRINK);
         }
         card->set_sensitive(!t->locked);
         fx_list_.pack_start(*card, Gtk::PACK_SHRINK);

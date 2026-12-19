@@ -35,7 +35,18 @@ double effect_value(const Effect &e, const std::string &key);
 // Filter text for a video effect, applied after the layer is scaled to
 // `w`x`h` (preview scale `scale`). Empty when the effect does nothing.
 // Crop and fade are not filters (crop is placement, fade is opacity).
-std::string video_filter(const Effect &e, double scale, int w, int h);
+std::string video_filter(const Effect &e, double scale, int w, int h, const Clip *clip = nullptr);
+// True when this clip keys out a colour (needs an alpha plane to show lower tracks).
+bool clip_chroma(const Clip &c);
+// Vertical / portrait fill: blurred cover behind a fitted sharp picture.
+bool clip_blurfill(const Clip &c);
+double clip_blurfill_sigma(const Clip &c, double scale);
+// True when a libavfilter of this name is linked in.
+bool filter_available(const char *name);
+// Peak of a clip's audio in 0..1+ (linear), reading the file off the UI thread.
+double clip_audio_peak(const Clip &c);
+// Gain that brings `peak` to about -1 dBFS, clamped to the clip volume range.
+double normalize_gain_for_peak(double peak);
 // The crop of a clip as fractions of the source: left, top, right, bottom.
 struct CropBox {
     double l = 0, t = 0, r = 0, b = 0;
