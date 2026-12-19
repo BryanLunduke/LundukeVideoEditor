@@ -12,6 +12,7 @@
 
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace lve {
@@ -92,6 +93,10 @@ struct ExportResult {
 // How many render workers export_project() will use for this many frames
 // (-1: automatic, decided by timing a few frames).
 int export_render_threads(const ExportSettings &s, std::int64_t frames);
+// Contiguous [from, to) frame ranges, one per worker (round 2).
+std::vector<std::pair<std::int64_t, std::int64_t>> export_ranges(const Project &project, Micros start, Micros end,
+                                                                int fps_num, int fps_den, std::int64_t count,
+                                                                int workers);
 
 // Never throws; failures are in the result.
 ExportResult export_project(const Project &project, const ExportSettings &settings);

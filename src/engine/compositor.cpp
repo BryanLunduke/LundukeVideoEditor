@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <vector>
 
 namespace lve {
@@ -262,6 +263,9 @@ Compositor::Opener Compositor::opener() const {
     op.conform_proxy_for = opt_.conform_proxy_for;
     op.threads = opt_.decoder_threads;
     op.cache_bytes = std::size_t(std::max(0, opt_.frame_cache_mb)) << 20;
+    op.shared = opt_.shared_cache;
+    op.cache_w = cw_;
+    op.cache_h = ch_;
     if (const char *env = std::getenv("LVE_FRAME_CACHE_MB"))
         op.cache_bytes = std::size_t(std::max(0, std::atoi(env))) << 20;
     if (const char *env = std::getenv("LVE_DECODER_THREADS"))
@@ -305,7 +309,12 @@ Compositor::Opened Compositor::open_source(const Clip &clip, double project_fps,
             throw;
         auto v = std::make_unique<VideoSource>(proxy, threads);
         {
-            v->set_frame_cache_bytes(op.cache_bytes);
+            if (op.shared) {
+                v->set_shared_cache(&SharedFrameCache::preview());
+                v->set_cache_preview_size(op.cache_w, op.cache_h);
+            } else {
+                v->set_frame_cache_bytes(op.cache_bytes);
+            }
             v->set_draft(op.draft);
         }
         out.src = std::move(v);
@@ -357,11 +366,15 @@ Compositor::Opened Compositor::open_source(const Clip &clip, double project_fps,
             }
         }
     }
-    if (auto *v = dynamic_cast<VideoSource *>(src.get()))
-        {
+    if (auto *v = dynamic_cast<VideoSource *>(src.get())) {
+        if (op.shared) {
+            v->set_shared_cache(&SharedFrameCache::preview());
+            v->set_cache_preview_size(op.cache_w, op.cache_h);
+        } else {
             v->set_frame_cache_bytes(op.cache_bytes);
-            v->set_draft(op.draft);
         }
+        v->set_draft(op.draft);
+    }
     out.src = std::move(src);
     out.key = plan_key(plan);
     out.has_plan = true;
@@ -381,7 +394,7 @@ void Compositor::preroll(Micros t, Micros ahead) {
     // Each prepared source holds a decoder (frame threads and buffers, tens
     // of MB at 1080p), so never more than a couple ahead of the playhead,
     // however dense the cuts are (review-1 P4, memory follow-up).
-    if (prepared_.size() >= kMaxPrepared)
+    if (prepared_.size() >= max_prepared())
         return;
     const Clip *next = nullptr;
     for (const auto &tr : project_.tracks) {
@@ -1238,6 +1251,46 @@ FramePtr Compositor::render(Micros t) {
 
     auto t0 = Clock::now();
     std::vector<FramePtr> frames(g->inputs.size());
+    std::vector<const AVFrame *> predecoded(g->inputs.size(), nullptr);
+    {
+        struct Job {
+            std::size_t i = 0;
+            FrameSource *src = nullptr;
+            Micros t = 0;
+            bool key = false;
+        };
+        std::vector<Job> jobs;
+        for (std::size_t i = 0; i < g->inputs.size(); ++i) {
+            LayerInput &in = g->inputs[i];
+            if (in.adjust || in.still || in.clip == 0 || in.dip_for)
+                continue;
+            const Clip &c = clip_of(in.clip);
+            if (c.kind != ClipKind::Media)
+                continue;
+            try {
+                jobs.push_back({i, &source(c), c.source_time(t), keyframe_scrub_});
+            } catch (const std::exception &) {
+            }
+        }
+        auto run = [](Job job) -> const AVFrame * {
+            try {
+                VideoSource *vs = job.key ? dynamic_cast<VideoSource *>(job.src) : nullptr;
+                return vs ? vs->key_frame_at(job.t, nullptr, true) : job.src->frame_at(job.t);
+            } catch (const std::exception &) {
+                return nullptr;
+            }
+        };
+        if (jobs.size() >= 2) {
+            std::vector<std::future<const AVFrame *>> futs;
+            futs.reserve(jobs.size());
+            for (const Job &job : jobs)
+                futs.push_back(std::async(std::launch::async, run, job));
+            for (std::size_t k = 0; k < jobs.size(); ++k)
+                predecoded[jobs[k].i] = futs[k].get();
+        } else if (jobs.size() == 1) {
+            predecoded[jobs[0].i] = run(jobs[0]);
+        }
+    }
     for (std::size_t i = 0; i < g->inputs.size(); ++i) {
         LayerInput &in = g->inputs[i];
         if (in.adjust)
@@ -1287,13 +1340,18 @@ FramePtr Compositor::render(Micros t) {
                     f = nullptr;
                 }
             } else {
-                try {
-                    FrameSource &fs = source(c);
-                    VideoSource *vs = keyframe_scrub_ ? dynamic_cast<VideoSource *>(&fs) : nullptr;
-                    // Item 10: while scrubbing, the keyframe at or before the time.
-                    f = vs ? vs->key_frame_at(c.source_time(t)) : fs.frame_at(c.source_time(t));
-                } catch (const std::exception &e) {
-                    std::fprintf(stderr, "lunduke-video-editor: decode %s: %s\n", c.path.c_str(), e.what());
+                if (predecoded[i]) {
+                    f = predecoded[i];
+                } else {
+                    try {
+                        FrameSource &fs = source(c);
+                        VideoSource *vs = keyframe_scrub_ ? dynamic_cast<VideoSource *>(&fs) : nullptr;
+                        // Item 10: while scrubbing, the keyframe at or before the time.
+                        // Round 2: keep the decoder so the exact frame can walk forward.
+                        f = vs ? vs->key_frame_at(c.source_time(t), nullptr, true) : fs.frame_at(c.source_time(t));
+                    } catch (const std::exception &e) {
+                        std::fprintf(stderr, "lunduke-video-editor: decode %s: %s\n", c.path.c_str(), e.what());
+                    }
                 }
             }
             const LayerState st = project_.layer_state(Layer{nullptr, &c, in.outgoing}, t);
@@ -1408,6 +1466,12 @@ FramePtr Compositor::render(Micros t) {
     out->pts = t;
     evict(t);
     return out;
+}
+
+std::size_t Compositor::max_prepared() const {
+    if (const char *env = std::getenv("LVE_PREROLL_PREPARED"))
+        return std::size_t(std::max(1, std::atoi(env)));
+    return std::size_t(SharedFrameCache::preroll_prepared_limit());
 }
 
 void Compositor::update_spans() {

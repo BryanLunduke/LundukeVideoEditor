@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <ctime>
 #include <fstream>
+#include <thread>
 
 using namespace lve;
 
@@ -39,10 +40,19 @@ Editor::Editor() {
     session_id_ = id;
     analyzer.set_notify([this](const std::string &) { analyzed_.emit(); });
     analyzed_.connect(sigc::mem_fun(*this, &Editor::on_analyzed));
+    imported_.connect(sigc::mem_fun(*this, &Editor::on_imported));
+    autosaved_.connect(sigc::mem_fun(*this, &Editor::on_autosaved));
     reset();
 }
 
-Editor::~Editor() { analyzer.set_notify(nullptr); }
+Editor::~Editor() {
+    analyzer.set_notify(nullptr);
+    cancel_imports();
+    for (auto &th : import_threads_)
+        if (th.joinable())
+            th.join();
+    wait_autosave();
+}
 
 void Editor::on_analyzed() { signal_media.emit(); }
 
@@ -88,7 +98,7 @@ void Editor::begin_drag(const std::string &label) {
         end_drag();
     drag_cancelled_ = false;
     dragging_ = true;
-    drag_before_ = project;
+    drag_before_ = History::snapshot_tracks(project);
     drag_label_ = label;
     drag_changed_ = false;
 }
@@ -103,8 +113,8 @@ bool Editor::cancel_drag() {
         // The snapshot still has the revision from before the drag. Give it a
         // new one so the preview and caches redraw, and keep the saved
         // revision in step if the project was saved as it was then.
-        const std::uint64_t was = drag_before_.revision();
-        project = drag_before_;
+        const std::uint64_t was = drag_before_.shell.revision();
+        History::restore_tracks(project, drag_before_);
         project.touch();
         if (saved_revision_ == was)
             saved_revision_ = project.revision();
@@ -149,8 +159,11 @@ void Editor::end_drag() {
         return;
     dragging_ = false;
     const bool changed = drag_changed_;
-    if (changed)
-        history.checkpoint(drag_before_, drag_label_);
+    if (changed) {
+        Project before;
+        History::restore_tracks(before, drag_before_);
+        history.checkpoint(before, drag_label_);
+    }
     drag_changed_ = false;
     // The undo step only exists now, after the last update of the drag:
     // tell the window so Undo is enabled right away.
@@ -396,8 +409,9 @@ bool Editor::save(const std::string &path, std::string *error) {
 }
 
 bool Editor::import(const std::string &path, std::string *error) {
-    if (project.media_item(path)) {
-        return true;  // already in the bin
+    if (const MediaItem *have = project.media_item(path)) {
+        if (!have->pending)
+            return true;  // already in the bin
     }
     MediaItem m;
     if (!probe_media(path, m, error))
@@ -424,9 +438,113 @@ bool Editor::import(const std::string &path, std::string *error) {
     return true;
 }
 
+void Editor::import_async(const std::string &path, const std::function<void(bool, std::string)> &done) {
+    if (const MediaItem *have = project.media_item(path)) {
+        if (!have->pending) {
+            if (done)
+                done(true, {});
+            return;
+        }
+    } else {
+        MediaItem stub;
+        stub.path = path;
+        auto slash = path.rfind('/');
+        stub.name = slash == std::string::npos ? path : path.substr(slash + 1);
+        stub.pending = true;
+        stub.codecs = "Reading…";
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            project.add_media(stub);
+            project.touch();
+        }
+        notify_changed();
+    }
+    const std::uint64_t gen = import_gen_.load();
+    ++import_jobs_;
+    import_threads_.emplace_back([this, path, done, gen] {
+        ImportDone r;
+        r.path = path;
+        r.done = done;
+        r.gen = gen;
+        r.ok = probe_media(path, r.item, &r.error);
+        {
+            std::lock_guard<std::mutex> lock(import_mutex_);
+            import_done_.push_back(std::move(r));
+        }
+        imported_.emit();
+        --import_jobs_;
+    });
+}
+
+void Editor::cancel_imports() {
+    ++import_gen_;
+    // Leave worker probes to finish; their results are ignored.
+}
+
+bool Editor::import_pending() const { return import_jobs_.load() > 0; }
+
+void Editor::on_imported() {
+    std::vector<ImportDone> done;
+    {
+        std::lock_guard<std::mutex> lock(import_mutex_);
+        done.swap(import_done_);
+    }
+    for (auto &r : done) {
+        if (r.gen != import_gen_.load())
+            continue;
+        if (!r.ok) {
+            edit("Import failed", [&](Project &p) {
+                p.media.erase(std::remove_if(p.media.begin(), p.media.end(),
+                                             [&](const MediaItem &m) { return m.path == r.path && m.pending; }),
+                              p.media.end());
+                return true;
+            });
+            if (r.done)
+                r.done(false, r.error);
+            continue;
+        }
+        r.item.pending = false;
+        // Apply the probed item without a second undo step if the placeholder
+        // is already in the bin: replace it in place, then one undoable import.
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (MediaItem *m = nullptr; true) {
+                for (auto &x : project.media)
+                    if (x.path == r.path)
+                        m = &x;
+                if (m && m->pending) {
+                    // First video still sets the project size, as import() does.
+                    const bool first_video = r.item.type == MediaType::Video && r.item.width > 0 && project.duration() == 0;
+                    *m = r.item;
+                    if (first_video) {
+                        bool only = true;
+                        for (const auto &x : project.media)
+                            if (x.path != r.path)
+                                only &= x.type != MediaType::Video || x.pending;
+                        if (only) {
+                            project.width = std::clamp(r.item.width & ~1, 16, 8192);
+                            project.height = std::clamp(r.item.height & ~1, 16, 8192);
+                            if (r.item.fps > 1 && r.item.fps <= 120) {
+                                AVRational rr = av_d2q(r.item.fps, 1001000);
+                                project.fps_num = rr.num;
+                                project.fps_den = rr.den;
+                            }
+                        }
+                    }
+                    project.touch();
+                }
+            }
+        }
+        analyzer.add(r.item);
+        notify_changed();
+        if (r.done)
+            r.done(true, {});
+    }
+}
+
 int Editor::place(const std::string &path, Micros t, int track_hint) {
     const MediaItem *mi = project.media_item(path);
-    if (!mi)
+    if (!mi || mi->pending)
         return 0;
     const MediaItem m = *mi;
     int result = 0;
@@ -509,25 +627,59 @@ int Editor::place(const std::string &path, Micros t, int track_hint) {
 std::string Editor::autosave_file() const { return cache_dir("autosave") + "/" + session_id_ + ".lve"; }
 
 bool Editor::autosave() {
-    if (!dirty() || project.revision() == autosaved_revision_)
+    if (!dirty() || project.revision() == autosaved_revision_ || autosave_busy_)
         return false;
     Project copy;
     {
         std::lock_guard<std::mutex> lock(mutex);
         copy = project;
     }
-    std::string err;
     const std::string file = autosave_file();
-    if (!save_project(copy, file, &err)) {
-        std::fprintf(stderr, "lunduke-video-editor: autosave: %s\n", err.c_str());
-        return false;
+    const std::string path = path_;
+    wait_autosave();
+    autosave_busy_ = true;
+    autosave_thread_ = std::thread([this, copy, file, path] {
+        std::string err;
+        const bool ok = save_project(copy, file, &err);
+        if (ok) {
+            std::ofstream info(file + ".info");
+            info << "pid " << getpid() << "\n" << "project " << path << "\n";
+        }
+        {
+            std::lock_guard<std::mutex> lock(autosave_mutex_);
+            autosave_ok_ = ok;
+            autosave_error_ = err;
+            autosave_wrote_ = copy.revision();
+        }
+        autosaved_.emit();
+    });
+    return true;
+}
+
+void Editor::wait_autosave() {
+    if (autosave_thread_.joinable())
+        autosave_thread_.join();
+    autosave_busy_ = false;
+}
+
+void Editor::on_autosaved() {
+    wait_autosave();
+    bool ok;
+    std::string err;
+    std::uint64_t rev;
+    {
+        std::lock_guard<std::mutex> lock(autosave_mutex_);
+        ok = autosave_ok_;
+        err = autosave_error_;
+        rev = autosave_wrote_;
     }
-    std::ofstream info(file + ".info");
-    info << "pid " << getpid() << "\n" << "project " << path_ << "\n";
-    autosaved_revision_ = copy.revision();
+    if (!ok) {
+        std::fprintf(stderr, "lunduke-video-editor: autosave: %s\n", err.c_str());
+        return;
+    }
+    autosaved_revision_ = rev;
     autosave_time_ = now_label();
     signal_file.emit();
-    return true;
 }
 
 void Editor::remove_autosave() {

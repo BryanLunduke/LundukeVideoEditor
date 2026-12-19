@@ -398,6 +398,10 @@ void PreviewEngine::run() {
             co.out_format = AV_PIX_FMT_RGBA;
             co.fast_scaling = true;
             co.draft_decode = scale < 0.99;  // item 12: Half and Quarter
+            co.shared_cache = true;
+            co.frame_cache_mb = 0;
+            SharedFrameCache::preview().set_preview_size(int(std::lround(snapshot_.width * scale)),
+                                                         int(std::lround(snapshot_.height * scale)));
             // Proxies at any quality when switched on (PF1); export never
             // uses them.
             if (use_proxies_) {
@@ -508,15 +512,11 @@ void PreviewEngine::run() {
             if (compare && !playing_ && out.frame) {
                 FramePtr b = before_->render(t);
                 if (b && b->width == out.frame->width && b->height == out.frame->height) {
-                    // Left half: before the effects.
-                    av_frame_make_writable(out.frame.get());
-                    const int half = std::clamp(int(out.frame->width * split), 0, out.frame->width);
-                    for (int y = 0; y < out.frame->height; ++y) {
-                        std::uint8_t *dst = out.frame->data[0] + std::ptrdiff_t(y) * out.frame->linesize[0];
-                        const std::uint8_t *src = b->data[0] + std::ptrdiff_t(y) * b->linesize[0];
-                        std::memcpy(dst, src, std::size_t(half) * 4);
-                        // The divider line is drawn by the panel.
-                    }
+                    // Round 2: hand both pictures to the preview widget; the
+                    // split is drawn in the GL shader (CPU fallback in the panel).
+                    out.before = std::move(b);
+                    out.compare = true;
+                    out.compare_split = split;
                 }
             }
         } catch (const std::exception &e) {

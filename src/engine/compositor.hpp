@@ -48,7 +48,10 @@ struct CompositorOptions {
     int decoder_threads = 0;  // 0 = FFmpeg picks
     // Perf round 1 (item 8): recent decoded frames kept per video source,
     // for stepping and scrubbing backwards. 0 for export (it only goes forward).
+    // Round 2: preview uses a shared global budget (see SharedFrameCache);
+    // this value is the per-source fallback when shared_cache is false.
     int frame_cache_mb = 48;
+    bool shared_cache = false;
     // Decoders for clips more than this far from the frame being rendered
     // are closed, and their memory returned. Reopening costs a seek.
     Micros keep_window = 3 * kSecond;
@@ -217,6 +220,8 @@ private:
         int threads = 0;
         std::size_t cache_bytes = 0;
         bool draft = false;
+        bool shared = false;
+        int cache_w = 0, cache_h = 0;
     };
     struct Opened {
         std::unique_ptr<FrameSource> src;
@@ -244,7 +249,7 @@ private:
     std::thread prep_thread_;
     std::unique_ptr<PrepJob> prep_job_;
     std::map<int, Prepared> prepared_;
-    static constexpr std::size_t kMaxPrepared = 4;
+    std::size_t max_prepared() const;
     bool prep_quit_ = false;
     std::map<int, std::pair<std::string, FramePtr>> stills_;  // clip -> (content key, frame)
     std::map<std::string, std::pair<int, int>> image_sizes_;

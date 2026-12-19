@@ -324,6 +324,7 @@ struct MediaItem {
     bool has_video = false;
     double fps = 0;
     std::string codecs;  // "H.264 + AAC"
+    bool pending = false;  // probe still running (not saved)
 };
 
 class Project {

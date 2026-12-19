@@ -42,6 +42,7 @@ engine_lib = static_library(
     'src/engine/project_io.cpp',
     'src/engine/analyzer.cpp',
     'src/engine/media.cpp',
+    'src/engine/frame_cache.cpp',
     'src/engine/overlay_render.cpp',
     'src/engine/captions.cpp',
     'src/engine/compositor.cpp',
@@ -499,6 +500,24 @@ test_hw_encode = executable(
   install: false,
 )
 test('hw_encode', test_hw_encode, timeout: 300)
+
+# Perf round 2: cache, refine, ranges, fallbacks, undo sharing.
+test_perf_round2 = executable(
+  'test_perf_round2',
+  files('tests/test_perf_round2.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('perf_round2', test_perf_round2, timeout: 180)
+
+# Perf round 2: off-thread autosave and import probing.
+test_offthread = executable(
+  'test_offthread',
+  files('tests/test_offthread.cpp', 'src/editor.cpp'),
+  dependencies: [gtkmm_dep, engine_dep],
+  install: false,
+)
+test('offthread', test_offthread, timeout: 60)
 
 # FW7: roll, slip and slide.
 test_trim_edits = executable(

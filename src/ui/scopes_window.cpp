@@ -141,7 +141,13 @@ bool ScopesWindow::tick() {
     if (dirty_)
         rerender();
     if (loudness_source) {
-        loud_ = loudness_source();
+        const Loudness next = loudness_source();
+        const bool changed = next.valid != loud_.valid || next.momentary != loud_.momentary ||
+                             next.short_term != loud_.short_term || next.integrated != loud_.integrated ||
+                             next.range != loud_.range || next.true_peak != loud_.true_peak;
+        if (!changed)
+            return true;
+        loud_ = next;
         meter_.queue_draw();
         char buf[200];
         if (loud_.valid)

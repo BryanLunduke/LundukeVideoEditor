@@ -191,6 +191,8 @@ std::string project_to_xml(const Project &p, const std::string &base) {
                                 : std::string()) +
          ">\n";
     for (const auto &m : p.media) {
+        if (m.pending)
+            continue;
         x += "  <media" + attr("path", m.path) + attr("rel", relative_path(m.path, base)) + attr("name", m.name) +
              attr("type", std::string(media_type_name(m.type))) + attr_i("duration", m.duration) +
              attr_i("width", m.width) + attr_i("height", m.height) + attr_i("audio", m.has_audio) +

@@ -27,6 +27,9 @@ namespace lve {
 
 struct PreviewFrame {
     FramePtr frame;  // RGBA
+    FramePtr before;  // Before/After: the picture without clip effects
+    double compare_split = 0.5;
+    bool compare = false;
     Micros time = 0;
     std::uint64_t seek_id = 0;  // non-zero: the answer to that seek
     std::chrono::steady_clock::time_point seek_requested{};

@@ -7,9 +7,12 @@
 
 #include "av.hpp"
 #include "colour.hpp"
+#include "frame_cache.hpp"
 #include "timeline.hpp"
 
 #include <deque>
+#include <list>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -43,12 +46,18 @@ public:
     const AVFrame *frame_at(Micros t) override;
     // Perf round 1 (item 1): the keyframe at or before t, decoded alone
     // (thumbnails). Its source time goes to *pts. Valid until the next call.
-    const AVFrame *key_frame_at(Micros t, Micros *pts = nullptr);
+    // Perf round 2: keep_decoder leaves the decoder on that keyframe so a
+    // following frame_at() can refine forward without seeking again.
+    const AVFrame *key_frame_at(Micros t, Micros *pts = nullptr, bool keep_decoder = false);
 
     // Upright size (width and height swap for a 90 or 270 degree turn).
     int width() const override { return quarter_turn() ? dec_->height : dec_->width; }
     int height() const override { return quarter_turn() ? dec_->width : dec_->height; }
-    AVPixelFormat pix_fmt() const override { return dec_->pix_fmt; }
+    AVPixelFormat pix_fmt() const override {
+        if (sw_pix_fmt_ != AV_PIX_FMT_NONE)
+            return sw_pix_fmt_;
+        return dec_->pix_fmt;
+    }
     AVRational sar() const override;
     ColourTags colour() const override;
     // Field order as stored: AV_FIELD_PROGRESSIVE, _TT, _BB, ... or UNKNOWN.
@@ -66,6 +75,11 @@ public:
     // and scrubbing backwards is served from memory instead of a seek and a
     // decode from the keyframe. 0 (the default) keeps none (export, proxies).
     void set_frame_cache_bytes(std::size_t bytes);
+    // Perf round 2: share one preview budget across sources; frames may be
+    // stored at preview resolution.
+    void set_shared_cache(SharedFrameCache *cache);
+    void set_cache_preview_size(int w, int h);
+    bool hardware_decode() const { return hw_pix_fmt_ != AV_PIX_FMT_NONE; }
     // Perf round 1 (item 12): draft decoding (skips the deblocking filter
     // and takes the decoder's fast paths): softer, blockier pictures for a
     // small preview, decoded faster.
@@ -85,6 +99,10 @@ private:
     const AVFrame *cached_at(Micros t) const;
     const AVFrame *upright(const AVFrame *f);
     bool quarter_turn() const { return rotation_ == 90 || rotation_ == 270; }
+    bool open_hardware();
+    bool download_hw(AVFrame *hw, AVFrame *sw);
+    static AVPixelFormat hw_get_format(AVCodecContext *ctx, const AVPixelFormat *fmts);
+    FramePtr rotate_direct(const AVFrame *f);
 
     int rotation_ = 0;
     AVFilterGraph *rot_graph_ = nullptr;
@@ -106,15 +124,24 @@ private:
     Micros next_pts_ = INT64_MIN;
     int seeks_ = 0;
     int decoded_ = 0;
-    // Item 8: recently decoded frames, oldest first, each the frame after
-    // the one before it (cleared on a seek).
+    // Item 8 / round 2: frames keyed by timestamp, kept across small seeks.
     struct Cached {
-        Micros pts;
+        Micros pts = 0;
+        Micros next_pts = INT64_MIN;
         FramePtr frame;
+        std::uint64_t tick = 0;
     };
-    std::deque<Cached> cache_;
+    std::map<Micros, Cached> cache_;
     std::size_t cache_bytes_ = 0, cache_budget_ = 0;
+    std::uint64_t cache_tick_ = 0;
     int cache_hits_ = 0;
+    SharedFrameCache *shared_ = nullptr;
+    int cache_pw_ = 0, cache_ph_ = 0;
+    SwsContext *cache_sws_ = nullptr;
+    AVBufferRef *hw_device_ = nullptr;
+    AVPixelFormat hw_pix_fmt_ = AV_PIX_FMT_NONE;
+    AVPixelFormat sw_pix_fmt_ = AV_PIX_FMT_NONE;
+    FramePtr hw_sw_;
     // Item 9: after a forward seek, packets shown before this time are
     // decoded with skip_frame = AVDISCARD_NONREF (nothing needs them).
     Micros skip_until_ = INT64_MIN;
@@ -155,9 +182,13 @@ private:
     AVFrame *frame_ = nullptr;
     int stream_ = -1;
     bool eof_ = false;
-    // Decoded samples [fifo_start_, fifo_start_ + fifo_.size()/2).
+    // Decoded samples [fifo_start_, fifo_start_ + (fifo_.size()-fifo_off_)/2).
+    // Round 2: a read offset instead of erasing the front of the vector.
     std::vector<float> fifo_;
+    std::size_t fifo_off_ = 0;
     std::int64_t fifo_start_ = 0;
+    std::size_t fifo_avail() const { return fifo_.size() > fifo_off_ ? fifo_.size() - fifo_off_ : 0; }
+    void fifo_compact();
     bool positioned_ = false;
     int seeks_ = 0;
 };
