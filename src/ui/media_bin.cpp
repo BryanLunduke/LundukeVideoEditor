@@ -258,7 +258,7 @@ void MediaBin::set_compact(bool on) {
                 b->set_label(on ? "Trans." : "Transitions");
         }
     }
-    set_size_request(on ? 120 : 180, -1);
+    set_size_request(on ? 120 : 140, -1);
     auto hide_lab = [on](Gtk::Widget *w) {
         auto *btn = dynamic_cast<Gtk::Button *>(w);
         if (!btn)
@@ -282,7 +282,7 @@ void MediaBin::set_compact(bool on) {
     if (empty_hint_)
         empty_hint_->set_visible(!on);
     stack_.set_size_request(-1, on ? 80 : -1);
-    set_size_request(on ? 120 : 180, on ? 160 : -1);
+    set_size_request(on ? 120 : 140, on ? 120 : -1);
 }
 
 void MediaBin::make_draggable(Gtk::Widget &w, const std::string &payload) {

@@ -16,6 +16,7 @@ extern "C" {
 #include <glib/gstdio.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 
@@ -499,12 +500,27 @@ void Writer::write_subtitles() {
         const Micros start = c.start;  // already shifted by the exporter
         const Micros end = std::max(c.end, start + 1);
         std::string ass = "0,0,Default,,0,0,0,,";
-        for (char ch : c.text) {
+        for (std::size_t i = 0; i < c.text.size(); ++i) {
+            const char ch = c.text[i];
             if (ch == '\n') {
                 ass += "\\N";
-            } else if (ch == '\\' || ch == '{' || ch == '}') {
+            } else if (ch == '{') {
+                ass += "\\{";
+            } else if (ch == '}') {
+                ass += "\\}";
+            } else if (ch == '\\') {
+                // ASS cannot escape a backslash with another backslash:
+                // ff_ass_split_override_codes still sees the second '\' of
+                // "\\N" as the start of a hard line break. A word-joiner
+                // (U+2060) after the backslash breaks \N / \n / \h without
+                // changing the visible text (same trick as FFmpeg's ass.c).
                 ass += '\\';
-                ass += ch;
+                const unsigned char n1 = i + 1 < c.text.size() ? static_cast<unsigned char>(c.text[i + 1]) : 0;
+                const unsigned char n2 = i + 2 < c.text.size() ? static_cast<unsigned char>(c.text[i + 2]) : 0;
+                const unsigned char n3 = i + 3 < c.text.size() ? static_cast<unsigned char>(c.text[i + 3]) : 0;
+                const bool already = n1 == 0xe2 && n2 == 0x81 && n3 == 0xa0;
+                if (!already)
+                    ass += "\xe2\x81\xa0";
             } else {
                 ass += ch;
             }

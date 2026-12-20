@@ -8,12 +8,45 @@
 #include <set>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <vector>
 
 namespace lve {
 
 namespace {
 std::atomic<int> g_opened{0}, g_audio_opened{0};
+thread_local std::vector<int> g_nest_stack;
+constexpr int kMaxNest = 16;
+
+struct NestScope {
+    bool held = false;
+    explicit NestScope(int sequence) { held = nested_enter(sequence); }
+    ~NestScope() {
+        if (held)
+            nested_leave();
+    }
+    NestScope(const NestScope &) = delete;
+    NestScope &operator=(const NestScope &) = delete;
+};
+}
+
+bool nested_can_enter(int sequence) {
+    if (int(g_nest_stack.size()) >= kMaxNest)
+        return false;
+    return std::find(g_nest_stack.begin(), g_nest_stack.end(), sequence) == g_nest_stack.end();
+}
+
+bool nested_enter(int sequence) {
+    if (!nested_can_enter(sequence))
+        return false;
+    g_nest_stack.push_back(sequence);
+    return true;
+}
+
+void nested_leave() {
+    if (!g_nest_stack.empty())
+        g_nest_stack.pop_back();
 }
 
 int NestedSource::opened() { return g_opened.load(); }
@@ -59,18 +92,35 @@ const std::string &NestedSignatures::get(const Project &p, int sequence) {
 }
 
 NestedSource::NestedSource(const Project &parent, int sequence, const CompositorOptions &po)
-    : view_(parent.with_sequence_open(sequence)) {
+    : view_(parent.with_sequence_open(sequence)), seq_(sequence) {
     if (view_.sequence_id != sequence)
         throw AvError("no such sequence");
+    fmt_ = po.depth > 8 ? AV_PIX_FMT_YUV420P10LE : AV_PIX_FMT_YUV420P;
+    w_ = std::max(2, int(std::lround(parent.width * po.scale)) & ~1);
+    h_ = std::max(2, int(std::lround(parent.height * po.scale)) & ~1);
+    if (!nested_can_enter(sequence)) {
+        blocked_ = true;
+        return;
+    }
     CompositorOptions o = po;
     o.output_lut.clear();  // the outer picture gets it, once
-    fmt_ = po.depth > 8 ? AV_PIX_FMT_YUV420P10LE : AV_PIX_FMT_YUV420P;
     o.out_format = fmt_;
     comp_ = std::make_unique<Compositor>(view_, o);
     ++g_opened;
 }
 
 const AVFrame *NestedSource::frame_at(Micros t) {
+    if (blocked_ || !comp_) {
+        if (!black_)
+            black_ = solid_frame(w_, h_, fmt_, 0x000000);
+        return black_.get();
+    }
+    NestScope scope(seq_);
+    if (!scope.held) {
+        if (!black_)
+            black_ = solid_frame(w_, h_, fmt_, 0x000000);
+        return black_.get();
+    }
     cur_ = comp_->render(std::max<Micros>(0, t));
     return cur_.get();
 }
@@ -84,14 +134,27 @@ ColourTags NestedSource::colour() const {
     return c;
 }
 
-NestedAudio::NestedAudio(const Project &parent, int sequence) : view_(parent.with_sequence_open(sequence)) {
+NestedAudio::NestedAudio(const Project &parent, int sequence) : view_(parent.with_sequence_open(sequence)), seq_(sequence) {
     if (view_.sequence_id != sequence)
         throw AvError("no such sequence");
+    if (!nested_can_enter(sequence)) {
+        blocked_ = true;
+        return;
+    }
     mix_ = std::make_unique<AudioMixer>(view_, AV_SAMPLE_FMT_FLT, 1024);
     ++g_audio_opened;
 }
 
 void NestedAudio::read_samples(std::int64_t sample, int n, float *out) {
+    if (blocked_ || !mix_) {
+        std::memset(out, 0, std::size_t(n) * 2 * sizeof(float));
+        return;
+    }
+    NestScope scope(seq_);
+    if (!scope.held) {
+        std::memset(out, 0, std::size_t(n) * 2 * sizeof(float));
+        return;
+    }
     const std::int64_t have = std::int64_t(buf_.size() / 2);
     if (buf_start_ < 0 || sample < buf_start_ || sample > buf_start_ + have + AudioSource::kRate) {
         mix_->seek(sample * kSecond / AudioSource::kRate);

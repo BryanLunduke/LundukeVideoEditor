@@ -61,7 +61,7 @@ const std::uint32_t kSwatches[] = {0xff39ff14, 0xff2fb344, 0xffffffff, 0xfff5d76
 Inspector::Inspector(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8), editor_(editor) {
     thumb_dispatch_.connect(sigc::mem_fun(*this, &Inspector::thumbs_ready));
     get_style_context()->add_class("lve-inspector");
-    set_size_request(180, -1);
+    set_size_request(140, -1);
     tabs_.add_item("clip", "Clip", "Size, position, sound and how the clip starts");
     text_tab_ = tabs_.add_item("text", "Text", "The title's words, look and animation");
     tabs_.add_item("effects", "Effects", "Colour, blur and sound effects for this clip");
@@ -129,7 +129,7 @@ Inspector::Inspector(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8), e
 }
 
 void Inspector::set_compact(bool on) {
-    set_size_request(on ? 140 : 240, -1);
+    set_size_request(on ? 140 : 180, -1);
     tabs_.set_margin_start(on ? 4 : 10);
     tabs_.set_margin_end(on ? 4 : 10);
 }

@@ -113,8 +113,14 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     build_timeline_bar();
 
     root_.pack_start(menubar_, Gtk::PACK_SHRINK);
-    root_.pack_start(toolbar_, Gtk::PACK_SHRINK);
+    toolbar_scroll_.set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_NEVER);
+    toolbar_scroll_.set_min_content_width(160);
+    toolbar_scroll_.set_min_content_height(34);
+    toolbar_scroll_.set_propagate_natural_height(true);
+    toolbar_scroll_.add(toolbar_);
+    root_.pack_start(toolbar_scroll_, Gtk::PACK_SHRINK);
     bin_->set_size_request(120, -1);
+    bin_->set_compact(true);
     // FW6: the source monitor sits left of the timeline's viewer, hidden
     // until a file is opened in it.
     source_ = std::make_unique<SourceMonitor>();
@@ -146,12 +152,25 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     monitors_.pack1(*source_, false, false);
     monitors_.pack2(*preview_, true, false);
     top_right_.pack1(monitors_, true, false);
-    top_right_.pack2(*inspector_, false, false);
-    top_left_.pack1(*bin_, false, false);
+    inspector_scroll_.set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
+    inspector_scroll_.set_min_content_width(120);
+    inspector_scroll_.set_propagate_natural_width(false);
+    inspector_scroll_.add(*inspector_);
+    top_right_.pack2(inspector_scroll_, false, false);
+    bin_scroll_.set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
+    bin_scroll_.set_min_content_width(120);
+    bin_scroll_.set_propagate_natural_width(false);
+    bin_scroll_.add(*bin_);
+    top_left_.pack1(bin_scroll_, false, false);
     top_left_.pack2(top_right_, true, false);
-    timeline_box_.pack_start(timeline_bar_, Gtk::PACK_SHRINK);
+    timeline_bar_scroll_.set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_NEVER);
+    timeline_bar_scroll_.set_min_content_width(160);
+    timeline_bar_scroll_.set_min_content_height(34);
+    timeline_bar_scroll_.set_propagate_natural_height(true);
+    timeline_bar_scroll_.add(timeline_bar_);
+    timeline_box_.pack_start(timeline_bar_scroll_, Gtk::PACK_SHRINK);
     timeline_box_.pack_start(*timeline_, Gtk::PACK_EXPAND_WIDGET);
-    timeline_box_.set_size_request(-1, 220);
+    timeline_box_.set_size_request(-1, 160);
     for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{bin_.get(), preview_.get(), inspector_.get(), &timeline_box_})
         w->get_style_context()->add_class("lve-panel");
     vertical_.pack1(top_left_, true, false);
@@ -298,6 +317,9 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     show_all_children();
     hide_overlays();
     apply_interface_mode();
+    // Preferred minimum size is measured before the first allocation, so
+    // start from the compact metrics that fit an 800×600 window.
+    apply_compact_layout(800);
     if (!app_settings::get_bool("tour-seen", false) && opt_.bench_out.empty() && opt_.open.empty())
         Glib::signal_timeout().connect_once([this] { show_tour(0); }, 600);
     update_title();
@@ -309,7 +331,13 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
         if (!panes_set_ && a.get_width() >= 600) {
             panes_set_ = true;
             restore_layout();
+        } else if (panes_set_) {
+            if (last_layout_width_ < 1400 && a.get_width() >= 1400)
+                restore_layout();
+            else
+                clamp_panes();
         }
+        last_layout_width_ = a.get_width();
         // Short windows: keep Titles + Video 1 + Audio 1 on screen.
         status_.set_visible(a.get_height() >= 620);
         if (panes_set_ && a.get_height() < 700 && timeline_) {
@@ -329,7 +357,7 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     });
     for (Gtk::Paned *pn : {&top_left_, &top_right_, &vertical_}) {
         pn->property_position().signal_changed().connect([this] {
-            if (!panes_set_ || focus_mode_)
+            if (!panes_set_ || focus_mode_ || get_allocated_width() < 1400)
                 return;
             layout_timer_.disconnect();
             layout_timer_ = Glib::signal_timeout().connect([this] {
@@ -892,7 +920,8 @@ void MainWindow::build_toolbar() {
     // Centre: project name and the save state.
     project_label_.get_style_context()->add_class("lve-project-name");
     project_label_.set_ellipsize(Pango::ELLIPSIZE_MIDDLE);
-    project_label_.set_max_width_chars(40);
+    project_label_.set_max_width_chars(18);
+    project_label_.set_width_chars(8);
     saved_chip_.get_style_context()->add_class("chip");
     saved_chip_.set_valign(Gtk::ALIGN_CENTER);
     title_box_.pack_start(project_label_, Gtk::PACK_SHRINK);
@@ -3725,8 +3754,8 @@ void MainWindow::build_overlays() {
                                     "Double-click a divider to reset it. Trim tool: drag a cut to roll it, drag a clip to slip "
                                     "it, Shift+drag to slide it. Drag a keyframe diamond to retime it; right-click a gap to close it.");
     shint->set_line_wrap(true);
-    shint->set_max_width_chars(110);
-    shint->set_width_chars(60);
+    shint->set_max_width_chars(72);
+    shint->set_width_chars(40);
     shint->set_xalign(0);
     sbody->pack_start(*shint, Gtk::PACK_SHRINK);
     shortcuts_.pack_start(*ssc, Gtk::PACK_EXPAND_WIDGET);
@@ -4053,13 +4082,15 @@ void MainWindow::apply_compact_layout(int width) {
         inspector_->set_compact(compact);
     if (timeline_)
         timeline_->set_compact(compact);
-    timeline_box_.set_size_request(-1, compact ? 298 : 220);
+    timeline_box_.set_size_request(-1, compact ? 160 : 220);
 }
 
 void MainWindow::set_focus_mode(bool on) {
     if (fullscreen_)
         return;
     focus_mode_ = on;
+    bin_scroll_.set_visible(!on);
+    inspector_scroll_.set_visible(!on);
     bin_->set_visible(!on);
     inspector_->set_visible(!on);
     if (on)
@@ -4069,10 +4100,28 @@ void MainWindow::set_focus_mode(bool on) {
     hint(on ? "Focus mode: just the preview and the timeline. Ctrl+Shift+F brings the panels back." : "");
 }
 
+void MainWindow::clamp_panes() {
+    const int w = std::max(1, get_allocated_width());
+    const int bin = std::clamp(top_left_.get_position(), 80, std::max(80, w - 220));
+    if (bin != top_left_.get_position())
+        top_left_.set_position(bin);
+    const int right_w = std::max(1, top_right_.get_allocated_width());
+    const int preview = std::clamp(top_right_.get_position(), 120, std::max(120, right_w - 220));
+    if (preview != top_right_.get_position())
+        top_right_.set_position(preview);
+    const int vh = std::max(1, vertical_.get_allocated_height());
+    const int top = std::clamp(vertical_.get_position(), 80, std::max(80, vh - 120));
+    if (top != vertical_.get_position())
+        vertical_.set_position(top);
+}
+
 void MainWindow::restore_layout() {
     const int w = get_allocated_width(), h = get_allocated_height();
-    top_left_.set_position(app_settings::get_int("bin-width", 250));
-    top_right_.set_position(std::max(300, app_settings::get_int("preview-width", w - 250 - 380)));
+    const int bin = std::clamp(app_settings::get_int("bin-width", 250), 80, std::max(80, w - 220));
+    top_left_.set_position(bin);
+    const int preview_fallback = std::max(120, w - bin - 280);
+    top_right_.set_position(std::clamp(app_settings::get_int("preview-width", preview_fallback), 120,
+                                       std::max(120, w - bin - 220)));
     const int saved_top = app_settings::get_int("top-height", -1);
     vertical_.set_position(std::clamp(saved_top >= 0 ? saved_top : (h < 700 ? default_top_height(std::max(h, 1)) : int(h * 0.52)),
                                      120, std::max(120, h - 160)));

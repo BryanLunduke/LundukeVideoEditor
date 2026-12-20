@@ -719,24 +719,42 @@ bool project_from_xml(const std::string &xml, const std::string &base_dir, Proje
             *error = "not a Lunduke Video Editor project";
         return false;
     }
-    for (auto &t : p.tracks) {
-        t.clips.shrink_to_fit();
-        for (auto &c : t.clips)
-            c.effects.shrink_to_fit();
+    auto tidy_tracks = [](std::vector<Track> &tracks) {
+        for (auto &t : tracks) {
+            std::stable_sort(t.clips.begin(), t.clips.end(),
+                             [](const Clip &a, const Clip &b) { return a.start < b.start; });
+            t.clips.shrink_to_fit();
+            for (auto &c : t.clips)
+                c.effects.shrink_to_fit();
+        }
+    };
+    auto drop_broken_links = [](std::vector<Track> &tracks) {
+        auto find = [&](int id) -> const Clip * {
+            for (const Track &t : tracks)
+                for (const Clip &c : t.clips)
+                    if (c.id == id)
+                        return &c;
+            return nullptr;
+        };
+        for (auto &t : tracks)
+            for (auto &c : t.clips)
+                if (c.link) {
+                    const Clip *q = find(c.link);
+                    if (!q || q->link != c.id)
+                        c.link = 0;
+                }
+    };
+    tidy_tracks(p.tracks);
+    drop_broken_links(p.tracks);
+    for (Sequence &s : p.sequences) {
+        tidy_tracks(s.tracks);
+        drop_broken_links(s.tracks);
     }
     p.set_next_id(st.max_id + 1);
     // One volume control: older projects could also have a Volume (dB)
     // effect, which multiplied the clip volume. Fold it into the clip's
     // volume (up to 400 %, +12 dB) and drop the effect.
     fold_volume_effects(p);
-    // Drop links to clips that are not there (hand-edited files).
-    for (auto &t : p.tracks)
-        for (auto &c : t.clips)
-            if (c.link) {
-                const Clip *q = p.clip(c.link);
-                if (!q || q->link != c.id)
-                    c.link = 0;
-            }
     const std::string problem = p.validate();
     if (!problem.empty()) {
         if (error)

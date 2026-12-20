@@ -62,6 +62,8 @@ private:
     void apply_interface_mode();
     void apply_compact_layout(int width);
     void restore_layout();
+    void clamp_panes();
+    int last_layout_width_ = 0;
     int default_top_height(int pane_height);
     void save_layout();
     void reset_divider(Gtk::Paned &p);
@@ -171,6 +173,7 @@ private:
     Gtk::Box root_{Gtk::ORIENTATION_VERTICAL};
     Gtk::MenuBar menubar_;
     Gtk::Box toolbar_{Gtk::ORIENTATION_HORIZONTAL, 4};
+    Gtk::ScrolledWindow toolbar_scroll_;
     Gtk::Label project_label_;
     Gtk::Label saved_chip_;
     Gtk::Box title_box_{Gtk::ORIENTATION_HORIZONTAL, 8};
@@ -216,9 +219,12 @@ private:
     std::unique_ptr<MediaBin> bin_;
     std::unique_ptr<PreviewPanel> preview_;
     std::unique_ptr<Inspector> inspector_;
+    Gtk::ScrolledWindow inspector_scroll_;
+    Gtk::ScrolledWindow bin_scroll_;
     std::unique_ptr<TimelineView> timeline_;
     Gtk::Box timeline_box_{Gtk::ORIENTATION_VERTICAL};
     Gtk::Box timeline_bar_{Gtk::ORIENTATION_HORIZONTAL, 2};
+    Gtk::ScrolledWindow timeline_bar_scroll_;
     Gtk::ToggleButton *tool_trim_ = nullptr;
     Gtk::Popover trim_pop_;
     Gtk::Entry trim_entry_;

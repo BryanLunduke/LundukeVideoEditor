@@ -35,7 +35,7 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
     engine_->set_notify([this] { frame_ready_.emit(); });
     frame_ready_.connect(sigc::mem_fun(*this, &PreviewPanel::on_frame));
     area_.on_drawn = [this] { on_drawn(); };
-    area_.set_size_request(240, 120);
+    area_.set_size_request(160, 72);
 
     handles_.add_events(Gdk::BUTTON_PRESS_MASK | Gdk::BUTTON_RELEASE_MASK | Gdk::POINTER_MOTION_MASK);
     handles_.signal_draw().connect(sigc::mem_fun(*this, &PreviewPanel::on_overlay_draw));
@@ -75,9 +75,9 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
     ss->get_style_context()->add_class("dim");
     ss->set_line_wrap(true);
     ss->set_justify(Gtk::JUSTIFY_CENTER);
-    ss->set_max_width_chars(50);
+    ss->set_max_width_chars(28);
     start_screen_.pack_start(*ss, Gtk::PACK_SHRINK);
-    auto *sb = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 10));
+    auto *sb = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8));
     start_buttons_ = sb;
     sb->set_halign(Gtk::ALIGN_CENTER);
     sb->set_margin_top(6);
@@ -209,7 +209,13 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
     vol_icon_ = vol_icon;
     vol_icon->set_color(0.85, 0.88, 0.91);
     bar_.pack_end(*vol_icon, Gtk::PACK_SHRINK);
-    pack_start(bar_, Gtk::PACK_SHRINK);
+    auto *bar_scroll = Gtk::manage(new Gtk::ScrolledWindow());
+    bar_scroll->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_NEVER);
+    bar_scroll->set_min_content_width(160);
+    bar_scroll->set_min_content_height(34);
+    bar_scroll->set_propagate_natural_height(true);
+    bar_scroll->add(bar_);
+    pack_start(*bar_scroll, Gtk::PACK_SHRINK);
 
     engine_->set_quality(0.5);
     editor_.signal_changed.connect([this] {
@@ -398,10 +404,10 @@ void PreviewPanel::set_compact(bool on) {
     overlay_.set_margin_start(on ? 4 : 14);
     overlay_.set_margin_top(on ? 2 : 12);
     overlay_.set_margin_bottom(on ? 2 : 12);
-    area_.set_size_request(on ? 160 : 240, on ? 72 : 120);
+    area_.set_size_request(on ? 160 : 200, on ? 72 : 120);
     set_size_request(-1, on ? 140 : -1);
     if (start_buttons_)
-        start_buttons_->set_orientation(on ? Gtk::ORIENTATION_VERTICAL : Gtk::ORIENTATION_HORIZONTAL);
+        start_buttons_->set_orientation(Gtk::ORIENTATION_VERTICAL);
     if (start_sample_)
         start_sample_->set_visible(!on);
 }

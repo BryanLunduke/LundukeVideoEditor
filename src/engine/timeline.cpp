@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <atomic>
+#include <map>
 #include <set>
 
 namespace lve {
@@ -1634,45 +1635,108 @@ bool Project::audible(const Track &track) const {
 
 std::string Project::validate() const {
     std::set<int> ids;
+    std::set<int> seq_ids;
     char buf[160];
-    for (const auto &t : tracks) {
-        if (!ids.insert(t.id).second)
-            return "duplicate track id " + std::to_string(t.id);
-        for (std::size_t i = 0; i < t.clips.size(); ++i) {
-            const Clip &c = t.clips[i];
-            if (!ids.insert(c.id).second)
-                return "duplicate clip id " + std::to_string(c.id);
-            // Bound the times before any arithmetic on them: a huge start
-            // overflowed Clip::end() (review-1 B7). 100 hours is far past any
-            // real edit.
-            constexpr Micros kMaxTime = Micros(100) * 3600 * kSecond;
-            if (c.start < 0 || c.start > kMaxTime || c.in < -kMaxTime || c.in > kMaxTime || c.out < -kMaxTime ||
-                c.out > kMaxTime || c.hold < 0 || c.hold > kMaxTime || !std::isfinite(c.speed) || c.speed <= 0) {
-                std::snprintf(buf, sizeof buf, "clip %d has a bad range", c.id);
-                return buf;
+    if (!seq_ids.insert(sequence_id).second)
+        return "duplicate sequence id " + std::to_string(sequence_id);
+    for (const Sequence &s : sequences)
+        if (!seq_ids.insert(s.id).second)
+            return "duplicate sequence id " + std::to_string(s.id);
+
+    auto clip_in = [](const std::vector<Track> &tr, int clip_id) -> const Clip * {
+        for (const Track &t : tr)
+            for (const Clip &c : t.clips)
+                if (c.id == clip_id)
+                    return &c;
+        return nullptr;
+    };
+    auto validate_tracks = [&](const std::vector<Track> &tr) -> std::string {
+        for (const auto &t : tr) {
+            if (!ids.insert(t.id).second)
+                return "duplicate track id " + std::to_string(t.id);
+            std::vector<Clip> ordered = t.clips;
+            std::stable_sort(ordered.begin(), ordered.end(),
+                             [](const Clip &a, const Clip &b) { return a.start < b.start; });
+            for (std::size_t i = 0; i < ordered.size(); ++i) {
+                const Clip &c = ordered[i];
+                if (!ids.insert(c.id).second)
+                    return "duplicate clip id " + std::to_string(c.id);
+                // Bound the times before any arithmetic on them: a huge start
+                // overflowed Clip::end() (review-1 B7). 100 hours is far past any
+                // real edit.
+                constexpr Micros kMaxTime = Micros(100) * 3600 * kSecond;
+                if (c.start < 0 || c.start > kMaxTime || c.in < -kMaxTime || c.in > kMaxTime || c.out < -kMaxTime ||
+                    c.out > kMaxTime || c.hold < 0 || c.hold > kMaxTime || !std::isfinite(c.speed) || c.speed <= 0) {
+                    std::snprintf(buf, sizeof buf, "clip %d has a bad range", c.id);
+                    return buf;
+                }
+                if (c.duration() <= 0 || c.start < 0) {
+                    std::snprintf(buf, sizeof buf, "clip %d has a bad range", c.id);
+                    return buf;
+                }
+                if (i > 0 && ordered[i - 1].end() > c.start) {
+                    std::snprintf(buf, sizeof buf, "clips %d and %d overlap on track %d", ordered[i - 1].id, c.id, t.id);
+                    return buf;
+                }
+                if (c.id >= next_id_)
+                    return "clip id beyond next id";
+                if (const int n = sequence_of(c.path)) {
+                    if (!seq_ids.count(n)) {
+                        std::snprintf(buf, sizeof buf, "clip %d nests missing sequence %d", c.id, n);
+                        return buf;
+                    }
+                }
             }
-            if (c.duration() <= 0 || c.start < 0) {
-                std::snprintf(buf, sizeof buf, "clip %d has a bad range", c.id);
-                return buf;
-            }
-            if (i > 0 && t.clips[i - 1].end() > c.start) {
-                std::snprintf(buf, sizeof buf, "clips %d and %d overlap on track %d", t.clips[i - 1].id, c.id, t.id);
-                return buf;
-            }
-            if (c.id >= next_id_)
-                return "clip id beyond next id";
         }
-    }
-    for (const auto &t : tracks)
-        for (const auto &c : t.clips) {
-            if (!c.link)
-                continue;
-            const Clip *p = clip(c.link);
-            if (!p || p->link != c.id) {
-                std::snprintf(buf, sizeof buf, "clip %d has a broken link to %d", c.id, c.link);
-                return buf;
+        for (const auto &t : tr)
+            for (const auto &c : t.clips) {
+                if (!c.link)
+                    continue;
+                const Clip *p = clip_in(tr, c.link);
+                if (!p || p->link != c.id) {
+                    std::snprintf(buf, sizeof buf, "clip %d has a broken link to %d", c.id, c.link);
+                    return buf;
+                }
             }
+        return {};
+    };
+
+    if (std::string err = validate_tracks(tracks); !err.empty())
+        return err;
+    for (const Sequence &s : sequences)
+        if (std::string err = validate_tracks(s.tracks); !err.empty())
+            return err;
+
+    // Nested sequences must not cycle (A→A or A→B→A). nest_sequence refuses
+    // this in the editor; a hand-edited or corrupt .lve can still contain it.
+    std::map<int, std::vector<int>> edges;
+    auto collect = [&](int from, const std::vector<Track> &tr) {
+        for (const Track &t : tr)
+            for (const Clip &c : t.clips)
+                if (const int n = sequence_of(c.path))
+                    edges[from].push_back(n);
+    };
+    collect(sequence_id, tracks);
+    for (const Sequence &s : sequences)
+        collect(s.id, s.tracks);
+    std::map<int, int> colour;  // 0 white, 1 visiting, 2 done
+    std::vector<int> stack;
+    auto dfs = [&](auto &&self, int u) -> bool {
+        colour[u] = 1;
+        stack.push_back(u);
+        for (int v : edges[u]) {
+            if (colour[v] == 1)
+                return true;
+            if (colour[v] == 0 && self(self, v))
+                return true;
         }
+        stack.pop_back();
+        colour[u] = 2;
+        return false;
+    };
+    for (int id : seq_ids)
+        if (colour[id] == 0 && dfs(dfs, id))
+            return "nested sequences form a cycle";
     return {};
 }
 

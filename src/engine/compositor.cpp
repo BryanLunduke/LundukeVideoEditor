@@ -217,7 +217,8 @@ FrameSource &Compositor::source(const Clip &clip) {
         auto it = sources_.find(clip.id);
         if (it != sources_.end() && source_paths_[clip.id] == key)
             return *it->second;
-        // (A sequence can't contain itself: Project::nest_sequence refuses.)
+        // nest_sequence refuses cycles; NestedSource still guards a corrupt
+        // in-memory project so a cycle cannot hang or stack-overflow.
         auto src = std::make_unique<NestedSource>(project_, seq, opt_);
         FrameSource &ref = *src;
         sources_[clip.id] = std::move(src);
@@ -778,6 +779,12 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             in.fmt = src.pix_fmt();
             sar = src.sar();
             in.tags = layer_colour(c, src);
+            if (opt_.effects) {
+                if (const Effect *st = c.effect("stabilize"); st && st->enabled) {
+                    const std::string f = video_filter(*st, opt_.scale, in.w, in.h, &c);
+                    in.vidstab = f.find("vidstabtransform") != std::string::npos;
+                }
+            }
         } else {
             const AVFrame *f = still(c);
             in.w = f->width;
@@ -851,9 +858,11 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
         }
         const Clip &c = clip_of(in.clip);
         const AVRational sar{in.x, in.y};
+        const int tb_num = in.vidstab ? 1 : project_.fps_den;
+        const int tb_den = in.vidstab ? 30 : project_.fps_num;
         std::snprintf(buf, sizeof buf,
                       "buffer@in%zu=video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d[s%zu];", i, in.w,
-                      in.h, int(in.fmt), project_.fps_den, project_.fps_num, sar.num, sar.den, i);
+                      in.h, int(in.fmt), tb_num, tb_den, sar.num, sar.den, i);
         desc += buf;
 
         std::string chain = "[s" + std::to_string(i) + "]";
@@ -1031,6 +1040,14 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
         }
         if (joined.empty())
             joined = "null";
+        // vidstabtransform looks up the transforms file by source-time PTS
+        // (1/30 s, matching vidstabdetect). Overlay / framesync need every
+        // branch on the compositor's sequential PTS, so remap after the
+        // transform.
+        if (in.vidstab) {
+            std::snprintf(buf, sizeof buf, ",settb=%d/%d,setpts=N", project_.fps_den, project_.fps_num);
+            joined += buf;
+        }
         if (is_base) {
             std::string tail = joined;
             if (pl.w != cw_ || pl.h != ch_) {
@@ -1449,13 +1466,12 @@ FramePtr Compositor::render(Micros t) {
                 continue;
             FramePtr f = ref_frame(frames[i].get());
             std::int64_t use = pts;
-            if (g->inputs[i].clip) {
+            if (g->inputs[i].vidstab && g->inputs[i].clip) {
                 const Clip &c = clip_of(g->inputs[i].clip);
-                if (const Effect *st = c.effect("stabilize"); st && st->enabled)
-                    use = av_rescale(c.source_time(timeline_t), 30, kSecond);
+                use = av_rescale(c.source_time(timeline_t), 30, kSecond);
             }
             f->pts = use;
-            const std::int64_t alpha_pts = use;
+            const std::int64_t alpha_pts = pts;
             f->pict_type = AV_PICTURE_TYPE_NONE;
             // The graph is built without colour tags (the output conversion
             // states BT.709); untagged frames keep buffersrc from warning
