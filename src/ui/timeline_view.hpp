@@ -8,6 +8,7 @@
 // audio volume, and drops from the media bin or the file manager.
 
 #include "../editor.hpp"
+#include "../engine/minimap.hpp"
 
 #include <gtkmm.h>
 
@@ -43,6 +44,10 @@ public:
     // Time under the pointer last seen (for drops and menus).
     lve::Micros pointer_time() const { return pointer_time_; }
     void refresh();  // redraw (thumbnails or waveforms changed)
+    // Minimap mapping (the overview strip above the tracks).
+    lve::MinimapMap minimap_map() const;
+    void minimap_pan_to(double x);
+    void minimap_zoom_to(double left, double right);
     // Esc: drop a clip move, trim or volume drag in progress (the caller
     // puts the project back). True if there was one.
     bool cancel_drag();
@@ -173,7 +178,15 @@ private:
     Gtk::Label time_label_;
     Gtk::Box right_{Gtk::ORIENTATION_VERTICAL};
     Gtk::DrawingArea canvas_;
+    Gtk::DrawingArea minimap_;
     Gtk::Scrollbar hscroll_;
+    bool on_minimap_draw(const Cairo::RefPtr<Cairo::Context> &cr);
+    bool on_minimap_press(GdkEventButton *e);
+    bool on_minimap_release(GdkEventButton *e);
+    bool on_minimap_motion(GdkEventMotion *e);
+    enum class MiniDrag { None, Pan, Left, Right };
+    MiniDrag mini_drag_ = MiniDrag::None;
+    double mini_x0_ = 0;
     Glib::RefPtr<Gtk::Adjustment> hadj_;
     std::vector<Row> rows_;
     std::string header_signature_;

@@ -3,6 +3,8 @@
 
 #include "engine/audio_sync.hpp"
 #include "engine/captions.hpp"
+#include "engine/export_queue.hpp"
+#include "engine/tracker.hpp"
 
 #include "engine/effects.hpp"
 #include "engine/interchange.hpp"
@@ -18,6 +20,7 @@
 #include "ui/widgets.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdarg>
 #include <cstring>
@@ -397,6 +400,9 @@ void MainWindow::build_actions() {
     add_action("save-as", [this] { cmd_save_as(); });
     add_action("import", [this] { cmd_import(); });
     add_action("export", [this] { cmd_export(); });
+    add_action("export-again", [this] { cmd_export_again(); });
+    add_action("export-queue", [this] { cmd_export_queue(); });
+    add_action("track-motion", [this] { cmd_track_motion(); });
     add_action("project-settings", [this] { cmd_project_settings(); });
     add_action("quit", [this] {
         if (confirm_quit()) {
@@ -644,6 +650,8 @@ void MainWindow::build_menu() {
     item(*file, "_Import Media\u2026", "import", "<Primary>i");
     item(*file, "_Relink Missing Media\u2026", "relink");
     item(*file, "_Export\u2026", "export", "<Primary>e");
+    item(*file, "Export _Again", "export-again", "<Primary><Shift>e");
+    item(*file, "Export _Queue\u2026", "export-queue");
     // FW5: hand the edit to a colourist or sound mixer.
     auto *handoff = Gtk::manage(new Gtk::MenuItem("Export the _Edit As", true));
     handoff_item_ = handoff;
@@ -715,6 +723,7 @@ void MainWindow::build_menu() {
     item(*clip, "_Remove Transition", "no-crossfade");
     sep(*clip);
     item(*clip, "Add _Text", "add-text", "t");
+    item(*clip, "Track _Motion\u2026", "track-motion");
     item(*clip, "Reset _Placement", "reset-placement");
     item(*clip, "_Normalize Clip Audio", "normalize-clip");
     item(*clip, "Add _Keyframe at Playhead", "add-key");
@@ -729,12 +738,12 @@ void MainWindow::build_menu() {
     reset_grade_item_ = item(*clip, "Reset Gr_ade", "reset-grade");
 
     auto *caps = top(menubar_, "C_aptions");
-    item(*caps, "_Import Captions (SRT)\u2026", "captions-import");
+    item(*caps, "_Import Captions (SRT or VTT)\u2026", "captions-import");
     item(*caps, "_Add Caption at Playhead", "caption-add", "<Shift>c");
     item(*caps, "Caption _Style\u2026", "caption-style");
     item(*caps, "Show / _Hide Captions", "captions-toggle");
     sep(*caps);
-    item(*caps, "_Export Captions (SRT)\u2026", "captions-export");
+    item(*caps, "_Export Captions (SRT or VTT)\u2026", "captions-export");
 
     auto *track = top(menubar_, "_Track");
     item(*track, "Record _Voice-Over\u2026", "voice-over", "<Primary>r");
@@ -1482,6 +1491,154 @@ void MainWindow::cmd_export() {
     export_->show();
 }
 
+void MainWindow::cmd_export_again() {
+    ExportSettings s;
+    std::string preset;
+    if (!load_last_export(s, &preset) || s.path.empty()) {
+        hint("Nothing to export again yet");
+        return;
+    }
+    if (editor_.project.duration() <= 0) {
+        hint("Nothing to export: the timeline is empty");
+        return;
+    }
+    preview_->pause();
+    auto project = editor_.project;
+    hint("Exporting again to " + Glib::path_get_basename(s.path));
+    std::thread([this, project, s]() mutable {
+        s.progress = [this](double f) {
+            Glib::signal_idle().connect_once([this, f] {
+                char buf[64];
+                std::snprintf(buf, sizeof buf, "Exporting %.0f%%  \u2197", f * 100);
+                export_chip_.set_label(buf);
+                export_chip_.show();
+            });
+            return true;
+        };
+        const ExportResult r = export_project(project, s);
+        Glib::signal_idle().connect_once([this, r, path = s.path] {
+            export_chip_.hide();
+            if (r.ok)
+                toast("Exported " + Glib::path_get_basename(path), path);
+            else
+                hint(r.cancelled ? "Export cancelled" : "Export failed: " + r.error);
+        });
+    }).detach();
+}
+
+void MainWindow::cmd_export_queue() {
+    cmd_export();
+    if (export_)
+        export_->show_queue();
+}
+
+void MainWindow::cmd_track_motion() {
+    const Clip *c = editor_.project.clip(editor_.selected());
+    if (!c || c->kind != ClipKind::Media) {
+        hint("Select a video clip to track");
+        return;
+    }
+    preview_->set_track_mode(true);
+    hint("Drag a box around the subject on the preview");
+    static sigc::connection track_conn;
+    track_conn.disconnect();
+    track_conn = preview_->signal_track_box.connect([this] {
+        if (!preview_->track_mode())
+            return;
+        preview_->set_track_mode(false);
+        const Clip *src = editor_.project.clip(editor_.selected());
+        if (!src)
+            return;
+        Gtk::Dialog d("Track Motion", *this, true);
+        d.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
+        d.add_button("_Track", Gtk::RESPONSE_ACCEPT);
+        Gtk::ComboBoxText overlays;
+        int n = 0;
+        for (const Track &t : editor_.project.tracks) {
+            if (t.kind != TrackKind::Overlay || t.captions)
+                continue;
+            for (const Clip &o : t.clips) {
+                if (o.kind == ClipKind::Text || o.kind == ClipKind::Image) {
+                    overlays.append(std::to_string(o.id), o.name.empty() ? "Overlay" : o.name);
+                    ++n;
+                }
+            }
+        }
+        if (!n) {
+            message(*this, "No title or image to follow", "Add a title or image overlay first, then track again.");
+            return;
+        }
+        overlays.set_active(0);
+        d.get_content_area()->pack_start(*Gtk::manage(new Gtk::Label("Follow with")), Gtk::PACK_SHRINK);
+        d.get_content_area()->pack_start(overlays, Gtk::PACK_SHRINK);
+        d.show_all();
+        if (d.run() != Gtk::RESPONSE_ACCEPT)
+            return;
+        const int oid = std::atoi(overlays.get_active_id().c_str());
+        TrackRequest req;
+        req.path = src->path;
+        req.clip_start = src->start;
+        req.clip_in = src->in;
+        req.clip_out = src->out;
+        req.speed = src->speed;
+        req.box = preview_->track_box();
+        req.project_w = editor_.project.width;
+        req.project_h = editor_.project.height;
+        req.fps = editor_.project.fps();
+        try {
+            VideoSource probe(src->path);
+            req.source_w = probe.width();
+            req.source_h = probe.height();
+            req.box.x = int(std::lround(double(req.box.x) * req.source_w / std::max(1, req.project_w)));
+            req.box.y = int(std::lround(double(req.box.y) * req.source_h / std::max(1, req.project_h)));
+            req.box.w = std::max(4, int(std::lround(double(req.box.w) * req.source_w / std::max(1, req.project_w))));
+            req.box.h = std::max(4, int(std::lround(double(req.box.h) * req.source_h / std::max(1, req.project_h))));
+        } catch (const std::exception &) {
+        }
+        d.hide();
+        Gtk::Dialog prog("Tracking", *this, true);
+        prog.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
+        Gtk::ProgressBar bar;
+        prog.get_content_area()->pack_start(bar, Gtk::PACK_SHRINK);
+        prog.show_all();
+        std::atomic<bool> stop{false};
+        std::atomic<bool> done{false};
+        std::atomic<double> frac{0};
+        TrackResult result;
+        std::thread th([&] {
+            result = track_region(req, [&](double f) {
+                frac = f;
+                return !stop.load();
+            }, &stop);
+            done = true;
+        });
+        while (!done.load()) {
+            bar.set_fraction(frac.load());
+            while (Gtk::Main::events_pending())
+                Gtk::Main::iteration();
+            if (!prog.get_visible())
+                stop = true;
+            g_usleep(20000);
+        }
+        if (th.joinable())
+            th.join();
+        prog.hide();
+        if (!result.ok) {
+            hint(result.cancelled ? "Tracking cancelled" : "Tracking failed: " + result.error);
+            return;
+        }
+        editor_.edit("Track motion", [&](Project &p) {
+            Clip *o = p.clip(oid);
+            if (!o)
+                return false;
+            bake_track_keys(*o, result.samples);
+            p.touch();
+            return true;
+        });
+        hint("Motion baked onto the overlay");
+    });
+}
+
 void MainWindow::cmd_project_settings() {
     Gtk::Dialog d("Project Settings", *this, true);
     d.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
@@ -1772,10 +1929,13 @@ void MainWindow::cmd_captions_import() {
     d.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
     d.add_button("_Import", Gtk::RESPONSE_ACCEPT);
     auto srt = Gtk::FileFilter::create();
-    srt->set_name("SubRip captions (.srt)");
+    srt->set_name("Captions (.srt, .vtt)");
     srt->add_pattern("*.srt");
     srt->add_pattern("*.SRT");
+    srt->add_pattern("*.vtt");
+    srt->add_pattern("*.VTT");
     srt->add_mime_type("application/x-subrip");
+    srt->add_mime_type("text/vtt");
     d.add_filter(srt);
     auto all = Gtk::FileFilter::create();
     all->set_name("All files");
@@ -1803,7 +1963,7 @@ void MainWindow::cmd_captions_import() {
         }
     }
     int skipped = 0;
-    const auto cues = parse_srt(text, &skipped);
+    const auto cues = parse_captions(text, path, &skipped);
     if (cues.empty()) {
         message(*this, "No captions found", Glib::path_get_basename(path) + " has no captions this editor can read.");
         return;
@@ -1841,14 +2001,28 @@ void MainWindow::cmd_captions_export() {
     if (base.size() > 4 && base.substr(base.size() - 4) == ".lve")
         base.resize(base.size() - 4);
     d.set_current_name(base + ".srt");
+    auto vtt = Gtk::FileFilter::create();
+    vtt->set_name("WebVTT captions (.vtt)");
+    vtt->add_pattern("*.vtt");
+    d.add_filter(vtt);
+    auto srt = Gtk::FileFilter::create();
+    srt->set_name("SubRip captions (.srt)");
+    srt->add_pattern("*.srt");
+    d.add_filter(srt);
     if (d.run() != Gtk::RESPONSE_ACCEPT)
         return;
     std::string path = d.get_filename();
     d.hide();
-    if (path.size() < 4 || g_ascii_strcasecmp(path.c_str() + path.size() - 4, ".srt") != 0)
+    const bool as_vtt = (path.size() >= 4 && g_ascii_strcasecmp(path.c_str() + path.size() - 4, ".vtt") == 0) ||
+                        (d.get_filter() && d.get_filter()->get_name() == "WebVTT captions (.vtt)");
+    if (as_vtt) {
+        if (path.size() < 4 || g_ascii_strcasecmp(path.c_str() + path.size() - 4, ".vtt") != 0)
+            path += ".vtt";
+    } else if (path.size() < 4 || g_ascii_strcasecmp(path.c_str() + path.size() - 4, ".srt") != 0) {
         path += ".srt";
+    }
     try {
-        Glib::file_set_contents(path, write_srt(cues));
+        Glib::file_set_contents(path, as_vtt ? write_vtt(cues) : write_srt(cues));
     } catch (const Glib::Error &e) {
         message(*this, "Couldn't save the captions", e.what());
         return;

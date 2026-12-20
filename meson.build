@@ -52,6 +52,8 @@ engine_lib = static_library(
     'src/engine/nested.cpp',
     'src/engine/writer.cpp',
     'src/engine/exporter.cpp',
+    'src/engine/export_queue.cpp',
+    'src/engine/tracker.cpp',
     'src/engine/samples.cpp',
     'src/engine/colour.cpp',
     'src/engine/grade.cpp',
@@ -632,6 +634,33 @@ test_phase3_ui = executable(
   install: false,
 )
 test('phase3_ui', test_phase3_ui, timeout: 60)
+
+# Phase 4: export queue, soft subtitles, chapters, minimap, tracking, credits.
+test_phase4 = executable(
+  'test_phase4',
+  files('tests/test_phase4.cpp', 'src/editor.cpp'),
+  dependencies: [gtkmm_dep, engine_dep],
+  install: false,
+)
+test('phase4', test_phase4, timeout: 300, is_parallel: false)
+
+test_phase4_ui = executable(
+  'test_phase4_ui',
+  files(
+    'tests/test_phase4_ui.cpp',
+    'src/editor.cpp',
+    'src/ui/timeline_view.cpp',
+    'src/ui/inspector.cpp',
+    'src/ui/colour_panel.cpp',
+    'src/ui/widgets.cpp',
+    'src/ui/glyphs.cpp',
+    'src/ui/theme.cpp',
+    'src/ui/render_util.cpp',
+  ),
+  dependencies: [gtkmm_dep, gdk_x11_dep, engine_dep, epoxy_dep, thread_dep],
+  install: false,
+)
+test('phase4_ui', test_phase4_ui, timeout: 60)
 
 # Fix 1: source monitor sound (shuttle resampling, the clock the picture follows).
 test_source_sound = executable(

@@ -5,7 +5,9 @@
 #include "conform.hpp"
 
 #include "audio_mixer.hpp"
+#include "captions.hpp"
 #include "compositor.hpp"
+#include "export_queue.hpp"
 
 #include <glib.h>
 
@@ -15,6 +17,7 @@ extern "C" {
 #include <glib/gstdio.h>
 
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -332,21 +335,23 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
         if (end - start <= 0)
             throw AvError("the timeline is empty");
 
+        const Project picture = project_for_caption_export(project, s.captions);
+
         std::unique_ptr<Compositor> comp;
         CompositorOptions co;
         if (s.video) {
-            co.scale = s.width > 0 ? double(s.width) / project.width : 1.0;
+            co.scale = s.width > 0 ? double(s.width) / picture.width : 1.0;
             co.out_format = export_pix_fmt(s);
             if (Writer::is_hardware_codec(s.video_codec) && s.video_codec.find("_vaapi") != std::string::npos &&
                 co.out_format == AV_PIX_FMT_YUV420P)
                 co.out_format = AV_PIX_FMT_NV12;
             if (co.out_format == AV_PIX_FMT_NONE)
                 throw AvError("unknown pixel format " + s.pix_fmt);
-            export_working_space(project, s, co.depth, co.chroma);
-            co.output_lut = !s.lut.empty() ? s.lut : s.lut_from_project ? project.output_lut : std::string();
+            export_working_space(picture, s, co.depth, co.chroma);
+            co.output_lut = !s.lut.empty() ? s.lut : s.lut_from_project ? picture.output_lut : std::string();
             co.keep_window = kSecond / 2;  // export only goes forward
             co.frame_cache_mb = 0;
-            comp = std::make_unique<Compositor>(project, co);
+            comp = std::make_unique<Compositor>(picture, co);
             r.width = comp->width();
             r.height = comp->height();
         }
@@ -372,6 +377,36 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
         wo.crf = s.crf;
         wo.gop = std::max(1, int(std::lround(2.0 * fps_num / fps_den)));
         wo.audio_bitrate = s.audio_bitrate;
+        if (s.video && (s.captions == CaptionExport::Soft || s.captions == CaptionExport::Both) && !seq) {
+            auto cues = caption_cues(project);
+            const Track *ct = project.track(caption_track(project));
+            if (ct && !ct->hidden && !cues.empty()) {
+                std::vector<Cue> clipped;
+                for (Cue c : cues) {
+                    if (c.end <= start || c.start >= end)
+                        continue;
+                    c.start = std::max(c.start, start) - start;
+                    c.end = std::min(c.end, end) - start;
+                    if (c.end > c.start)
+                        clipped.push_back(c);
+                }
+                if (!clipped.empty()) {
+                    wo.subtitle_codec = subtitle_codec_for_path(s.path);
+                    wo.subtitles = std::move(clipped);
+                }
+            }
+        }
+        if (s.video && s.chapters && !seq && !project.markers.empty()) {
+            const std::string ext = s.path.size() > 4 ? s.path.substr(s.path.rfind('.') + 1) : "";
+            std::string low = ext;
+            for (char &c : low)
+                c = char(std::tolower(static_cast<unsigned char>(c)));
+            if (low == "mp4" || low == "mov" || low == "m4v" || low == "mkv") {
+                wo.chapters = project.markers;
+                wo.chapter_origin = start;
+                wo.chapter_end = end;
+            }
+        }
         discard();
         if (seq && g_mkdir_with_parents(seq_dir.c_str(), 0755) != 0)
             throw AvError("cannot write " + seq_dir);
@@ -568,7 +603,7 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
                 std::vector<std::unique_ptr<Compositor>> comps;
                 comps.push_back(std::move(comp));
                 for (int w = 1; w < workers; ++w)
-                    comps.push_back(std::make_unique<Compositor>(project, co));
+                    comps.push_back(std::make_unique<Compositor>(picture, co));
                 std::mutex mu;
                 std::condition_variable cv;
                 std::map<std::int64_t, FramePtr> ready;

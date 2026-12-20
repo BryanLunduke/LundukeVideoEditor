@@ -134,6 +134,79 @@ std::vector<Cue> parse_srt(const std::string &input, int *skipped) {
     return cues;
 }
 
+std::string vtt_time(Micros t) {
+    t = std::max<Micros>(0, t);
+    const Micros ms = (t + 500) / 1000;
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%02lld:%02lld:%02lld.%03lld", (long long)(ms / 3600000), (long long)(ms / 60000 % 60),
+                  (long long)(ms / 1000 % 60), (long long)(ms % 1000));
+    return buf;
+}
+
+std::vector<Cue> parse_vtt(const std::string &input, int *skipped) {
+    std::string text = input;
+    if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xef && static_cast<unsigned char>(text[1]) == 0xbb &&
+        static_cast<unsigned char>(text[2]) == 0xbf)
+        text.erase(0, 3);
+    text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
+    // Hours are optional in WebVTT: turn MM:SS.mmm into 00:MM:SS.mmm so the
+    // SubRip reader can take it, and '.' into ','.
+    std::string srt;
+    std::istringstream in(text);
+    std::string line;
+    bool header = true;
+    while (std::getline(in, line)) {
+        if (header) {
+            const std::string t = trim(line);
+            if (t.rfind("WEBVTT", 0) == 0 || t.rfind("NOTE", 0) == 0 || t.empty())
+                continue;
+            header = false;
+        }
+        const auto arrow = line.find("-->");
+        if (arrow != std::string::npos) {
+            auto stamp = [](std::string s) {
+                s = trim(s);
+                const auto sp = s.find(' ');
+                if (sp != std::string::npos)
+                    s = s.substr(0, sp);
+                for (char &c : s)
+                    if (c == '.')
+                        c = ',';
+                int colons = 0;
+                for (char c : s)
+                    colons += c == ':';
+                if (colons == 1)
+                    s = "00:" + s;
+                return s;
+            };
+            line = stamp(line.substr(0, arrow)) + " --> " + stamp(line.substr(arrow + 3));
+        }
+        srt += line + "\n";
+    }
+    return parse_srt(srt, skipped);
+}
+
+std::string write_vtt(const std::vector<Cue> &cues) {
+    std::string out = "WEBVTT\n\n";
+    int n = 1;
+    for (const Cue &c : cues) {
+        out += std::to_string(n++) + "\n" + vtt_time(c.start) + " --> " + vtt_time(c.end) + "\n" + c.text + "\n\n";
+    }
+    return out;
+}
+
+std::vector<Cue> parse_captions(const std::string &text, const std::string &path, int *skipped) {
+    std::string lower = path;
+    for (char &c : lower)
+        c = char(std::tolower(static_cast<unsigned char>(c)));
+    std::string head = text.substr(0, std::min<std::size_t>(text.size(), 16));
+    if (head.size() >= 3 && static_cast<unsigned char>(head[0]) == 0xef)
+        head = text.substr(3, std::min<std::size_t>(text.size() - 3, 16));
+    const bool vtt = (lower.size() >= 4 && lower.compare(lower.size() - 4, 4, ".vtt") == 0) ||
+                     head.rfind("WEBVTT", 0) == 0;
+    return vtt ? parse_vtt(text, skipped) : parse_srt(text, skipped);
+}
+
 std::string write_srt(const std::vector<Cue> &cues) {
     std::string out;
     int n = 1;

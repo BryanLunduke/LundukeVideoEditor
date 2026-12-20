@@ -153,6 +153,11 @@ int fold_volume_effects(Project &p) {
 }
 
 int project_format_needed(const Project &p) {
+    for (const auto &t : p.tracks)
+        for (const auto &c : t.clips)
+            if (c.kind == ClipKind::Text &&
+                (int(c.text.anim_in) >= 3 || int(c.text.anim_out) >= 3))
+                return 5;
     if (!p.folders.empty())
         return 4;
     for (const auto &m : p.media)
@@ -558,8 +563,8 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
         s.box_color = get_color(n, v, "box-color", s.box_color);
         s.accent = get_color(n, v, "accent", s.accent);
         s.padding = int(std::clamp<long long>(get_i(n, v, "padding", s.padding), 0, 200));
-        s.anim_in = TextAnim(std::clamp<long long>(get_i(n, v, "anim-in", 1), 0, 2));
-        s.anim_out = TextAnim(std::clamp<long long>(get_i(n, v, "anim-out", 1), 0, 2));
+        s.anim_in = TextAnim(std::clamp<long long>(get_i(n, v, "anim-in", 1), 0, 4));
+        s.anim_out = TextAnim(std::clamp<long long>(get_i(n, v, "anim-out", 1), 0, 4));
         s.text.clear();
         st.in_text = true;
     } else if (std::strcmp(el, "effect") == 0 && st.clip) {

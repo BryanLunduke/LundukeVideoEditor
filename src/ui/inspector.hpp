@@ -84,6 +84,8 @@ private:
     Card speed_card_{"Speed"};
     NumberSlider speed_{"Speed", 25, 400, 5, 0, "%"};
     Gtk::Label speed_note_;
+    Gtk::ComboBoxText smooth_;
+    Gtk::Label smooth_note_;
     Gtk::Button *freeze_btn_ = nullptr;
     // Keyframes ("Animate"): one row per property.
     Card anim_card_{"Animate"};

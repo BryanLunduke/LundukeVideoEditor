@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "export_dialog.hpp"
 
+#include "../engine/export_queue.hpp"
 #include "../engine/writer.hpp"
 #include "glyphs.hpp"
 #include "render_util.hpp"
@@ -11,6 +12,7 @@
 #include <glib/gstdio.h>
 
 #include <cmath>
+#include <cstdio>
 #include <iomanip>
 
 using namespace lve;
@@ -189,6 +191,30 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
     psc->set_overlay_scrolling(true);
     psc->add(presets_);
     left->pack_start(*psc, Gtk::PACK_EXPAND_WIDGET);
+    left->pack_start(*cap_label("YOUR PRESETS"), Gtk::PACK_SHRINK);
+    left->pack_start(user_presets_, Gtk::PACK_SHRINK);
+    auto *savep = Gtk::manage(new Gtk::Button("Save these settings as a preset"));
+    savep->get_style_context()->add_class("flat");
+    savep->signal_clicked().connect([this] {
+        Gtk::Dialog d("Save preset", *this, true);
+        d.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
+        d.add_button("_Save", Gtk::RESPONSE_ACCEPT);
+        Gtk::Entry name;
+        name.set_placeholder_text("Preset name");
+        d.get_content_area()->pack_start(name, Gtk::PACK_SHRINK);
+        d.show_all();
+        if (d.run() != Gtk::RESPONSE_ACCEPT || name.get_text().empty())
+            return;
+        UserExportPreset p;
+        p.name = name.get_text();
+        p.id = "user-" + std::to_string(g_get_real_time());
+        p.settings = settings();
+        std::string err;
+        if (!save_user_preset(p, &err))
+            status_.set_text(err);
+        rebuild_user_presets();
+    });
+    left->pack_start(*savep, Gtk::PACK_SHRINK);
     left->set_size_request(330, -1);
     setup->pack_start(*left, Gtk::PACK_SHRINK);
 
@@ -292,6 +318,18 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
     range_.set_active_id("all");
     grid_.attach(*label("Range"), 0, r);
     grid_.attach(range_, 1, r++);
+    captions_.append("0", "Burn in");
+    captions_.append("1", "Soft track");
+    captions_.append("2", "Burn in and soft track");
+    captions_.append("3", "None");
+    captions_.set_active_id("0");
+    captions_.set_tooltip_text("Burn in draws captions on the picture. Soft track keeps them as a subtitle stream you can turn on or off.");
+    grid_.attach(*label("Captions"), 0, r);
+    grid_.attach(captions_, 1, r++);
+    chapters_.set_active(!snapshot_.markers.empty());
+    chapters_.set_sensitive(!snapshot_.markers.empty());
+    chapters_.set_tooltip_text("Write timeline markers as chapters in MP4, MOV and MKV.");
+    grid_.attach(chapters_, 1, r++);
     advanced_.add(grid_);
     advanced_.set_expanded(false);
     settings->pack_start(advanced_, Gtk::PACK_SHRINK);
@@ -320,7 +358,15 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
     if (auto *icon = dynamic_cast<glyph::Icon *>(static_cast<Gtk::Box *>(export_->get_child())->get_children()[0]))
         icon->set_color(1, 1, 1);
     export_->signal_clicked().connect([this] { start(); });
+    queue_btn_ = Gtk::manage(new Gtk::Button("Add to Queue"));
+    queue_btn_->set_tooltip_text("Queue this export and keep editing");
+    queue_btn_->signal_clicked().connect([this] { add_to_queue(); });
+    auto *qshow = Gtk::manage(new Gtk::Button("Queue"));
+    qshow->get_style_context()->add_class("flat");
+    qshow->signal_clicked().connect([this] { show_queue(); });
     buttons->pack_end(*export_, Gtk::PACK_SHRINK);
+    buttons->pack_end(*queue_btn_, Gtk::PACK_SHRINK);
+    buttons->pack_end(*qshow, Gtk::PACK_SHRINK);
     buttons->pack_end(*close, Gtk::PACK_SHRINK);
     right->pack_start(*buttons, Gtk::PACK_SHRINK);
     setup->pack_start(*right, Gtk::PACK_EXPAND_WIDGET);
@@ -439,6 +485,7 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
 
     show_all_children();
     select_preset("youtube-1080p");
+    rebuild_user_presets();
     // Size estimates on every preset card.
     for (const auto &p : export_presets()) {
         ExportSettings s = preset_settings(p.id);
@@ -582,6 +629,8 @@ ExportSettings ExportDialog::settings() const {
     if (name.size() < ext.size() || name.compare(name.size() - ext.size(), ext.size(), ext) != 0)
         name += ext;
     s.path = Glib::build_filename(folder_.get_filename(), name);
+    s.captions = CaptionExport(std::clamp(std::atoi(captions_.get_active_id().c_str()), 0, 3));
+    s.chapters = chapters_.get_active();
     return s;
 }
 
@@ -717,6 +766,7 @@ void ExportDialog::finish() {
         }
         done_detail_.set_text(std::string(buf) + sound + "\n" + Glib::path_get_dirname(target_));
         stack_.set_visible_child("done");
+        save_last_export(settings(), preset_);
     } else if (result_.cancelled) {
         stack_.set_visible_child("setup");
         status_.set_text("Export cancelled. Nothing was written.");
@@ -726,6 +776,124 @@ void ExportDialog::finish() {
         stack_.set_visible_child("done");
     }
     signal_finished.emit(result_.ok, target_);
+}
+
+void ExportDialog::rebuild_user_presets() {
+    for (auto *w : user_presets_.get_children())
+        user_presets_.remove(*w);
+    for (const auto &p : load_user_presets()) {
+        auto *row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
+        auto *b = Gtk::manage(new Gtk::Button(p.name));
+        b->set_tooltip_text("Use this saved preset");
+        const UserExportPreset copy = p;
+        b->signal_clicked().connect([this, copy] {
+            preset_ = copy.id;
+            apply_preset("youtube-1080p");
+            if (copy.settings.width > 0)
+                size_.set_active_id(std::to_string(copy.settings.width) + "x" + std::to_string(copy.settings.height));
+            captions_.set_active_id(std::to_string(int(copy.settings.captions)));
+            chapters_.set_active(copy.settings.chapters);
+            update_estimate();
+        });
+        auto *del = Gtk::manage(new Gtk::Button("Delete"));
+        del->get_style_context()->add_class("flat");
+        const std::string id = p.id;
+        del->signal_clicked().connect([this, id] {
+            delete_user_preset(id);
+            rebuild_user_presets();
+        });
+        row->pack_start(*b, Gtk::PACK_EXPAND_WIDGET);
+        row->pack_start(*del, Gtk::PACK_SHRINK);
+        user_presets_.pack_start(*row, Gtk::PACK_SHRINK);
+    }
+    user_presets_.show_all();
+}
+
+void ExportDialog::add_to_queue() {
+    ExportSettings s = settings();
+    if (s.path.empty() || name_.get_text().empty()) {
+        status_.set_text("Type a file name.");
+        return;
+    }
+    app_export_queue().add(snapshot_, s, Glib::path_get_basename(s.path));
+    app_export_queue().start();
+    save_last_export(s, preset_);
+    status_.set_text("Added to the export queue.");
+    show_queue();
+}
+
+void ExportDialog::show_queue() {
+    if (queue_win_) {
+        queue_win_->present();
+        return;
+    }
+    queue_win_ = new Gtk::Window();
+    queue_win_->set_title("Export Queue");
+    queue_win_->set_transient_for(*this);
+    queue_win_->set_default_size(420, 280);
+    auto *box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 6));
+    box->set_border_width(12);
+    auto *list = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 4));
+    auto refresh = [list] {
+        for (auto *w : list->get_children())
+            list->remove(*w);
+        for (const auto &j : app_export_queue().snapshot()) {
+            auto *row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
+            std::string st = j.status == JobStatus::Queued     ? "Queued"
+                             : j.status == JobStatus::Running  ? "Running"
+                             : j.status == JobStatus::Done     ? "Done"
+                             : j.status == JobStatus::Failed   ? "Failed"
+                                                               : "Cancelled";
+            char buf[64];
+            std::snprintf(buf, sizeof buf, "  %.0f%%", j.progress * 100);
+            auto *lab = Gtk::manage(new Gtk::Label(j.name + "  ·  " + st + buf));
+            lab->set_xalign(0);
+            lab->set_ellipsize(Pango::ELLIPSIZE_MIDDLE);
+            row->pack_start(*lab, Gtk::PACK_EXPAND_WIDGET);
+            const int id = j.id;
+            auto *up = Gtk::manage(new Gtk::Button("Up"));
+            up->signal_clicked().connect([id] { app_export_queue().move(id, -1); });
+            auto *dn = Gtk::manage(new Gtk::Button("Down"));
+            dn->signal_clicked().connect([id] { app_export_queue().move(id, 1); });
+            auto *rm = Gtk::manage(new Gtk::Button(j.status == JobStatus::Running ? "Cancel" : "Remove"));
+            rm->signal_clicked().connect([id, running = j.status == JobStatus::Running] {
+                if (running)
+                    app_export_queue().cancel(id);
+                else
+                    app_export_queue().remove(id);
+            });
+            row->pack_end(*rm, Gtk::PACK_SHRINK);
+            row->pack_end(*dn, Gtk::PACK_SHRINK);
+            row->pack_end(*up, Gtk::PACK_SHRINK);
+            list->pack_start(*row, Gtk::PACK_SHRINK);
+        }
+        list->show_all();
+    };
+    refresh();
+    auto *sc = Gtk::manage(new Gtk::ScrolledWindow());
+    sc->set_policy(Gtk::POLICY_NEVER, Gtk::POLICY_AUTOMATIC);
+    sc->add(*list);
+    box->pack_start(*sc, Gtk::PACK_EXPAND_WIDGET);
+    auto *close = Gtk::manage(new Gtk::Button("Close"));
+    close->signal_clicked().connect([this] {
+        if (queue_win_)
+            queue_win_->hide();
+    });
+    box->pack_start(*close, Gtk::PACK_SHRINK);
+    queue_win_->add(*box);
+    queue_win_->signal_hide().connect([this] {
+        delete queue_win_;
+        queue_win_ = nullptr;
+    });
+    Glib::signal_timeout().connect(
+        [this, refresh] {
+            if (!queue_win_ || !queue_win_->get_visible())
+                return false;
+            refresh();
+            return true;
+        },
+        250);
+    queue_win_->show_all();
 }
 
 bool ExportDialog::on_key_press_event(GdkEventKey *e) {

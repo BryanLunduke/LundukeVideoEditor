@@ -38,7 +38,7 @@ struct Transform {
     double rotation = 0.0;  // degrees, clockwise
 };
 
-enum class TextAnim { None = 0, Fade = 1, SlideUp = 2 };
+enum class TextAnim { None = 0, Fade = 1, SlideUp = 2, Roll = 3, Crawl = 4 };
 
 // How a clip starts when it has a transition from the clip before it on the
 // same track (Clip::transition > 0). The sound always crossfades.
@@ -222,7 +222,14 @@ struct Clip {
         return it != keys.end() && !it->second.empty();
     }
     // A position or zoom keyframe: the picture moves.
-    bool moves() const { return has_keys("x") || has_keys("y") || has_keys("scale"); }
+    bool moves() const {
+        if (has_keys("x") || has_keys("y") || has_keys("scale"))
+            return true;
+        if (kind != ClipKind::Text)
+            return false;
+        const auto roll = [](TextAnim a) { return a == TextAnim::Roll || a == TextAnim::Crawl; };
+        return roll(text.anim_in) || roll(text.anim_out);
+    }
     // The value of `prop` at timeline time t; `dflt` with no keys.
     double key_value(const std::string &prop, Micros t, double dflt) const;
     // Set (or replace, within `tolerance`) a key at timeline time t.

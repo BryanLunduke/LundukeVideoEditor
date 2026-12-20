@@ -1478,19 +1478,36 @@ LayerState Project::layer_state(const Layer &layer, Micros t) const {
         }
     }
     if (c.kind == ClipKind::Text) {
-        const double anim = std::min(0.5, double(c.duration()) / kSecond / 3.0);
-        if (anim > 0) {
-            if (c.text.anim_in != TextAnim::None && since < anim) {
-                const double r = since / anim;
-                s.alpha *= std::clamp(r, 0.0, 1.0);
-                if (c.text.anim_in == TextAnim::SlideUp)
-                    s.dy += (1.0 - ease(r)) * 40.0;
+        const bool roll = c.text.anim_in == TextAnim::Roll || c.text.anim_out == TextAnim::Roll;
+        const bool crawl = c.text.anim_in == TextAnim::Crawl || c.text.anim_out == TextAnim::Crawl;
+        if (roll || crawl) {
+            // Whole-clip travel: start just off one edge, finish just off
+            // the opposite edge. Preview and export share this.
+            const double dur = std::max(1e-6, double(c.duration()) / kSecond);
+            const double p = std::clamp(since / dur, 0.0, 1.0);
+            if (roll) {
+                const double visual_y = height - p * (2.0 * height);
+                s.dy += visual_y - c.xf.y;
             }
-            if (c.text.anim_out != TextAnim::None && until < anim) {
-                const double r = until / anim;
-                s.alpha *= std::clamp(r, 0.0, 1.0);
-                if (c.text.anim_out == TextAnim::SlideUp)
-                    s.dy -= (1.0 - ease(r)) * 40.0;
+            if (crawl) {
+                const double visual_x = width - p * (2.0 * width);
+                s.dx += visual_x - c.xf.x;
+            }
+        } else {
+            const double anim = std::min(0.5, double(c.duration()) / kSecond / 3.0);
+            if (anim > 0) {
+                if (c.text.anim_in != TextAnim::None && since < anim) {
+                    const double r = since / anim;
+                    s.alpha *= std::clamp(r, 0.0, 1.0);
+                    if (c.text.anim_in == TextAnim::SlideUp)
+                        s.dy += (1.0 - ease(r)) * 40.0;
+                }
+                if (c.text.anim_out != TextAnim::None && until < anim) {
+                    const double r = until / anim;
+                    s.alpha *= std::clamp(r, 0.0, 1.0);
+                    if (c.text.anim_out == TextAnim::SlideUp)
+                        s.dy -= (1.0 - ease(r)) * 40.0;
+                }
             }
         }
     }

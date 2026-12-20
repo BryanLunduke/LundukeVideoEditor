@@ -660,6 +660,15 @@ bool PreviewPanel::on_overlay_draw(const Cairo::RefPtr<Cairo::Context> &cr) {
         cr->set_line_width(1);
         cr->stroke();
     }
+    if (track_mode_) {
+        const Project &p = editor_.project;
+        const double s = rw / std::max(1, p.width);
+        cr->set_source_rgba(0.30, 0.85, 0.45, 0.95);
+        cr->set_line_width(2);
+        cr->rectangle(rx + track_box_.x * s, ry + track_box_.y * s, track_box_.w * s, track_box_.h * s);
+        cr->stroke();
+        theme::pill(cr, handles_, rx + 10, ry + 10, "Drag a box around the subject", {0.92, 0.94, 0.96}, 8);
+    }
     if (two_up_.on && (two_up_.pa || two_up_.pb)) {
         // FW7: outgoing and incoming frames side by side over the picture.
         cr->save();
@@ -773,10 +782,31 @@ bool PreviewPanel::on_overlay_draw(const Cairo::RefPtr<Cairo::Context> &cr) {
     return false;
 }
 
+void PreviewPanel::set_track_mode(bool on) {
+    track_mode_ = on;
+    track_drag_ = false;
+    handles_.queue_draw();
+}
+
 bool PreviewPanel::on_press(GdkEventButton *e) {
     if (e->button != 1)
         return false;
     handles_.grab_focus();
+    if (track_mode_) {
+        double rx, ry, rw, rh;
+        if (!picture_rect(rx, ry, rw, rh))
+            return true;
+        track_drag_ = true;
+        track_x0_ = e->x;
+        track_y0_ = e->y;
+        const Project &p = editor_.project;
+        track_box_.x = int(std::lround((e->x - rx) / rw * p.width));
+        track_box_.y = int(std::lround((e->y - ry) / rh * p.height));
+        track_box_.w = 8;
+        track_box_.h = 8;
+        handles_.queue_draw();
+        return true;
+    }
     double rx, ry, rw, rh;
     if (compare_ && e->type == GDK_BUTTON_PRESS && picture_rect(rx, ry, rw, rh) &&
         std::fabs(e->x - (rx + rw * split_)) < 14) {
@@ -820,6 +850,19 @@ bool PreviewPanel::on_motion(GdkEventMotion *e) {
     double rx, ry, rw, rh;
     if (!picture_rect(rx, ry, rw, rh))
         return false;
+    if (track_mode_ && track_drag_) {
+        const Project &p = editor_.project;
+        const int x1 = int(std::lround((track_x0_ - rx) / rw * p.width));
+        const int y1 = int(std::lround((track_y0_ - ry) / rh * p.height));
+        const int x2 = int(std::lround((e->x - rx) / rw * p.width));
+        const int y2 = int(std::lround((e->y - ry) / rh * p.height));
+        track_box_.x = std::min(x1, x2);
+        track_box_.y = std::min(y1, y2);
+        track_box_.w = std::max(8, std::abs(x2 - x1));
+        track_box_.h = std::max(8, std::abs(y2 - y1));
+        handles_.queue_draw();
+        return true;
+    }
     if (split_drag_) {
         split_ = std::clamp((e->x - rx) / rw, 0.0, 1.0);
         engine_->set_compare_split(split_);
@@ -899,6 +942,12 @@ bool PreviewPanel::on_motion(GdkEventMotion *e) {
 bool PreviewPanel::on_release(GdkEventButton *) {
     split_drag_ = false;
     guide_x_ = guide_y_ = false;
+    if (track_drag_) {
+        track_drag_ = false;
+        signal_track_box.emit();
+        handles_.queue_draw();
+        return true;
+    }
     if (dragging_) {
         dragging_ = false;
         editor_.end_drag();

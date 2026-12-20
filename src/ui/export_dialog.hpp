@@ -9,6 +9,7 @@
 // a copy of the project, so editing can't change what is being written.
 
 #include "../editor.hpp"
+#include "../engine/export_queue.hpp"
 #include "../engine/exporter.hpp"
 
 #include <gtkmm.h>
@@ -25,6 +26,7 @@ public:
     lve::ExportSettings settings() const;
     std::string last_file() const { return last_file_; }
     bool running() const { return running_; }
+    void show_queue();
 
     sigc::signal<void(double)> signal_progress;
     sigc::signal<void(bool, std::string)> signal_finished;  // ok, path
@@ -56,9 +58,15 @@ private:
     Gtk::FileChooserButton folder_{"Export folder", Gtk::FILE_CHOOSER_ACTION_SELECT_FOLDER};
     Gtk::Expander advanced_{"Advanced settings"};
     Gtk::Grid grid_;
-    Gtk::ComboBoxText format_, size_, fps_, quality_, speed_, audio_, range_, loudness_, look_;
+    Gtk::ComboBoxText format_, size_, fps_, quality_, speed_, audio_, range_, loudness_, look_, captions_;
+    Gtk::CheckButton chapters_{"Embed chapter markers"};
     Gtk::Label estimate_, status_;
     Gtk::Button *export_ = nullptr;
+    Gtk::Button *queue_btn_ = nullptr;
+    Gtk::Box user_presets_{Gtk::ORIENTATION_VERTICAL, 4};
+    void rebuild_user_presets();
+    void add_to_queue();
+    Gtk::Window *queue_win_ = nullptr;
     // Progress.
     Gtk::Label progress_title_, progress_text_;
     Gtk::ProgressBar progress_;
