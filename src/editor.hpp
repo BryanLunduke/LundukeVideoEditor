@@ -15,6 +15,7 @@
 
 #include <atomic>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -160,6 +161,7 @@ private:
     };
     std::mutex import_mutex_;
     std::vector<ImportDone> import_done_;
+    std::map<std::string, std::vector<std::function<void(bool, std::string)>>> import_waiters_;
     std::atomic<int> import_jobs_{0};
     std::atomic<std::uint64_t> import_gen_{1};
     std::vector<std::thread> import_threads_;

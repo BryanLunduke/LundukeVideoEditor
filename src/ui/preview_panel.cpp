@@ -35,7 +35,7 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
     engine_->set_notify([this] { frame_ready_.emit(); });
     frame_ready_.connect(sigc::mem_fun(*this, &PreviewPanel::on_frame));
     area_.on_drawn = [this] { on_drawn(); };
-    area_.set_size_request(240, 135);
+    area_.set_size_request(240, 120);
 
     handles_.add_events(Gdk::BUTTON_PRESS_MASK | Gdk::BUTTON_RELEASE_MASK | Gdk::POINTER_MOTION_MASK);
     handles_.signal_draw().connect(sigc::mem_fun(*this, &PreviewPanel::on_overlay_draw));
@@ -396,8 +396,10 @@ void PreviewPanel::set_compact(bool on) {
         end_->set_visible(!on);
     speed_.set_visible(!on);
     overlay_.set_margin_start(on ? 4 : 14);
-    overlay_.set_margin_top(on ? 6 : 12);
-    overlay_.set_margin_bottom(on ? 6 : 12);
+    overlay_.set_margin_top(on ? 2 : 12);
+    overlay_.set_margin_bottom(on ? 2 : 12);
+    area_.set_size_request(on ? 160 : 240, on ? 72 : 120);
+    set_size_request(-1, on ? 140 : -1);
     if (start_buttons_)
         start_buttons_->set_orientation(on ? Gtk::ORIENTATION_VERTICAL : Gtk::ORIENTATION_HORIZONTAL);
     if (start_sample_)

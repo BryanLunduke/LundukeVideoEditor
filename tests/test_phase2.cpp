@@ -75,9 +75,9 @@ int main() {
         CHECK(p.link(x2, y2));
         // A clip on A1 sits where the partner would land.
         CHECK(p.add_clip(a, media(0, 2 * S, 2 * S)));
-        CHECK(p.close_gap(v, 3 * S, true));
-        CHECK(p.clip(x2)->start == 2 * S);
-        CHECK(p.clip(y2)->start == 4 * S);  // partner stayed
+        CHECK(!p.close_gap(v, 3 * S, true));  // linked partner blocked: stay in sync
+        CHECK(p.clip(x2)->start == 4 * S);
+        CHECK(p.clip(y2)->start == 4 * S);
         CHECK(p.validate().empty());
         (void)x1;
     }

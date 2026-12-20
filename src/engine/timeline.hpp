@@ -344,7 +344,7 @@ struct MediaItem {
     bool has_video = false;
     double fps = 0;
     std::string codecs;  // "H.264 + AAC"
-    bool pending = false;  // probe still running (not saved)
+    bool pending = false;  // probe still running; saved as a path so a Save cannot drop it
     int folder = 0;        // MediaFolder id, 0 = the bin root
     int label = 0;         // 0 none, 1..7 colour labels
     bool favorite = false;
@@ -469,7 +469,8 @@ public:
     bool gap_at(int track_id, Micros at, Micros *gap_start, Micros *gap_end) const;
     // Close the gap under `at` on `track_id`: later clips on that track
     // (and linked partners if with_link) move left by the gap length.
-    // False, changing nothing, if there is no gap or a clip would overlap.
+    // Markers after the gap move with them. False, changing nothing, if
+    // there is no gap or a clip would overlap (linked partners stay in sync).
     bool close_gap(int track_id, Micros at, bool with_link = true);
     // Move every keyframe at timeline time `from` to `to`, clamped inside
     // the clip. Keys of the same property already at `to` are replaced.

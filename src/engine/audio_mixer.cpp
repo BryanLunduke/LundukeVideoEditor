@@ -494,6 +494,19 @@ void AudioMixer::fill(const Track &track, std::int64_t at, int n, float *out) {
         const double pan_r = pan < 0 ? 1.0 + pan : 1.0;
         const Effect *dk = c.effect("duck");
         const bool clip_duck = dk && dk->enabled;
+        ClipState &cst = *states_[c.id];
+        if (clip_duck) {
+            const double amount = effect_value(*dk, "amount");
+            const double attack = effect_value(*dk, "attack");
+            const double release = effect_value(*dk, "release");
+            const bool active = voice_hold_ > 0.02;
+            const double target = active ? std::pow(10.0, -std::max(0.0, amount) / 20.0) : 1.0;
+            const double tau = target < cst.duck_env ? std::max(0.005, attack) : std::max(0.02, release);
+            const double coeff = 1.0 - std::exp(-double(count) / (tau * kRate));
+            cst.duck_env += (target - cst.duck_env) * coeff;
+        } else {
+            cst.duck_env = 1.0;
+        }
         float *dst = out + (a - at) * 2;
         double kg = base;  // volume keyframes, looked up every 32 samples
         for (int i = 0; i < count; ++i) {
@@ -502,7 +515,7 @@ void AudioMixer::fill(const Track &track, std::int64_t at, int n, float *out) {
                 kg = std::max(0.0, c.key_value("volume", c.start + av_rescale(s - cs, kSecond, kRate), c.volume)) * db;
             double g = kg;
             if (clip_duck)
-                g *= duck_env_;
+                g *= cst.duck_env;
             if (s >= ce) {
                 g *= std::max(0.0, 1.0 - double(s - ce) / double(std::max<std::int64_t>(1, tail_fade)));
             } else if (has_fade && s >= cs) {
@@ -561,7 +574,10 @@ FramePtr AudioMixer::next() {
             const Track *t = input_track_[i] ? project_.track(input_track_[i]) : nullptr;
             if (t)
                 fill(*t, pos_, kBlock, blocks[i].data());
-            if (t && project_.audible(*t) && (t->voice || (!any_voice && !t->duck))) {
+            // Sidechain follows unmuted dialogue even when another track is
+            // soloed, so soloing the music bed still lets you hear ducking.
+            // A muted dialogue track does not trigger dips.
+            if (t && !t->muted && (t->voice || (!any_voice && !t->duck))) {
                 if (t->voice || any_duck) {
                     for (float s : blocks[i])
                         voice_peak = std::max(voice_peak, double(std::fabs(s)));

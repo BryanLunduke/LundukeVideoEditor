@@ -80,6 +80,57 @@ void write_settings(std::ostream &out, const ExportSettings &s) {
     out << "chapters=" << int(s.chapters) << "\n";
 }
 
+void apply_setting(ExportSettings &s, const std::string &k, const std::string &v) {
+    if (k == "path")
+        s.path = v;
+    else if (k == "video")
+        s.video = v != "0";
+    else if (k == "audio")
+        s.audio = v != "0";
+    else if (k == "width")
+        s.width = std::atoi(v.c_str());
+    else if (k == "height")
+        s.height = std::atoi(v.c_str());
+    else if (k == "fps_num")
+        s.fps_num = std::atoi(v.c_str());
+    else if (k == "fps_den")
+        s.fps_den = std::max(1, std::atoi(v.c_str()));
+    else if (k == "video_codec")
+        s.video_codec = v;
+    else if (k == "audio_codec")
+        s.audio_codec = v;
+    else if (k == "speed")
+        s.speed = v;
+    else if (k == "profile")
+        s.profile = v;
+    else if (k == "pix_fmt")
+        s.pix_fmt = v;
+    else if (k == "lut")
+        s.lut = v;
+    else if (k == "lut_from_project")
+        s.lut_from_project = v != "0";
+    else if (k == "crf")
+        s.crf = std::atoi(v.c_str());
+    else if (k == "audio_bitrate")
+        s.audio_bitrate = std::atoi(v.c_str());
+    else if (k == "loudnorm")
+        s.loudnorm = v != "0";
+    else if (k == "loudness_target")
+        s.loudness_target = std::atof(v.c_str());
+    else if (k == "true_peak")
+        s.true_peak = std::atof(v.c_str());
+    else if (k == "start")
+        s.start = std::atoll(v.c_str());
+    else if (k == "end")
+        s.end = std::atoll(v.c_str());
+    else if (k == "render_threads")
+        s.render_threads = std::atoi(v.c_str());
+    else if (k == "captions")
+        s.captions = CaptionExport(std::clamp(std::atoi(v.c_str()), 0, 3));
+    else if (k == "chapters")
+        s.chapters = v != "0";
+}
+
 bool read_settings_file(const std::string &path, ExportSettings &s, std::string *preset_id) {
     std::ifstream in(path);
     if (!in)
@@ -95,54 +146,8 @@ bool read_settings_file(const std::string &path, ExportSettings &s, std::string 
         const std::string v = kv_unescape(line.substr(eq + 1));
         if (k == "preset" && preset_id)
             *preset_id = v;
-        else if (k == "path")
-            s.path = v;
-        else if (k == "video")
-            s.video = v != "0";
-        else if (k == "audio")
-            s.audio = v != "0";
-        else if (k == "width")
-            s.width = std::atoi(v.c_str());
-        else if (k == "height")
-            s.height = std::atoi(v.c_str());
-        else if (k == "fps_num")
-            s.fps_num = std::atoi(v.c_str());
-        else if (k == "fps_den")
-            s.fps_den = std::max(1, std::atoi(v.c_str()));
-        else if (k == "video_codec")
-            s.video_codec = v;
-        else if (k == "audio_codec")
-            s.audio_codec = v;
-        else if (k == "speed")
-            s.speed = v;
-        else if (k == "profile")
-            s.profile = v;
-        else if (k == "pix_fmt")
-            s.pix_fmt = v;
-        else if (k == "lut")
-            s.lut = v;
-        else if (k == "lut_from_project")
-            s.lut_from_project = v != "0";
-        else if (k == "crf")
-            s.crf = std::atoi(v.c_str());
-        else if (k == "audio_bitrate")
-            s.audio_bitrate = std::atoi(v.c_str());
-        else if (k == "loudnorm")
-            s.loudnorm = v != "0";
-        else if (k == "loudness_target")
-            s.loudness_target = std::atof(v.c_str());
-        else if (k == "true_peak")
-            s.true_peak = std::atof(v.c_str());
-        else if (k == "start")
-            s.start = std::atoll(v.c_str());
-        else if (k == "end")
-            s.end = std::atoll(v.c_str());
-        else if (k == "render_threads")
-            s.render_threads = std::atoi(v.c_str());
-        else if (k == "captions")
-            s.captions = CaptionExport(std::clamp(std::atoi(v.c_str()), 0, 3));
-        else if (k == "chapters")
-            s.chapters = v != "0";
+        else
+            apply_setting(s, k, v);
     }
     return true;
 }
@@ -179,44 +184,8 @@ std::vector<UserExportPreset> load_user_presets() {
         const std::string v = kv_unescape(line.substr(eq + 1));
         if (k == "name")
             cur.name = v;
-        else if (k == "path")
-            cur.settings.path = v;
-        else if (k == "video")
-            cur.settings.video = v != "0";
-        else if (k == "audio")
-            cur.settings.audio = v != "0";
-        else if (k == "width")
-            cur.settings.width = std::atoi(v.c_str());
-        else if (k == "height")
-            cur.settings.height = std::atoi(v.c_str());
-        else if (k == "fps_num")
-            cur.settings.fps_num = std::atoi(v.c_str());
-        else if (k == "fps_den")
-            cur.settings.fps_den = std::max(1, std::atoi(v.c_str()));
-        else if (k == "video_codec")
-            cur.settings.video_codec = v;
-        else if (k == "audio_codec")
-            cur.settings.audio_codec = v;
-        else if (k == "speed")
-            cur.settings.speed = v;
-        else if (k == "crf")
-            cur.settings.crf = std::atoi(v.c_str());
-        else if (k == "audio_bitrate")
-            cur.settings.audio_bitrate = std::atoi(v.c_str());
-        else if (k == "loudness_target")
-            cur.settings.loudness_target = std::atof(v.c_str());
-        else if (k == "start")
-            cur.settings.start = std::atoll(v.c_str());
-        else if (k == "end")
-            cur.settings.end = std::atoll(v.c_str());
-        else if (k == "captions")
-            cur.settings.captions = CaptionExport(std::clamp(std::atoi(v.c_str()), 0, 3));
-        else if (k == "chapters")
-            cur.settings.chapters = v != "0";
-        else if (k == "profile")
-            cur.settings.profile = v;
-        else if (k == "pix_fmt")
-            cur.settings.pix_fmt = v;
+        else
+            apply_setting(cur.settings, k, v);
     }
     flush();
     return out;
@@ -399,25 +368,27 @@ std::vector<ExportJob> ExportQueue::snapshot() const {
 
 void ExportQueue::worker() {
     for (;;) {
-        ExportJob *job = nullptr;
+        int id = 0;
+        Project project;
+        ExportSettings s;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             for (auto &j : jobs_) {
                 if (j.status == JobStatus::Queued) {
                     j.status = JobStatus::Running;
                     j.progress = 0;
-                    job = &j;
+                    id = j.id;
+                    project = j.project;
+                    s = j.settings;
                     current_id_ = j.id;
                     break;
                 }
             }
         }
-        if (!job)
+        if (!id)
             break;
         if (on_changed)
             on_changed();
-        ExportSettings s = job->settings;
-        const int id = job->id;
         s.progress = [this, id](double f) {
             {
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -429,7 +400,7 @@ void ExportQueue::worker() {
                 on_changed();
             return !stop_.load() && cancel_id_.load() != id;
         };
-        ExportResult r = export_project(job->project, s);
+        ExportResult r = export_project(project, s);
         {
             std::lock_guard<std::mutex> lock(mutex_);
             for (auto &j : jobs_) {

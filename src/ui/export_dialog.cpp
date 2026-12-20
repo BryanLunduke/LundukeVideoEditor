@@ -552,8 +552,81 @@ void ExportDialog::on_format() {
 std::string ExportDialog::extension() const { return format_by_id(format_.get_active_id())->ext; }
 
 
+void ExportDialog::apply_settings_to_ui(const ExportSettings &s) {
+    base_crf_ = s.crf;
+    base_speed_ = s.speed;
+    std::string fmt = "mp4";
+    if (!s.video) {
+        if (s.audio_codec == "flac")
+            fmt = "flac";
+        else if (s.audio_codec == "libmp3lame")
+            fmt = "mp3";
+        else if (s.audio_codec == "pcm_s16le")
+            fmt = "wav";
+        else if (s.audio_codec == "pcm_s24le")
+            fmt = "wav24";
+        else
+            fmt = "opus";
+    } else if (s.video_codec == "libsvtav1" || s.video_codec == "libaom-av1")
+        fmt = "webm-av1";
+    else if (s.video_codec == "libvpx-vp9")
+        fmt = "webm-vp9";
+    else if (s.video_codec == "prores_ks")
+        fmt = s.profile == "hq" ? "prores-422hq" : s.profile == "4444" ? "prores-4444" : "prores-422";
+    else if (s.video_codec == "dnxhd")
+        fmt = s.profile == "dnxhr_hqx" ? "dnxhr-hqx" : "dnxhr-hq";
+    else if (s.video_codec == "libx265" || s.video_codec.find("hevc") != std::string::npos)
+        fmt = "hevc-10bit";
+    else if (s.video_codec == "ffv1")
+        fmt = "ffv1";
+    else if (s.video_codec == "png")
+        fmt = "png-sequence";
+    else if (s.video_codec == "tiff")
+        fmt = "tiff-sequence";
+    else if (s.pix_fmt.find("422") != std::string::npos)
+        fmt = "h264-422-10bit";
+    else if (s.audio_codec == "flac")
+        fmt = "mkv";
+    else if (s.path.size() >= 4 && s.path.substr(s.path.size() - 4) == ".mov")
+        fmt = "mov";
+    if (!format_.set_active_id(fmt))
+        format_.set_active(0);
+    if (s.width > 0)
+        size_.set_active_id(std::to_string(s.width) + "x" + std::to_string(s.height));
+    else
+        size_.set_active_id("0");
+    if (size_.get_active_row_number() < 0)
+        size_.set_active_id("0");
+    if (s.fps_num > 0)
+        fps_.set_active_id(std::to_string(s.fps_num));
+    else
+        fps_.set_active_id("0");
+    if (fps_.get_active_row_number() < 0)
+        fps_.set_active_id("0");
+    quality_.set_active_id("0");
+    speed_.set_active_id(s.speed == "fast" ? "medium" : s.speed);
+    if (speed_.get_active_row_number() < 0)
+        speed_.set_active_id("veryfast");
+    audio_.set_active_id(std::to_string(s.audio_bitrate));
+    if (audio_.get_active_row_number() < 0)
+        audio_.set_active_id("192000");
+    if (s.loudness_target != 0)
+        loudness_.set_active_id(std::to_string(int(s.loudness_target)));
+    else
+        loudness_.set_active_id(s.loudnorm ? "-14" : "0");
+    if (loudness_.get_active_row_number() < 0)
+        loudness_.set_active_id(s.loudnorm ? "-14" : "0");
+    look_.set_active_id(s.lut_from_project && s.lut.empty() ? "project" : "none");
+    if (look_.get_active_row_number() < 0)
+        look_.set_active_id("project");
+    captions_.set_active_id(std::to_string(int(s.captions)));
+    chapters_.set_active(s.chapters);
+    update_estimate();
+}
+
 void ExportDialog::apply_preset(const std::string &id) {
     preset_ = id;
+    user_preset_ = false;
     const ExportSettings s = preset_settings(id);
     base_crf_ = s.crf;
     base_speed_ = s.speed;
@@ -587,7 +660,7 @@ void ExportDialog::apply_preset(const std::string &id) {
 
 
 ExportSettings ExportDialog::settings() const {
-    ExportSettings s = preset_settings(preset_);
+    ExportSettings s = user_preset_ ? user_base_ : preset_settings(preset_);
     const Format *f = format_by_id(format_.get_active_id());
     s.video = *f->vcodec != 0;
     s.audio = true;
@@ -787,13 +860,12 @@ void ExportDialog::rebuild_user_presets() {
         b->set_tooltip_text("Use this saved preset");
         const UserExportPreset copy = p;
         b->signal_clicked().connect([this, copy] {
+            for (auto &[k, ev] : preset_cards_)
+                ev->get_style_context()->remove_class("sel");
             preset_ = copy.id;
-            apply_preset("youtube-1080p");
-            if (copy.settings.width > 0)
-                size_.set_active_id(std::to_string(copy.settings.width) + "x" + std::to_string(copy.settings.height));
-            captions_.set_active_id(std::to_string(int(copy.settings.captions)));
-            chapters_.set_active(copy.settings.chapters);
-            update_estimate();
+            user_preset_ = true;
+            user_base_ = copy.settings;
+            apply_settings_to_ui(copy.settings);
         });
         auto *del = Gtk::manage(new Gtk::Button("Delete"));
         del->get_style_context()->add_class("flat");

@@ -182,8 +182,12 @@ MediaBin::MediaBin(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 6), edi
     media_list_.set_selection_mode(Gtk::SELECTION_NONE);
     titles_scroll_.add(titles_box_);
     transitions_scroll_.add(transitions_box_);
-    for (auto *sc : {&media_scroll_, &titles_scroll_, &transitions_scroll_})
+    for (auto *sc : {&media_scroll_, &titles_scroll_, &transitions_scroll_}) {
         sc->set_policy(Gtk::POLICY_NEVER, Gtk::POLICY_AUTOMATIC);
+        sc->set_min_content_height(40);
+        sc->set_propagate_natural_height(false);
+        sc->set_size_request(-1, 40);
+    }
     media_page_.pack_start(media_scroll_, Gtk::PACK_EXPAND_WIDGET);
 
     // Empty state.
@@ -255,6 +259,30 @@ void MediaBin::set_compact(bool on) {
         }
     }
     set_size_request(on ? 120 : 180, -1);
+    auto hide_lab = [on](Gtk::Widget *w) {
+        auto *btn = dynamic_cast<Gtk::Button *>(w);
+        if (!btn)
+            return;
+        if (auto *box = dynamic_cast<Gtk::Box *>(btn->get_child()))
+            for (auto *ch : box->get_children())
+                if (auto *lab = dynamic_cast<Gtk::Label *>(ch))
+                    lab->set_visible(!on);
+    };
+    hide_lab(up_btn_);
+    hide_lab(folder_btn_);
+    hide_lab(fav_btn_);
+    hide_lab(list_btn_);
+    empty_.set_spacing(on ? 4 : 8);
+    media_page_.set_spacing(on ? 2 : 6);
+    for (auto *sc : {&media_scroll_, &titles_scroll_, &transitions_scroll_})
+        sc->set_size_request(-1, on ? 40 : 80);
+    sort_box_.set_visible(!on);
+    filter_box_.set_visible(!on);
+    crumb_.set_visible(!on);
+    if (empty_hint_)
+        empty_hint_->set_visible(!on);
+    stack_.set_size_request(-1, on ? 80 : -1);
+    set_size_request(on ? 120 : 180, on ? 160 : -1);
 }
 
 void MediaBin::make_draggable(Gtk::Widget &w, const std::string &payload) {

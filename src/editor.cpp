@@ -5,6 +5,7 @@
 #include "engine/media.hpp"
 #include "engine/project_io.hpp"
 
+#include <glib.h>
 #include <glib/gstdio.h>
 #include <signal.h>
 #include <unistd.h>
@@ -30,6 +31,13 @@ std::string now_label() {
     std::time_t t = std::time(nullptr);
     std::strftime(buf, sizeof buf, "%-I:%M %p", std::localtime(&t));
     return buf;
+}
+
+std::string canonical_media_path(const std::string &path) {
+    gchar *c = g_canonicalize_filename(path.c_str(), nullptr);
+    std::string out = c ? c : path;
+    g_free(c);
+    return out;
 }
 
 }  // namespace
@@ -372,9 +380,12 @@ bool Editor::load(const std::string &path, std::string *error, std::vector<std::
     saved_revision_ = project.revision();
     autosaved_revision_ = saved_revision_;
     autosave_time_.clear();
-    for (const auto &m : project.media)
-        if (g_file_test(m.path.c_str(), G_FILE_TEST_EXISTS))
+    for (const auto &m : project.media) {
+        if (m.pending)
+            import_async(m.path);
+        else if (g_file_test(m.path.c_str(), G_FILE_TEST_EXISTS))
             analyzer.add(m);
+    }
     if (remember)
         add_recent(path);
     signal_selection.emit();
@@ -439,32 +450,50 @@ bool Editor::import(const std::string &path, std::string *error) {
 }
 
 void Editor::import_async(const std::string &path, const std::function<void(bool, std::string)> &done) {
-    if (const MediaItem *have = project.media_item(path)) {
-        if (!have->pending) {
-            if (done)
-                done(true, {});
-            return;
+    const std::string canon = canonical_media_path(path);
+    const MediaItem *have = project.media_item(path);
+    if (!have)
+        have = project.media_item(canon);
+    if (!have) {
+        for (const auto &m : project.media)
+            if (canonical_media_path(m.path) == canon) {
+                have = &m;
+                break;
+            }
+    }
+    if (have && !have->pending) {
+        if (done)
+            done(true, {});
+        return;
+    }
+    if (have && have->pending) {
+        if (done) {
+            std::lock_guard<std::mutex> lock(import_mutex_);
+            import_waiters_[have->path].push_back(done);
         }
-    } else {
-        MediaItem stub;
-        stub.path = path;
-        auto slash = path.rfind('/');
-        stub.name = slash == std::string::npos ? path : path.substr(slash + 1);
-        stub.pending = true;
-        stub.codecs = "Reading…";
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            project.add_media(stub);
-            project.touch();
-        }
-        notify_changed();
+        return;
+    }
+    MediaItem stub;
+    stub.path = path;
+    auto slash = path.rfind('/');
+    stub.name = slash == std::string::npos ? path : path.substr(slash + 1);
+    stub.pending = true;
+    stub.codecs = "Reading…";
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        project.add_media(stub);
+        project.touch();
+    }
+    notify_changed();
+    if (done) {
+        std::lock_guard<std::mutex> lock(import_mutex_);
+        import_waiters_[path].push_back(done);
     }
     const std::uint64_t gen = import_gen_.load();
     ++import_jobs_;
-    import_threads_.emplace_back([this, path, done, gen] {
+    import_threads_.emplace_back([this, path, gen] {
         ImportDone r;
         r.path = path;
-        r.done = done;
         r.gen = gen;
         r.ok = probe_media(path, r.item, &r.error);
         {
@@ -489,9 +518,39 @@ void Editor::on_imported() {
         std::lock_guard<std::mutex> lock(import_mutex_);
         done.swap(import_done_);
     }
+    auto take_waiters = [&](const std::string &path) {
+        std::vector<std::function<void(bool, std::string)>> cbs;
+        std::lock_guard<std::mutex> lock(import_mutex_);
+        auto it = import_waiters_.find(path);
+        if (it != import_waiters_.end()) {
+            cbs.swap(it->second);
+            import_waiters_.erase(it);
+        }
+        return cbs;
+    };
     for (auto &r : done) {
+        auto cbs = take_waiters(r.path);
+        if (r.done)
+            cbs.push_back(r.done);
+        auto report = [&](bool ok, const std::string &err) {
+            for (auto &cb : cbs)
+                if (cb)
+                    cb(ok, err);
+        };
         if (r.gen != import_gen_.load())
             continue;
+        bool had_pending = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (const auto &m : project.media)
+                if (m.path == r.path && m.pending)
+                    had_pending = true;
+        }
+        if (!had_pending) {
+            // The placeholder was removed before probing finished.
+            report(false, {});
+            continue;
+        }
         if (!r.ok) {
             edit("Import failed", [&](Project &p) {
                 p.media.erase(std::remove_if(p.media.begin(), p.media.end(),
@@ -499,46 +558,35 @@ void Editor::on_imported() {
                               p.media.end());
                 return true;
             });
-            if (r.done)
-                r.done(false, r.error);
+            report(false, r.error);
             continue;
         }
         r.item.pending = false;
-        // Apply the probed item without a second undo step if the placeholder
-        // is already in the bin: replace it in place, then one undoable import.
         {
             std::lock_guard<std::mutex> lock(mutex);
-            if (MediaItem *m = nullptr; true) {
-                for (auto &x : project.media)
-                    if (x.path == r.path)
-                        m = &x;
-                if (m && m->pending) {
-                    // First video still sets the project size, as import() does.
-                    const bool first_video = r.item.type == MediaType::Video && r.item.width > 0 && project.duration() == 0;
-                    *m = r.item;
-                    if (first_video) {
-                        bool only = true;
-                        for (const auto &x : project.media)
-                            if (x.path != r.path)
-                                only &= x.type != MediaType::Video || x.pending;
-                        if (only) {
-                            project.width = std::clamp(r.item.width & ~1, 16, 8192);
-                            project.height = std::clamp(r.item.height & ~1, 16, 8192);
-                            if (r.item.fps > 1 && r.item.fps <= 120) {
-                                AVRational rr = av_d2q(r.item.fps, 1001000);
-                                project.fps_num = rr.num;
-                                project.fps_den = rr.den;
-                            }
-                        }
-                    }
-                    project.touch();
+            project.media.erase(std::remove_if(project.media.begin(), project.media.end(),
+                                               [&](const MediaItem &m) { return m.path == r.path && m.pending; }),
+                                project.media.end());
+        }
+        const MediaItem item = r.item;
+        edit("Import " + item.name, [&](Project &p) {
+            bool first = item.type == MediaType::Video && item.width > 0 && p.duration() == 0;
+            for (const auto &x : p.media)
+                first &= x.type != MediaType::Video;
+            p.add_media(item);
+            if (first) {
+                p.width = std::clamp(item.width & ~1, 16, 8192);
+                p.height = std::clamp(item.height & ~1, 16, 8192);
+                if (item.fps > 1 && item.fps <= 120) {
+                    AVRational rr = av_d2q(item.fps, 1001000);
+                    p.fps_num = rr.num;
+                    p.fps_den = rr.den;
                 }
             }
-        }
-        analyzer.add(r.item);
-        notify_changed();
-        if (r.done)
-            r.done(true, {});
+            return true;
+        });
+        analyzer.add(item);
+        report(true, {});
     }
 }
 

@@ -1443,12 +1443,19 @@ FramePtr Compositor::render(Micros t) {
     times_.decode_ms = ms_since(t0);
 
     t0 = Clock::now();
-    auto push_all = [&](std::int64_t pts) {
+    auto push_all = [&](std::int64_t pts, Micros timeline_t) {
         for (std::size_t i = 0; i < g->inputs.size(); ++i) {
             if (g->inputs[i].adjust)
                 continue;
             FramePtr f = ref_frame(frames[i].get());
-            f->pts = pts;
+            std::int64_t use = pts;
+            if (g->inputs[i].clip) {
+                const Clip &c = clip_of(g->inputs[i].clip);
+                if (const Effect *st = c.effect("stabilize"); st && st->enabled)
+                    use = av_rescale(c.source_time(timeline_t), 30, kSecond);
+            }
+            f->pts = use;
+            const std::int64_t alpha_pts = use;
             f->pict_type = AV_PICTURE_TYPE_NONE;
             // The graph is built without colour tags (the output conversion
             // states BT.709); untagged frames keep buffersrc from warning
@@ -1458,7 +1465,7 @@ FramePtr Compositor::render(Micros t) {
             check(av_buffersrc_add_frame_flags(g->inputs[i].src, f.get(), AV_BUFFERSRC_FLAG_KEEP_REF), "push frame");
             if (g->inputs[i].alpha) {
                 FramePtr a = ref_frame(g->inputs[i].alpha_frame.get());
-                a->pts = pts;
+                a->pts = alpha_pts;
                 check(av_buffersrc_add_frame_flags(g->inputs[i].alpha, a.get(), AV_BUFFERSRC_FLAG_KEEP_REF),
                       "push alpha");
             }
@@ -1467,12 +1474,12 @@ FramePtr Compositor::render(Micros t) {
     FramePtr out = make_frame();
     int ret;
     try {
-        push_all(g->pts++);
+        push_all(g->pts++, t);
         ret = av_buffersink_get_frame(g->sink, out.get());
         for (int tries = 0; ret == AVERROR(EAGAIN) && tries < 3; ++tries) {
             // Some filters (framesync) wait for one more frame. Feed a repeat
             // and take the first output.
-            push_all(g->pts++);
+            push_all(g->pts++, t);
             ret = av_buffersink_get_frame(g->sink, out.get());
         }
         check(ret, "pull frame");

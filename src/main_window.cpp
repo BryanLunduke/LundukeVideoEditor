@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <memory>
 #include <cstdarg>
 #include <cstring>
 #include <fstream>
@@ -113,7 +114,7 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
 
     root_.pack_start(menubar_, Gtk::PACK_SHRINK);
     root_.pack_start(toolbar_, Gtk::PACK_SHRINK);
-    bin_->set_size_request(180, -1);
+    bin_->set_size_request(120, -1);
     // FW6: the source monitor sits left of the timeline's viewer, hidden
     // until a file is opened in it.
     source_ = std::make_unique<SourceMonitor>();
@@ -160,6 +161,8 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     status_left_.set_xalign(0);
     status_left_.set_ellipsize(Pango::ELLIPSIZE_END);
     status_right_.set_xalign(1);
+    status_right_.set_ellipsize(Pango::ELLIPSIZE_START);
+    status_right_.set_max_width_chars(48);
     status_.pack_start(status_left_, Gtk::PACK_EXPAND_WIDGET);
     status_.pack_end(status_right_, Gtk::PACK_SHRINK);
     status_.pack_end(export_chip_, Gtk::PACK_SHRINK);
@@ -303,10 +306,26 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     // Pane sizes follow the window the first time it is laid out.
     signal_size_allocate().connect([this](Gtk::Allocation &a) {
         apply_compact_layout(a.get_width());
-        if (panes_set_ || a.get_width() < 600)
-            return;
-        panes_set_ = true;
-        restore_layout();
+        if (!panes_set_ && a.get_width() >= 600) {
+            panes_set_ = true;
+            restore_layout();
+        }
+        // Short windows: keep Titles + Video 1 + Audio 1 on screen.
+        status_.set_visible(a.get_height() >= 620);
+        if (panes_set_ && a.get_height() < 700 && timeline_) {
+            Glib::signal_idle().connect_once([this] {
+                if (get_allocated_height() >= 700 || !timeline_)
+                    return;
+                const int vh = vertical_.get_allocated_height();
+                if (vh <= 200)
+                    return;
+                int bar_min = 0, bar_nat = 0;
+                timeline_bar_.get_preferred_height(bar_min, bar_nat);
+                const int need = bar_nat + timeline_->height_to_first_audio() + 6;
+                const int top = std::max(140, vh - std::max(need, 220));
+                vertical_.set_position(top);
+            });
+        }
     });
     for (Gtk::Paned *pn : {&top_left_, &top_right_, &vertical_}) {
         pn->property_position().signal_changed().connect([this] {
@@ -1502,28 +1521,56 @@ void MainWindow::cmd_export_again() {
         hint("Nothing to export: the timeline is empty");
         return;
     }
+    const std::string folder = Glib::path_get_dirname(s.path);
+    if (!Glib::file_test(folder, Glib::FILE_TEST_IS_DIR)) {
+        hint("The export folder is missing: " + folder);
+        cmd_export();
+        return;
+    }
     preview_->pause();
     auto project = editor_.project;
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    Gtk::Dialog prog("Exporting", *this, false);
+    prog.set_modal(true);
+    prog.add_button("Cancel", Gtk::RESPONSE_CANCEL);
+    Gtk::ProgressBar bar;
+    bar.set_size_request(320, -1);
+    prog.get_content_area()->pack_start(bar, Gtk::PACK_SHRINK);
+    Gtk::Label lab("Exporting again to " + Glib::path_get_basename(s.path));
+    lab.set_line_wrap(true);
+    prog.get_content_area()->pack_start(lab, Gtk::PACK_SHRINK);
+    prog.signal_response().connect([&](int) {
+        *cancel = true;
+        prog.hide();
+    });
+    prog.show_all();
     hint("Exporting again to " + Glib::path_get_basename(s.path));
-    std::thread([this, project, s]() mutable {
-        s.progress = [this](double f) {
-            Glib::signal_idle().connect_once([this, f] {
-                char buf[64];
-                std::snprintf(buf, sizeof buf, "Exporting %.0f%%  \u2197", f * 100);
-                export_chip_.set_label(buf);
-                export_chip_.show();
-            });
-            return true;
+    auto result = std::make_shared<ExportResult>();
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    auto frac = std::make_shared<std::atomic<double>>(0);
+    std::thread th([project, s, cancel, result, done, frac]() mutable {
+        s.progress = [cancel, frac](double f) {
+            *frac = f;
+            return !cancel->load();
         };
-        const ExportResult r = export_project(project, s);
-        Glib::signal_idle().connect_once([this, r, path = s.path] {
-            export_chip_.hide();
-            if (r.ok)
-                toast("Exported " + Glib::path_get_basename(path), path);
-            else
-                hint(r.cancelled ? "Export cancelled" : "Export failed: " + r.error);
-        });
-    }).detach();
+        *result = export_project(project, s);
+        *done = true;
+    });
+    while (!done->load()) {
+        bar.set_fraction(std::clamp(frac->load(), 0.0, 1.0));
+        while (Gtk::Main::events_pending())
+            Gtk::Main::iteration();
+        if (!prog.get_visible())
+            *cancel = true;
+        g_usleep(20000);
+    }
+    if (th.joinable())
+        th.join();
+    prog.hide();
+    if (result->ok)
+        toast("Exported " + Glib::path_get_basename(s.path), s.path);
+    else
+        hint(result->cancelled ? "Export cancelled" : "Export failed: " + result->error);
 }
 
 void MainWindow::cmd_export_queue() {
@@ -2044,7 +2091,7 @@ void MainWindow::refresh_sequences() {
     for (int id : p.sequence_ids())
         seq_combo_.append(std::to_string(id), p.sequence_title(id));
     seq_combo_.set_active_id(std::to_string(p.sequence_id));
-    seq_combo_.set_visible(!simple_mode_ && p.sequence_ids().size() > 1);
+    seq_combo_.set_visible(p.sequence_ids().size() > 1);
     seq_updating_ = false;
 }
 
@@ -2825,7 +2872,7 @@ void MainWindow::cmd_select_all() {
 }
 
 void MainWindow::cmd_delete(bool ripple) {
-    if (timeline_ && timeline_->has_key_selection() && !ripple) {
+    if (timeline_ && timeline_->has_key_selection()) {
         cmd_delete_key();
         return;
     }
@@ -3952,15 +3999,12 @@ void MainWindow::apply_interface_mode() {
     vis(zebras_item_);
     vis(false_item_);
     if (simple) {
-        seq_combo_.set_visible(false);
         if (scopes_)
             scopes_->hide();
         preview_->set_exposure_overlay("off");
-    } else {
-        refresh_sequences();
-        seq_key_.clear();
-        refresh_sequences();
     }
+    seq_key_.clear();
+    refresh_sequences();
     commands_.clear();
     for (auto *w : palette_list_.get_children())
         palette_list_.remove(*w);
@@ -3970,6 +4014,10 @@ void MainWindow::apply_interface_mode() {
 
 void MainWindow::apply_compact_layout(int width) {
     const bool compact = width < 1400;
+    if (compact)
+        get_style_context()->add_class("compact-ui");
+    else
+        get_style_context()->remove_class("compact-ui");
     auto hide_labels = [compact](Gtk::Widget *w) {
         auto *btn = dynamic_cast<Gtk::Button *>(w);
         if (!btn)
@@ -4003,7 +4051,9 @@ void MainWindow::apply_compact_layout(int width) {
         bin_->set_compact(compact);
     if (inspector_)
         inspector_->set_compact(compact);
-    timeline_box_.set_size_request(-1, compact ? 160 : 220);
+    if (timeline_)
+        timeline_->set_compact(compact);
+    timeline_box_.set_size_request(-1, compact ? 298 : 220);
 }
 
 void MainWindow::set_focus_mode(bool on) {
@@ -4024,14 +4074,15 @@ void MainWindow::restore_layout() {
     top_left_.set_position(app_settings::get_int("bin-width", 250));
     top_right_.set_position(std::max(300, app_settings::get_int("preview-width", w - 250 - 380)));
     const int saved_top = app_settings::get_int("top-height", -1);
-    vertical_.set_position(std::clamp(saved_top >= 0 ? saved_top : int(h * 0.52), 200, std::max(200, h - 180)));
+    vertical_.set_position(std::clamp(saved_top >= 0 ? saved_top : (h < 700 ? default_top_height(std::max(h, 1)) : int(h * 0.52)),
+                                     120, std::max(120, h - 160)));
     if (saved_top < 0) {
         // Nothing saved: once the panes have their real size, make room for
         // the timeline's tracks (review-1 V3).
         Glib::signal_timeout().connect_once(
             [this] {
                 const int vh = vertical_.get_allocated_height();
-                if (vh > 400)
+                if (vh > 200)
                     vertical_.set_position(default_top_height(vh));
             },
             250);
@@ -4044,6 +4095,9 @@ int MainWindow::default_top_height(int h) {
     int bar_min = 0, bar_nat = 0;
     timeline_bar_.get_preferred_height(bar_min, bar_nat);
     const int need = bar_nat + timeline_->height_to_first_audio() + 6;
+    // Short windows (~800x600): keep Titles + Video 1 + Audio 1 on screen.
+    if (h < 700)
+        return std::max(120, h - need);
     return std::max(std::min(int(h * 0.52), h - need), std::min(220, int(h * 0.52)));
 }
 

@@ -147,14 +147,16 @@ std::string stab_cache_path(const std::string &media) {
     gchar *dir = g_build_filename(base ? base : "/tmp", "lunduke-video-editor", "stab", nullptr);
     g_mkdir_with_parents(dir, 0755);
     gchar *file = g_strdup_printf("%s/%s-%lld-%lld.trf", dir, sum ? sum : "x", mtime, size);
-    std::string out = file;
+    std::string out_path = file;
     g_free(file);
     g_free(dir);
     g_free(sum);
-    return out;
+    return out_path;
 }
 
-// First pass of vidstab: write a transforms file for this media path.
+// First pass of vidstab: write a transforms file for the whole media file.
+// PTS follow source time (1/30 s) so a trimmed clip can look up the same
+// transform as the untrimmed clip at that source time.
 bool write_vidstab(const std::string &media, const std::string &trf) {
     if (g_file_test(trf.c_str(), G_FILE_TEST_EXISTS))
         return true;
@@ -183,13 +185,12 @@ bool write_vidstab(const std::string &media, const std::string &trf) {
         const Micros dur = std::max<Micros>(src.duration(), kSecond / 10);
         const Micros step = kSecond / 15;
         FramePtr got = make_frame();
-        std::int64_t pts = 0;
         for (Micros t = 0; t < dur; t += step) {
             const AVFrame *f = src.frame_at(t);
             if (!f)
                 break;
             FramePtr copy = ref_frame(f);
-            copy->pts = pts++;
+            copy->pts = av_rescale(t, 30, kSecond);
             if (av_buffersrc_add_frame_flags(in, copy.get(), 0) < 0)
                 break;
             while (av_buffersink_get_frame(out, got.get()) >= 0)

@@ -464,6 +464,10 @@ void Writer::write_chapters(const WriterOptions &o) {
             continue;
         marks.push_back(m);
     }
+    std::sort(marks.begin(), marks.end(), [](const Marker &a, const Marker &b) { return a.time < b.time; });
+    marks.erase(std::unique(marks.begin(), marks.end(),
+                            [](const Marker &a, const Marker &b) { return a.time == b.time; }),
+                marks.end());
     if (marks.empty())
         return;
     fmt_->nb_chapters = unsigned(marks.size());
@@ -495,8 +499,16 @@ void Writer::write_subtitles() {
         const Micros start = c.start;  // already shifted by the exporter
         const Micros end = std::max(c.end, start + 1);
         std::string ass = "0,0,Default,,0,0,0,,";
-        for (char ch : c.text)
-            ass += ch == '\n' ? "\\N" : std::string(1, ch);
+        for (char ch : c.text) {
+            if (ch == '\n') {
+                ass += "\\N";
+            } else if (ch == '\\' || ch == '{' || ch == '}') {
+                ass += '\\';
+                ass += ch;
+            } else {
+                ass += ch;
+            }
+        }
         AVSubtitleRect rect{};
         rect.type = SUBTITLE_ASS;
         rect.ass = av_strdup(ass.c_str());

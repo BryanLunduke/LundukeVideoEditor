@@ -73,7 +73,13 @@ public:
     bool has_key_selection() const { return key_clip_ > 0 && key_time_ >= 0; }
     int key_clip() const { return key_clip_; }
     lve::Micros key_time() const { return key_time_; }
+    const std::string &key_prop() const { return key_prop_; }
     void clear_key_selection();
+    // Drop an in-progress drag so a sequence switch cannot restore the old snapshot.
+    void abort_drag();
+    void set_compact(bool on);
+    // Tests: pretend a clip drag is underway from the current project.
+    void begin_test_drag(int clip_id);
     // Jump the playhead to the previous (-1) or next (+1) keyframe on the
     // selected clip. False if there is none.
     bool jump_key(int dir);
@@ -94,6 +100,7 @@ private:
         std::string short_name;
     };
     bool fit_pending_ = false;
+    bool compact_ = false;
     enum class Drag { None, Scrub, Move, TrimIn, TrimOut, Volume, Box, MoveMany, FadeIn, FadeOut, VolPoint, Key, Roll, Slip, Slide };
     // The last roll / slip / slide target (for numeric trims).
     Drag trim_mode_ = Drag::None;
@@ -120,6 +127,7 @@ private:
     int key_diamond_at(double x, int y, lve::Micros *kt) const;
     int key_clip_ = 0;
     lve::Micros key_time_ = -1;
+    std::string key_prop_;  // empty = every property at that time; "volume" for a volume point
     lve::Micros drag_key_from_ = -1;
     // Where a clip's fade handles sit.
     void fade_handles(const lve::Clip &c, const Row &r, double *in_x, double *out_x, double *cy) const;

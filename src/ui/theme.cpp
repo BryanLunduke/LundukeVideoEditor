@@ -142,6 +142,8 @@ infobar { background-color: @lve_card; }
 
 /* App areas */
 .lve-toolbar { background-color: @lve_panel; border-bottom: 1px solid @lve_border; padding: 5px 10px; }
+.compact-ui .lve-toolbar { padding: 2px 6px; }
+.compact-ui .lve-status { padding: 0 8px; }
 .lve-project-name { font-weight: bold; font-size: 10.5pt; color: @lve_text; }
 .chip { background-color: @lve_field; border-radius: 9px; padding: 1px 9px; color: @lve_dim; font-size: 8.5pt; }
 .chip-ok { background-color: #24402b; color: #7be08f; }

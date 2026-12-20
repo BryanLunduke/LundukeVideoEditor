@@ -1,7 +1,7 @@
 project(
   'lunduke-video-editor',
   'cpp',
-  version: '0.6.0',
+  version: '0.6.0~fix-1',
   license: 'GPL-3.0-or-later',
   meson_version: '>=0.56.0',
   default_options: [
@@ -661,6 +661,34 @@ test_phase4_ui = executable(
   install: false,
 )
 test('phase4_ui', test_phase4_ui, timeout: 60)
+
+# Audit regressions: queue, loudness, presets, close-gap, stabilize, ducking,
+# subtitles, chapters, tracker bake, pending media.
+test_audit_fixes = executable(
+  'test_audit_fixes',
+  files('tests/test_audit_fixes.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('audit_fixes', test_audit_fixes, timeout: 300, is_parallel: false)
+
+test_audit_ui = executable(
+  'test_audit_ui',
+  files(
+    'tests/test_audit_ui.cpp',
+    'src/editor.cpp',
+    'src/ui/timeline_view.cpp',
+    'src/ui/inspector.cpp',
+    'src/ui/colour_panel.cpp',
+    'src/ui/widgets.cpp',
+    'src/ui/glyphs.cpp',
+    'src/ui/theme.cpp',
+    'src/ui/render_util.cpp',
+  ),
+  dependencies: [gtkmm_dep, gdk_x11_dep, engine_dep, epoxy_dep, thread_dep],
+  install: false,
+)
+test('audit_ui', test_audit_ui, timeout: 60)
 
 # Fix 1: source monitor sound (shuttle resampling, the clock the picture follows).
 test_source_sound = executable(

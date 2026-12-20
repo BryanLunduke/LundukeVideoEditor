@@ -323,6 +323,13 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
             g_unlink(tmp.c_str());
         }
     };
+    std::thread loud_thread;
+    std::atomic<bool> loud_cancel{false};
+    auto join_loudness = [&] {
+        loud_cancel = true;
+        if (loud_thread.joinable())
+            loud_thread.join();
+    };
     try {
         if (s.path.empty())
             throw AvError("no file name");
@@ -380,7 +387,10 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
         if (s.video && (s.captions == CaptionExport::Soft || s.captions == CaptionExport::Both) && !seq) {
             auto cues = caption_cues(project);
             const Track *ct = project.track(caption_track(project));
-            if (ct && !ct->hidden && !cues.empty()) {
+            // Soft subtitles are a separate stream the player can toggle, so a
+            // hidden captions track still writes them. Burn-in stays off while
+            // the track is hidden (project_for_caption_export / compositor).
+            if (ct && !cues.empty()) {
                 std::vector<Cue> clipped;
                 for (Cue c : cues) {
                     if (c.end <= start || c.start >= end)
@@ -483,8 +493,6 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
         const double target = s.loudness_target != 0 ? s.loudness_target : s.loudnorm ? -14.0 : 0.0;
         const double share = s.audio && target != 0 ? 0.15 : 0.0;  // of the progress bar
         std::string post;
-        std::thread loud_thread;
-        std::atomic<bool> loud_cancel{false};
         Loudness loud_measured;
         auto finish_loudness = [&] {
             if (share <= 0)
@@ -510,6 +518,15 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
                 }
             }
         };
+        struct LoudJoin {
+            std::thread &th;
+            std::atomic<bool> &cancel;
+            ~LoudJoin() {
+                cancel = true;
+                if (th.joinable())
+                    th.join();
+            }
+        } loud_join{loud_thread, loud_cancel};
         if (share > 0 && s.video) {
             // Round 2: measure loudness beside the video render instead of
             // a full audio pass first.
@@ -697,9 +714,7 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
             r.seconds_of_video = double(audio_samples) / AudioMixer::kRate;
         }
         if (r.cancelled) {
-            loud_cancel = true;
-            if (loud_thread.joinable())
-                loud_thread.join();
+            join_loudness();
             writer.reset();
             wav.reset();
             discard();
@@ -731,10 +746,12 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
             r.ok = true;
         }
     } catch (const std::exception &e) {
+        join_loudness();
         if (!r.cancelled)
             r.error = e.what();
         discard();
     }
+    join_loudness();
     r.wall_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     r.realtime_factor = r.wall_seconds > 0 ? r.seconds_of_video / r.wall_seconds : 0;
     return r;
