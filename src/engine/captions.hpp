@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// Captions: SubRip (.srt) files in and out, and the captions track.
+// Captions: SubRip (.srt) and WebVTT (.vtt) files in and out, and the captions track.
 // A caption is a text clip on a captions track (see Track::captions); the
 // compositor draws it in the track's caption style, so the preview and the
 // burned-in export look the same.
@@ -24,6 +24,13 @@ struct Cue {
 std::vector<Cue> parse_srt(const std::string &text, int *skipped = nullptr);
 std::string write_srt(const std::vector<Cue> &cues);
 std::string srt_time(Micros t);  // 00:01:02,345
+
+// WebVTT: "WEBVTT" header, '.' before the milliseconds, optional hours.
+std::vector<Cue> parse_vtt(const std::string &text, int *skipped = nullptr);
+std::string write_vtt(const std::vector<Cue> &cues);
+std::string vtt_time(Micros t);  // 00:01:02.345
+// .vtt / WEBVTT header -> parse_vtt, otherwise parse_srt.
+std::vector<Cue> parse_captions(const std::string &text, const std::string &path = "", int *skipped = nullptr);
 
 // The first captions track, or 0.
 int caption_track(const Project &project);

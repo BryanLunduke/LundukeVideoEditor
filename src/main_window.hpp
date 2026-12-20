@@ -86,6 +86,9 @@ private:
     bool cmd_save_as();
     void cmd_import();
     void cmd_export();
+    void cmd_export_again();
+    void cmd_export_queue();
+    void cmd_track_motion();
     void cmd_project_settings();
     void cmd_split();
     void cmd_speed(double speed);

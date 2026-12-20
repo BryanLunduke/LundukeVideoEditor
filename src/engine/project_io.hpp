@@ -15,10 +15,11 @@ namespace lve {
 
 // Format 2 adds clip speed, freeze frames, keyframes and captions. Format 3
 // adds sequences, grades and interpret. Format 4 adds media-bin folders,
-// labels, favourites, clip pan and track ducking. A file that uses none of
-// the later features is still written as the oldest format that fits, so
-// older versions open it; they refuse a newer format with a clear message.
-constexpr int kProjectFormat = 4;
+// labels, favourites, clip pan and track ducking. Format 5 adds rolling and
+// crawling title animations. A file that uses none of the later features is
+// still written as the oldest format that fits, so older versions open it;
+// they refuse a newer format with a clear message.
+constexpr int kProjectFormat = 5;
 int project_format_needed(const Project &project);
 // Fold old Volume (dB) effects into clip volume; returns how many.
 int fold_volume_effects(Project &project);

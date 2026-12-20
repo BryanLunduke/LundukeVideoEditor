@@ -123,6 +123,14 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
     hspacer_.set_size_request(kHeaderWidth, -1);
     hbar_.pack_start(hspacer_, Gtk::PACK_SHRINK);
     hbar_.pack_start(hscroll_, Gtk::PACK_EXPAND_WIDGET);
+    minimap_.set_size_request(-1, 28);
+    minimap_.set_tooltip_text("Overview of the whole sequence: drag the window to pan, drag an edge to zoom");
+    minimap_.add_events(Gdk::BUTTON_PRESS_MASK | Gdk::BUTTON_RELEASE_MASK | Gdk::POINTER_MOTION_MASK);
+    minimap_.signal_draw().connect(sigc::mem_fun(*this, &TimelineView::on_minimap_draw));
+    minimap_.signal_button_press_event().connect(sigc::mem_fun(*this, &TimelineView::on_minimap_press));
+    minimap_.signal_button_release_event().connect(sigc::mem_fun(*this, &TimelineView::on_minimap_release));
+    minimap_.signal_motion_notify_event().connect(sigc::mem_fun(*this, &TimelineView::on_minimap_motion));
+    pack_start(minimap_, Gtk::PACK_SHRINK);
     pack_start(vscroll_, Gtk::PACK_EXPAND_WIDGET);
     pack_start(hbar_, Gtk::PACK_SHRINK);
 
@@ -175,6 +183,7 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
         // Only the playhead moved: the cached clip layer stays valid
         // (review-1 P2), so just repaint.
         canvas_.queue_draw();
+        minimap_.queue_draw();
     });
     media_conn_ = editor_.signal_media.connect([this] {
         thumbs_.clear();
@@ -2671,4 +2680,119 @@ bool TimelineView::trim_by_frames(int frames, std::string *what) {
         *what = b;
     }
     return ok;
+}
+
+MinimapMap TimelineView::minimap_map() const {
+    MinimapMap m;
+    m.duration = std::max<Micros>(editor_.project.duration(), kSecond);
+    m.width = std::max(1, minimap_.get_allocated_width());
+    m.scroll = hadj_ ? hadj_->get_value() : 0;
+    m.pps = pps_;
+    m.canvas_w = std::max(1, canvas_.get_allocated_width());
+    return m;
+}
+
+void TimelineView::minimap_pan_to(double x) {
+    MinimapMap m = minimap_map();
+    double vx = 0, vw = 0;
+    m.viewport(vx, vw);
+    hadj_->set_value(m.scroll_for_viewport_x(x - vw / 2));
+    redraw();
+    minimap_.queue_draw();
+}
+
+void TimelineView::minimap_zoom_to(double left, double right) {
+    MinimapMap m = minimap_map();
+    double pps = pps_, scroll = 0;
+    m.zoom_viewport(left, right, pps, scroll);
+    pps_ = pps;
+    update_scroll();
+    hadj_->set_value(scroll);
+    redraw();
+    signal_zoom_changed.emit(pps_);
+    minimap_.queue_draw();
+}
+
+bool TimelineView::on_minimap_draw(const Cairo::RefPtr<Cairo::Context> &cr) {
+    const int w = minimap_.get_allocated_width();
+    const int h = minimap_.get_allocated_height();
+    cr->set_source_rgb(0.08, 0.09, 0.11);
+    cr->rectangle(0, 0, w, h);
+    cr->fill();
+    const Project &p = editor_.project;
+    MinimapMap map = minimap_map();
+    map.width = w;
+    int row = 0;
+    const int rows = std::max(1, int(p.tracks.size()));
+    const double rh = std::max(2.0, double(h - 4) / rows);
+    for (const Track &t : p.tracks) {
+        const double y = 2 + row * rh;
+        for (const Clip &c : t.clips) {
+            const double x0 = map.x_of(c.start);
+            const double x1 = map.x_of(c.end());
+            if (t.kind == TrackKind::Audio)
+                cr->set_source_rgb(0.28, 0.55, 0.42);
+            else if (t.kind == TrackKind::Overlay)
+                cr->set_source_rgb(0.72, 0.62, 0.28);
+            else
+                cr->set_source_rgb(0.32, 0.48, 0.72);
+            cr->rectangle(x0, y, std::max(1.0, x1 - x0), std::max(1.5, rh - 1));
+            cr->fill();
+        }
+        ++row;
+    }
+    double vx = 0, vw = 0;
+    map.viewport(vx, vw);
+    cr->set_source_rgba(0.30, 0.85, 0.45, 0.18);
+    cr->rectangle(vx, 0, vw, h);
+    cr->fill();
+    cr->set_source_rgba(0.30, 0.85, 0.45, 0.9);
+    cr->set_line_width(1.5);
+    cr->rectangle(vx + 0.5, 0.5, std::max(2.0, vw - 1), h - 1);
+    cr->stroke();
+    const double px = map.x_of(editor_.playhead());
+    cr->set_source_rgb(0.95, 0.35, 0.32);
+    cr->set_line_width(1);
+    cr->move_to(px + 0.5, 0);
+    cr->line_to(px + 0.5, h);
+    cr->stroke();
+    return true;
+}
+
+bool TimelineView::on_minimap_press(GdkEventButton *e) {
+    if (e->button != 1)
+        return false;
+    MinimapMap map = minimap_map();
+    double vx = 0, vw = 0;
+    map.viewport(vx, vw);
+    mini_x0_ = e->x;
+    if (std::fabs(e->x - vx) <= 5)
+        mini_drag_ = MiniDrag::Left;
+    else if (std::fabs(e->x - (vx + vw)) <= 5)
+        mini_drag_ = MiniDrag::Right;
+    else {
+        mini_drag_ = MiniDrag::Pan;
+        minimap_pan_to(e->x);
+    }
+    return true;
+}
+
+bool TimelineView::on_minimap_motion(GdkEventMotion *e) {
+    if (mini_drag_ == MiniDrag::None)
+        return false;
+    MinimapMap map = minimap_map();
+    double vx = 0, vw = 0;
+    map.viewport(vx, vw);
+    if (mini_drag_ == MiniDrag::Pan)
+        minimap_pan_to(e->x);
+    else if (mini_drag_ == MiniDrag::Left)
+        minimap_zoom_to(e->x, vx + vw);
+    else if (mini_drag_ == MiniDrag::Right)
+        minimap_zoom_to(vx, e->x);
+    return true;
+}
+
+bool TimelineView::on_minimap_release(GdkEventButton *) {
+    mini_drag_ = MiniDrag::None;
+    return true;
 }

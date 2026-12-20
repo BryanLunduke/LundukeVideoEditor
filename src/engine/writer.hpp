@@ -6,9 +6,12 @@
 // .opus, .wav); the codecs are chosen by name.
 
 #include "av.hpp"
+#include "captions.hpp"
 #include "colour.hpp"
+#include "timeline.hpp"
 
 #include <string>
+#include <vector>
 
 namespace lve {
 
@@ -39,6 +42,15 @@ struct WriterOptions {
     // tags written to the file. The default is the working space.
     AVPixelFormat pix_fmt = AV_PIX_FMT_YUV420P;
     ColourTags colour{AVCOL_SPC_BT709, AVCOL_RANGE_MPEG, AVCOL_PRI_BT709, AVCOL_TRC_BT709};
+    // Soft subtitle stream: mov_text (MP4/MOV), srt (MKV) or webvtt (WebM).
+    // Empty codec = no subtitle stream. Cues are written in finish().
+    std::string subtitle_codec;
+    std::vector<Cue> subtitles;
+    Micros subtitle_origin = 0;  // export start; cue times are shifted by this
+    // Container chapters (AVChapter). Empty = none.
+    std::vector<Marker> chapters;
+    Micros chapter_origin = 0;
+    Micros chapter_end = -1;
 };
 
 class Writer {
@@ -57,6 +69,7 @@ public:
     bool has_video() const { return venc_ != nullptr; }
     bool has_audio() const { return aenc_ != nullptr; }
     void finish();
+    bool has_subtitles() const { return sst_ != nullptr; }
 
     // Is this encoder in the FFmpeg we run on?
     static bool encoder_available(const std::string &name);
@@ -77,6 +90,11 @@ private:
     AVCodecContext *aenc_ = nullptr;
     AVStream *vst_ = nullptr;
     AVStream *ast_ = nullptr;
+    AVStream *sst_ = nullptr;
+    AVCodecContext *senc_ = nullptr;
+    std::vector<Cue> pending_subs_;
+    void write_subtitles();
+    void write_chapters(const WriterOptions &o);
     AVPacket *pkt_ = nullptr;
     AVBufferRef *hw_device_ = nullptr;  // VA-API
     AVBufferRef *hw_frames_ = nullptr;

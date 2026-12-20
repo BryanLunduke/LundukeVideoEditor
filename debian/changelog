@@ -1,3 +1,14 @@
+lunduke-video-editor (0.6.0~feat-4) UNRELEASED; urgency=medium
+
+  * Phase 4 export, tracking and credits (dev/test build):
+    - Export queue, saved user presets and Export Again.
+    - Soft subtitle tracks (mov_text / SRT / WebVTT) and WebVTT import/export.
+    - Timeline markers as MP4/MOV/MKV chapters, and a timeline minimap.
+    - Motion tracking that bakes X/Y keys onto a title or image overlay.
+    - Rolling and crawling credits, and Smooth slow motion on the Speed card.
+
+ -- Bryan Lunduke <bryanlunduke@gmail.com>  Sat, 19 Dec 2026 23:50:00 +0000
+
 lunduke-video-editor (0.6.0~feat-3) UNRELEASED; urgency=medium
 
   * Phase 3 effects, clip audio tools and media bin (dev/test build):

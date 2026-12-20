@@ -39,7 +39,7 @@ Glib::RefPtr<Gdk::Pixbuf> frame_pixbuf(const Project &p, Micros t, int width, bo
 }
 
 const std::vector<std::string> &title_presets() {
-    static const std::vector<std::string> v = {"Lower third", "Title card", "Caption", "End slate"};
+    static const std::vector<std::string> v = {"Lower third", "Title card", "Caption", "End slate", "Rolling Credits"};
     return v;
 }
 
@@ -71,6 +71,15 @@ Clip title_preset(const std::string &preset, const Project &p, Micros t, double 
         s.size = 72;
         s.align = 1;
         s.anim_in = TextAnim::SlideUp;
+    } else if (preset == "Rolling Credits") {
+        s.text = "Rolling Credits\nDirected by\nEdited by\nMusic by";
+        s.size = 48;
+        s.align = 1;
+        s.box = false;
+        s.accent = 0;
+        s.anim_in = TextAnim::Roll;
+        s.anim_out = TextAnim::None;
+        c.out = 8 * kSecond;
     } else {  // Lower third
         s.text = "Name Here\nTitle or topic";
         s.anim_in = TextAnim::SlideUp;

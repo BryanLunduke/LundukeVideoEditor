@@ -8,6 +8,7 @@
 #include "../editor.hpp"
 #include "../preview/preview_area.hpp"
 #include "../preview/preview_engine.hpp"
+#include "../engine/tracker.hpp"
 #include "widgets.hpp"
 
 #include <gtkmm.h>
@@ -60,6 +61,11 @@ public:
     // Arrow keys nudge the selected picture when the preview has focus.
     bool picture_focused() const { return handles_.has_focus(); }
     bool nudge(int dx, int dy);
+    // Motion tracking: drag a box on the picture. Project pixels.
+    void set_track_mode(bool on);
+    bool track_mode() const { return track_mode_; }
+    lve::TrackBox track_box() const { return track_box_; }
+    sigc::signal<void()> signal_track_box;
 
     sigc::signal<void()> signal_fullscreen;
     sigc::signal<void()> signal_edit_text;  // double-click a text clip
@@ -149,6 +155,10 @@ private:
     lve::Transform drag_base_;
     Box drag_box_;
     bool dragging_ = false;
+    bool track_mode_ = false;
+    bool track_drag_ = false;
+    lve::TrackBox track_box_{0, 0, 64, 64};
+    double track_x0_ = 0, track_y0_ = 0;
 
     std::uint64_t shown_seek_ = 0;
     std::chrono::steady_clock::time_point seek_time_{}, edit_time_{};

@@ -722,7 +722,8 @@ void MediaBin::build_titles() {
         static const std::map<std::string, std::string> kAbout = {{"Lower third", "Name and role, bottom left"},
                                                                  {"Title card", "Big centred title"},
                                                                  {"Caption", "One line, bottom centre"},
-                                                                 {"End slate", "Thanks and a link"}};
+                                                                 {"End slate", "Thanks and a link"},
+                                                                 {"Rolling Credits", "Scrolls up the picture"}};
         auto ab = kAbout.find(name);
         auto *d = Gtk::manage(new Gtk::Label(ab != kAbout.end() ? ab->second : ""));
         d->set_xalign(0);

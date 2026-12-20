@@ -6,6 +6,7 @@
 // next to the target and renames it at the end, so a cancelled or failed
 // export never leaves half a file or damages an older one.
 
+#include "captions.hpp"
 #include "loudness.hpp"
 #include "timeline.hpp"
 #include "writer.hpp"
@@ -16,6 +17,10 @@
 #include <vector>
 
 namespace lve {
+
+// Captions: 0 burn them into the picture (as before), 1 mux a soft
+// subtitle stream, 2 both, 3 leave them out.
+enum class CaptionExport { Burn = 0, Soft = 1, Both = 2, None = 3 };
 
 struct ExportSettings {
     std::string path;
@@ -47,6 +52,12 @@ struct ExportSettings {
     // the encoder, two when frames are slow to render), 1 = the single loop
     // of earlier versions, 2..8 = that many workers.
     int render_threads = 0;
+    // Captions: burn them into the picture (the default, as before), mux a
+    // soft subtitle stream, both, or leave them out.
+    CaptionExport captions = CaptionExport::Burn;
+    // Timeline markers as container chapters (MP4 / MOV / MKV). On unless
+    // the dialog turns it off; ignored when there are no markers.
+    bool chapters = true;
     // Called after each frame (or audio block) with 0..1; return false to cancel.
     std::function<bool(double)> progress;
 };

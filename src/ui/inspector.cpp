@@ -49,7 +49,7 @@ Gtk::ScrolledWindow *scroller(Gtk::Widget &child) {
     return sc;
 }
 
-const char *kAnimNames[] = {"None", "Fade", "Slide up"};
+const char *kAnimNames[] = {"None", "Fade", "Slide up", "Roll", "Crawl"};
 constexpr int kThumbW = 84;
 
 // Text colours offered as swatches (ARGB). LCOS green first.
@@ -514,6 +514,25 @@ void Inspector::build_clip_tab() {
     speed_note_.set_max_width_chars(16);
     speed_note_.get_style_context()->add_class("dim-label");
     spb.pack_start(speed_note_, Gtk::PACK_SHRINK);
+    smooth_.append("0", "Off");
+    smooth_.append("1", "Blend");
+    smooth_.append("2", "Optical Flow");
+    smooth_.set_tooltip_text("Smooth slow motion: fill in missing frames when the clip plays below 100%");
+    smooth_.signal_changed().connect([this] {
+        if (syncing_)
+            return;
+        const int v = std::atoi(smooth_.get_active_id().c_str());
+        change("Smooth slow motion", [v](Project &, Clip &c) { c.interp.motion = v; });
+    });
+    auto *smooth_row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
+    smooth_row->pack_start(*row_label("Smooth slow motion"), Gtk::PACK_SHRINK);
+    smooth_row->pack_start(smooth_, Gtk::PACK_EXPAND_WIDGET);
+    spb.pack_start(*smooth_row, Gtk::PACK_SHRINK);
+    smooth_note_.set_xalign(0);
+    smooth_note_.set_line_wrap(true);
+    smooth_note_.set_max_width_chars(18);
+    smooth_note_.get_style_context()->add_class("dim-label");
+    spb.pack_start(smooth_note_, Gtk::PACK_SHRINK);
     freeze_btn_ = glyph::button("pause", "Hold the frame under the playhead for 2 seconds (F)", "Freeze Frame", "ghost");
     freeze_btn_->signal_clicked().connect([this] { signal_freeze.emit(); });
     spb.pack_start(*freeze_btn_, Gtk::PACK_SHRINK);
@@ -917,7 +936,7 @@ void Inspector::build_text_tab() {
     // Animate.
     auto *anim = Gtk::manage(new Card("Animate"));
     auto *arow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 5; ++i) {
         anim_in_.append(std::to_string(i), kAnimNames[i]);
         anim_out_.append(std::to_string(i), kAnimNames[i]);
     }
@@ -1063,6 +1082,18 @@ void Inspector::sync() {
                                          : "The sound keeps its pitch.");
         else
             speed_note_.set_text("Slow or fast motion. The sound keeps its pitch.");
+        smooth_.set_visible(c->hold == 0);
+        smooth_.set_active_id(std::to_string(c->interp.motion));
+        if (c->hold == 0 && c->speed < 0.999) {
+            smooth_note_.set_visible(true);
+            smooth_note_.set_text(c->interp.motion == 2
+                                      ? "Optical Flow makes new frames from the motion. Slow; export renders it first."
+                                  : c->interp.motion == 1
+                                      ? "Blend mixes neighbouring frames so slow motion looks smoother."
+                                      : "Below 100% the picture can look jumpy. Blend or Optical Flow fills in frames.");
+        } else {
+            smooth_note_.set_visible(false);
+        }
         freeze_btn_->set_visible(!audio && c->hold == 0);
 
         // Sound: audio clips, and video clips' linked audio is its own clip.

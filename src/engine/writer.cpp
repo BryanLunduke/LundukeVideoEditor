@@ -15,6 +15,7 @@ extern "C" {
 #include <glib.h>
 #include <glib/gstdio.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 
@@ -187,6 +188,16 @@ void Writer::release() {
     hw_sws_ = nullptr;
     nv12_.reset();
     avcodec_free_context(&aenc_);
+    avcodec_free_context(&senc_);
+    if (fmt_) {
+        for (unsigned i = 0; i < fmt_->nb_chapters; ++i) {
+            if (fmt_->chapters[i])
+                av_dict_free(&fmt_->chapters[i]->metadata);
+            av_free(fmt_->chapters[i]);
+        }
+        av_freep(&fmt_->chapters);
+        fmt_->nb_chapters = 0;
+    }
     if (fmt_ && !(fmt_->oformat->flags & AVFMT_NOFILE))
         avio_closep(&fmt_->pb);
     avformat_free_context(fmt_);
@@ -318,6 +329,45 @@ void Writer::open(const std::string &path, const WriterOptions &o) {
         avcodec_parameters_from_context(ast_->codecpar, aenc_);
         ast_->time_base = aenc_->time_base;
     }
+    pending_subs_ = o.subtitles;
+    if (!o.subtitle_codec.empty() && !o.subtitles.empty()) {
+        const AVCodec *codec = avcodec_find_encoder_by_name(o.subtitle_codec.c_str());
+        if (!codec && o.subtitle_codec == "srt")
+            codec = avcodec_find_encoder(AV_CODEC_ID_SUBRIP);
+        if (!codec && o.subtitle_codec == "webvtt")
+            codec = avcodec_find_encoder(AV_CODEC_ID_WEBVTT);
+        if (!codec && o.subtitle_codec == "mov_text")
+            codec = avcodec_find_encoder(AV_CODEC_ID_MOV_TEXT);
+        if (codec) {
+            senc_ = avcodec_alloc_context3(codec);
+            senc_->time_base = AVRational{1, 1000};
+            senc_->width = o.width;
+            senc_->height = o.height;
+            // mov_text / srt / webvtt encoders refuse to open without an ASS header.
+            static const char kAss[] =
+                "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\n"
+                "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+                "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+                "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+                "Style: Default,Sans,16,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n\n"
+                "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+            senc_->subtitle_header = static_cast<uint8_t *>(av_malloc(sizeof kAss));
+            if (senc_->subtitle_header) {
+                std::memcpy(senc_->subtitle_header, kAss, sizeof kAss);
+                senc_->subtitle_header_size = int(sizeof kAss - 1);
+            }
+            if (fmt_->oformat->flags & AVFMT_GLOBALHEADER)
+                senc_->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+            if (avcodec_open2(senc_, codec, nullptr) >= 0) {
+                sst_ = avformat_new_stream(fmt_, nullptr);
+                avcodec_parameters_from_context(sst_->codecpar, senc_);
+                sst_->time_base = senc_->time_base;
+            } else {
+                avcodec_free_context(&senc_);
+            }
+        }
+    }
+    write_chapters(o);
     if (!(fmt_->oformat->flags & AVFMT_NOFILE))
         check(avio_open(&fmt_->pb, path.c_str(), AVIO_FLAG_WRITE), "write " + path);
     AVDictionary *opts = nullptr;
@@ -401,6 +451,81 @@ void Writer::audio(AVFrame *frame) {
     drain(aenc_, ast_);
 }
 
+void Writer::write_chapters(const WriterOptions &o) {
+    if (!fmt_ || o.chapters.empty())
+        return;
+    const Micros origin = o.chapter_origin;
+    const Micros end = o.chapter_end >= 0 ? o.chapter_end : (o.chapters.back().time + kSecond);
+    std::vector<Marker> marks;
+    for (const Marker &m : o.chapters) {
+        if (m.time + 1000 < origin)
+            continue;
+        if (end >= 0 && m.time >= end)
+            continue;
+        marks.push_back(m);
+    }
+    if (marks.empty())
+        return;
+    fmt_->nb_chapters = unsigned(marks.size());
+    fmt_->chapters = static_cast<AVChapter **>(av_mallocz(sizeof(AVChapter *) * marks.size()));
+    if (!fmt_->chapters) {
+        fmt_->nb_chapters = 0;
+        return;
+    }
+    for (std::size_t i = 0; i < marks.size(); ++i) {
+        AVChapter *ch = static_cast<AVChapter *>(av_mallocz(sizeof(AVChapter)));
+        fmt_->chapters[i] = ch;
+        if (!ch)
+            continue;
+        ch->id = int(i);
+        ch->time_base = AVRational{1, 1000000};
+        ch->start = std::max<Micros>(0, marks[i].time - origin);
+        const Micros next = i + 1 < marks.size() ? marks[i + 1].time : end;
+        ch->end = std::max(ch->start + 1, next - origin);
+        const std::string title = marks[i].name.empty() ? "Chapter " + std::to_string(i + 1) : marks[i].name;
+        av_dict_set(&ch->metadata, "title", title.c_str(), 0);
+    }
+}
+
+void Writer::write_subtitles() {
+    if (!senc_ || !sst_ || pending_subs_.empty())
+        return;
+    std::vector<std::uint8_t> buf(1 << 16);
+    for (const Cue &c : pending_subs_) {
+        const Micros start = c.start;  // already shifted by the exporter
+        const Micros end = std::max(c.end, start + 1);
+        std::string ass = "0,0,Default,,0,0,0,,";
+        for (char ch : c.text)
+            ass += ch == '\n' ? "\\N" : std::string(1, ch);
+        AVSubtitleRect rect{};
+        rect.type = SUBTITLE_ASS;
+        rect.ass = av_strdup(ass.c_str());
+        AVSubtitleRect *rects[1] = {&rect};
+        AVSubtitle sub{};
+        sub.format = 0;
+        sub.start_display_time = 0;
+        sub.end_display_time = unsigned(std::max<Micros>(1, (end - start) / 1000));
+        sub.pts = start / 1000;
+        sub.num_rects = 1;
+        sub.rects = rects;
+        int n = avcodec_encode_subtitle(senc_, buf.data(), int(buf.size()), &sub);
+        av_free(rect.ass);
+        rect.ass = nullptr;
+        if (n <= 0)
+            continue;
+        AVPacket *pkt = av_packet_alloc();
+        av_new_packet(pkt, n);
+        std::memcpy(pkt->data, buf.data(), std::size_t(n));
+        pkt->pts = start / 1000;
+        pkt->dts = pkt->pts;
+        pkt->duration = std::max<std::int64_t>(1, (end - start) / 1000);
+        pkt->stream_index = sst_->index;
+        av_packet_rescale_ts(pkt, AVRational{1, 1000}, sst_->time_base);
+        av_interleaved_write_frame(fmt_, pkt);
+        av_packet_free(&pkt);
+    }
+}
+
 void Writer::finish() {
     if (finished_)
         return;
@@ -413,6 +538,7 @@ void Writer::finish() {
         avcodec_send_frame(aenc_, nullptr);
         drain(aenc_, ast_);
     }
+    write_subtitles();
     check(av_write_trailer(fmt_), "trailer");
 }
 
