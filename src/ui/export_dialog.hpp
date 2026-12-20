@@ -38,6 +38,7 @@ protected:
 private:
     void select_preset(const std::string &id);
     void apply_preset(const std::string &id);
+    void apply_settings_to_ui(const lve::ExportSettings &s);
     void update_estimate();
     void start();
     void finish();
@@ -76,6 +77,8 @@ private:
     std::string preset_ = "youtube-1080p";
     int base_crf_ = 20;
     std::string base_speed_ = "veryfast";
+    bool user_preset_ = false;
+    lve::ExportSettings user_base_;
 
     std::thread thread_;
     std::atomic<bool> running_{false};

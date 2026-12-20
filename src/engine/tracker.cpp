@@ -150,11 +150,27 @@ TrackResult track_region(const TrackRequest &req, const std::function<bool(doubl
 void bake_track_keys(Clip &overlay, const std::vector<TrackSample> &samples) {
     if (samples.empty())
         return;
-    overlay.keys["x"].clear();
-    overlay.keys["y"].clear();
+    const Micros t0 = samples.front().t;
+    const Micros t1 = samples.back().t;
+    const Micros tol = 1000;
+    auto prune_range = [&](const std::string &prop) {
+        auto it = overlay.keys.find(prop);
+        if (it == overlay.keys.end())
+            return;
+        auto &k = it->second;
+        k.erase(std::remove_if(k.begin(), k.end(),
+                               [&](const Key &key) {
+                                   const Micros tl = overlay.key_to_timeline(key.t);
+                                   return tl + tol >= t0 && tl - tol <= t1;
+                               }),
+                k.end());
+        if (k.empty())
+            overlay.keys.erase(it);
+    };
+    prune_range("x");
+    prune_range("y");
     const double x0 = samples.front().x;
     const double y0 = samples.front().y;
-    const Micros tol = 1000;
     for (const TrackSample &s : samples) {
         overlay.set_key("x", s.t, s.x - x0, tol);
         overlay.set_key("y", s.t, s.y - y0, tol);

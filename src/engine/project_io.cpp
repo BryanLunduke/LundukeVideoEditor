@@ -208,15 +208,16 @@ std::string project_to_xml(const Project &p, const std::string &base) {
                                 : std::string()) +
          ">\n";
     for (const auto &m : p.media) {
-        if (m.pending)
-            continue;
+        // Pending probes are saved as a path so Save / autosave cannot drop
+        // a file the user already imported. Load re-probes them.
         x += "  <media" + attr("path", m.path) + attr("rel", relative_path(m.path, base)) + attr("name", m.name) +
              attr("type", std::string(media_type_name(m.type))) + attr_i("duration", m.duration) +
              attr_i("width", m.width) + attr_i("height", m.height) + attr_i("audio", m.has_audio) +
              attr_i("video", m.has_video) + attr("fps", m.fps) + attr("codecs", m.codecs) +
              (m.folder ? attr_i("folder", m.folder) : std::string()) +
              (m.label ? attr_i("label", m.label) : std::string()) + (m.favorite ? attr_i("favorite", 1) : std::string()) +
-             (m.added ? attr_i("added", m.added) : std::string()) + "/>\n";
+             (m.added ? attr_i("added", m.added) : std::string()) +
+             (m.pending ? attr_i("pending", 1) : std::string()) + "/>\n";
     }
     for (const auto &f : p.folders)
         x += "  <folder" + attr_i("id", f.id) + attr("name", f.name) +
@@ -448,6 +449,7 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
         m.label = int(std::clamp<long long>(get_i(n, v, "label", 0), 0, 7));
         m.favorite = get_i(n, v, "favorite", 0) != 0;
         m.added = get_i(n, v, "added", 0);
+        m.pending = get_i(n, v, "pending", 0) != 0;
         p.media.push_back(m);
     } else if (std::strcmp(el, "folder") == 0) {
         MediaFolder f;

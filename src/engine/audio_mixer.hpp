@@ -67,6 +67,7 @@ private:
         std::int64_t dn_fed = 0;  // next source sample to feed
         std::int64_t dn_pts = 0;
         std::vector<float> dn_fifo;  // output samples from next_src on
+        double duck_env = 1.0;       // clip-level duck gain, 1 = no duck
         ~ClipState() { avfilter_graph_free(&dn); }
     };
 

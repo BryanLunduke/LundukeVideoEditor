@@ -712,17 +712,18 @@ bool Project::close_gap(int track_id, Micros at, bool with_link) {
                     k.transition = 0;
         if (!tmp.validate().empty())
             return false;
+        // Markers after the gap move with the picture, like ripple delete.
+        for (auto &m : tmp.markers)
+            if (m.time >= gap_end)
+                m.time -= d;
         *this = std::move(tmp);
         touch();
         return true;
     };
 
-    if (apply(with_link))
-        return true;
-    // A linked partner on another track is in the way: close this track only.
-    if (with_link)
-        return apply(false);
-    return false;
+    // Linked partners stay in sync: if the linked shift is blocked, fail
+    // rather than sliding only the clicked track.
+    return apply(with_link);
 }
 
 bool Project::move_keys_at(int clip_id, Micros from, Micros to) {
@@ -1478,19 +1479,39 @@ LayerState Project::layer_state(const Layer &layer, Micros t) const {
         }
     }
     if (c.kind == ClipKind::Text) {
-        const bool roll = c.text.anim_in == TextAnim::Roll || c.text.anim_out == TextAnim::Roll;
-        const bool crawl = c.text.anim_in == TextAnim::Crawl || c.text.anim_out == TextAnim::Crawl;
+        const bool in_roll = c.text.anim_in == TextAnim::Roll;
+        const bool in_crawl = c.text.anim_in == TextAnim::Crawl;
+        const bool out_roll = c.text.anim_out == TextAnim::Roll;
+        const bool out_crawl = c.text.anim_out == TextAnim::Crawl;
+        const bool roll = in_roll || out_roll;
+        const bool crawl = in_crawl || out_crawl;
         if (roll || crawl) {
             // Whole-clip travel: start just off one edge, finish just off
             // the opposite edge. Preview and export share this.
+            // Roll and Crawl on the same title split the clip: the in
+            // animation runs the first half, the out animation the second,
+            // so they never travel diagonally together.
             const double dur = std::max(1e-6, double(c.duration()) / kSecond);
             const double p = std::clamp(since / dur, 0.0, 1.0);
-            if (roll) {
-                const double visual_y = height - p * (2.0 * height);
+            bool do_roll = roll, do_crawl = crawl;
+            double travel = p;
+            if (roll && crawl) {
+                if (p < 0.5) {
+                    do_roll = in_roll;
+                    do_crawl = in_crawl;
+                    travel = p * 2.0;
+                } else {
+                    do_roll = out_roll;
+                    do_crawl = out_crawl;
+                    travel = (p - 0.5) * 2.0;
+                }
+            }
+            if (do_roll) {
+                const double visual_y = height - travel * (2.0 * height);
                 s.dy += visual_y - c.xf.y;
             }
-            if (crawl) {
-                const double visual_x = width - p * (2.0 * width);
+            if (do_crawl) {
+                const double visual_x = width - travel * (2.0 * width);
                 s.dx += visual_x - c.xf.x;
             }
         } else {

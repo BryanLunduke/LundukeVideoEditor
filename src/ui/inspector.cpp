@@ -129,7 +129,7 @@ Inspector::Inspector(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8), e
 }
 
 void Inspector::set_compact(bool on) {
-    set_size_request(on ? 160 : 240, -1);
+    set_size_request(on ? 140 : 240, -1);
     tabs_.set_margin_start(on ? 4 : 10);
     tabs_.set_margin_end(on ? 4 : 10);
 }

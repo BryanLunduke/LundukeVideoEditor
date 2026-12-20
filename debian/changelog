@@ -1,3 +1,18 @@
+lunduke-video-editor (0.6.0~fix-1) UNRELEASED; urgency=medium
+
+  * Audit fixes (dev/test build):
+    - Export queue no longer holds pointers into the job list while a job runs.
+    - Loudness export joins its measurement thread on every exit path.
+    - User presets round-trip every saved field and apply them in the dialog.
+    - Close-gap keeps linked A/V in sync and shifts markers; Shift+Delete
+      removes a selected keyframe; async import is undoable and deduplicated.
+    - Stabilize follows a clip's trim; sequence switch cancels a timeline drag.
+    - Soft subtitles escape ASS markup; hidden captions still mux a soft track.
+    - Duplicate chapter times, clip ducking parameters, solo-safe ducking,
+      range-preserving motion bake, pending media on save, volume-only key delete.
+
+ -- Bryan Lunduke <bryanlunduke@gmail.com>  Sun, 20 Dec 2026 05:30:00 +0000
+
 lunduke-video-editor (0.6.0~feat-4) UNRELEASED; urgency=medium
 
   * Phase 4 export, tracking and credits (dev/test build):

@@ -51,7 +51,8 @@ struct TrackResult {
 TrackResult track_region(const TrackRequest &req, const std::function<bool(double)> &progress = {},
                          std::atomic<bool> *stop = nullptr);
 
-// Replace the overlay's x/y keys with offsets that follow `samples`.
+// Replace the overlay's x/y keys inside the tracked time range with offsets
+// that follow `samples`. Keys outside [first sample, last sample] stay.
 // Offsets are from the overlay's rest position so the overlay's centre
 // stays on the tracked point's motion (the first sample is the origin).
 void bake_track_keys(Clip &overlay, const std::vector<TrackSample> &samples);

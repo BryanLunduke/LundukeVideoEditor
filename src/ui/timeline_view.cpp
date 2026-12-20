@@ -23,16 +23,16 @@ constexpr int kEdge = 6;  // pixels that grab a clip edge
 constexpr double kSnapPx = 8;
 constexpr int kLabel = 17;  // the name strip on top of a clip
 
-int row_height(TrackKind k) {
+int row_height(TrackKind k, bool compact = false) {
     switch (k) {
     case TrackKind::Video:
-        return 66;
+        return compact ? 50 : 66;
     case TrackKind::Overlay:
-        return 38;
+        return compact ? 30 : 38;
     case TrackKind::Audio:
-        return 54;
+        return compact ? 42 : 54;
     }
-    return 54;
+    return compact ? 42 : 54;
 }
 
 using theme::Rgb;
@@ -123,7 +123,7 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
     hspacer_.set_size_request(kHeaderWidth, -1);
     hbar_.pack_start(hspacer_, Gtk::PACK_SHRINK);
     hbar_.pack_start(hscroll_, Gtk::PACK_EXPAND_WIDGET);
-    minimap_.set_size_request(-1, 28);
+    minimap_.set_size_request(-1, 22);
     minimap_.set_tooltip_text("Overview of the whole sequence: drag the window to pan, drag an edge to zoom");
     minimap_.add_events(Gdk::BUTTON_PRESS_MASK | Gdk::BUTTON_RELEASE_MASK | Gdk::POINTER_MOTION_MASK);
     minimap_.signal_draw().connect(sigc::mem_fun(*this, &TimelineView::on_minimap_draw));
@@ -355,6 +355,11 @@ void TimelineView::ensure_visible(Micros t) {
 }
 
 void TimelineView::refresh() {
+    if (drag_ != Drag::None && drag_base_.sequence_id != editor_.project.sequence_id)
+        abort_drag();
+    else if (drag_ != Drag::None && drag_clip_ && !editor_.project.clip(drag_clip_) && drag_ != Drag::Box &&
+             drag_ != Drag::Scrub && drag_ != Drag::MoveMany)
+        abort_drag();
     layout();
     rebuild_headers();
     sync_headers();
@@ -381,10 +386,10 @@ int TimelineView::height_to_first_audio() const {
     int y = kRuler;
     for (const auto &t : p.tracks)
         if (t.picture())
-            y += row_height(t.kind);
+            y += row_height(t.kind, compact_);
     for (const auto &t : p.tracks)
         if (!t.picture()) {
-            y += row_height(t.kind);
+            y += row_height(t.kind, compact_);
             break;
         }
     int mn = 0, nat = 0;
@@ -400,16 +405,18 @@ void TimelineView::layout() {
     for (auto it = p.tracks.rbegin(); it != p.tracks.rend(); ++it) {
         if (!it->picture())
             continue;
-        rows_.push_back({it->id, y, row_height(it->kind), short_name(*it)});
-        y += row_height(it->kind);
+        rows_.push_back({it->id, y, row_height(it->kind, compact_), short_name(*it)});
+        y += row_height(it->kind, compact_);
     }
     for (const auto &t : p.tracks) {
         if (t.picture())
             continue;
-        rows_.push_back({t.id, y, row_height(t.kind), short_name(t)});
-        y += row_height(t.kind);
+        rows_.push_back({t.id, y, row_height(t.kind, compact_), short_name(t)});
+        y += row_height(t.kind, compact_);
     }
-    canvas_.set_size_request(200, y + 4);
+    // Keep a small minimum so a short window can scroll tracks instead of
+    // forcing the pane to the full stack height.
+    canvas_.set_size_request(200, 80);
 }
 
 const TimelineView::Row *TimelineView::row_at(int y) const {
@@ -1687,6 +1694,40 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
 void TimelineView::clear_key_selection() {
     key_clip_ = 0;
     key_time_ = -1;
+    key_prop_.clear();
+}
+
+void TimelineView::set_compact(bool on) {
+    if (compact_ == on)
+        return;
+    compact_ = on;
+    minimap_.set_visible(!on);
+    layout();
+    rebuild_headers();
+}
+
+void TimelineView::abort_drag() {
+    if (drag_ == Drag::None && !drag_started_)
+        return;
+    drag_ = Drag::None;
+    drag_started_ = false;
+    drag_clip_ = 0;
+    drag_orig_start_ = -1;
+    drag_bubble_.clear();
+    snap_guide_ = -1;
+    snap_label_.clear();
+    drag_base_ = Project();
+    if (editor_.dragging())
+        editor_.cancel_drag();
+    redraw();
+}
+
+void TimelineView::begin_test_drag(int clip_id) {
+    drag_clip_ = clip_id;
+    drag_base_ = editor_.project;
+    drag_started_ = true;
+    drag_ = Drag::Move;
+    editor_.begin_drag("Move clip");
 }
 
 bool TimelineView::jump_key(int dir) {
@@ -1698,6 +1739,8 @@ bool TimelineView::jump_key(int dir) {
         return false;
     key_clip_ = c->id;
     key_time_ = t;
+    const Track *tr = editor_.project.track_of(c->id);
+    key_prop_ = (tr && tr->kind == TrackKind::Audio) ? "volume" : "";
     editor_.set_playhead(t);
     signal_seek.emit(t);
     ensure_visible(t);
@@ -1711,7 +1754,18 @@ bool TimelineView::delete_selected_key() {
         return false;
     const int id = key_clip_;
     const Micros t = key_time_;
-    const bool ok = editor_.edit("Delete keyframe", [&](Project &p) { return p.remove_keys_at(id, t); });
+    const std::string prop = key_prop_;
+    const bool ok = editor_.edit("Delete keyframe", [&](Project &p) {
+        if (prop.empty())
+            return p.remove_keys_at(id, t);
+        Clip *c = p.clip(id);
+        if (!c || !p.editable(id))
+            return false;
+        if (!c->remove_key(prop, t, p.frame_time(1) / 2))
+            return false;
+        p.touch();
+        return true;
+    });
     if (ok) {
         clear_key_selection();
         signal_hint.emit("Keyframe deleted");
@@ -1839,6 +1893,7 @@ bool TimelineView::on_press(GdkEventButton *e) {
             editor_.select(kid);
             key_clip_ = kid;
             key_time_ = kt;
+            key_prop_.clear();
             drag_clip_ = kid;
             drag_key_from_ = kt;
             drag_x0_ = e->x;
@@ -1876,6 +1931,7 @@ bool TimelineView::on_press(GdkEventButton *e) {
                                                            idx < int(vc->keys.at("volume").size())) {
                 key_clip_ = vid;
                 key_time_ = vc->key_to_timeline(vc->keys.at("volume")[std::size_t(idx)].t);
+                key_prop_ = "volume";
             }
             drag_clip_ = vid;
             drag_key_ = idx;
@@ -1908,6 +1964,7 @@ bool TimelineView::on_press(GdkEventButton *e) {
             editor_.select(kid);
             key_clip_ = kid;
             key_time_ = kt;
+            key_prop_.clear();
             signal_key_menu.emit(kid, kt, e);
             redraw();
             return true;
@@ -2052,6 +2109,10 @@ bool TimelineView::on_press(GdkEventButton *e) {
 }
 
 void TimelineView::apply_drag(double x, int y, guint state) {
+    if (drag_base_.sequence_id != editor_.project.sequence_id) {
+        abort_drag();
+        return;
+    }
     const Clip *base = drag_base_.clip(drag_clip_);
     if (!base)
         return;
@@ -2174,6 +2235,8 @@ void TimelineView::apply_drag(double x, int y, guint state) {
         if (ok) {
             key_clip_ = drag_clip_;
             key_time_ = t;
+            if (drag_ == Drag::VolPoint)
+                key_prop_ = "volume";
         }
         std::snprintf(label, sizeof label, "Keyframe at %s", format_time(t, tmp.fps()).c_str());
         signal_hint.emit(label);
