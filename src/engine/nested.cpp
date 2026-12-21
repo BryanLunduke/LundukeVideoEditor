@@ -104,6 +104,7 @@ NestedSource::NestedSource(const Project &parent, int sequence, const Compositor
     }
     CompositorOptions o = po;
     o.output_lut.clear();  // the outer picture gets it, once
+    o.gpu_grade = false;   // nested pictures are graded on the CPU path
     o.out_format = fmt_;
     comp_ = std::make_unique<Compositor>(view_, o);
     ++g_opened;

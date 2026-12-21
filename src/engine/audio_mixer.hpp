@@ -48,6 +48,9 @@ public:
     // Output samples by which the speed-change filter runs early (FW10).
     static std::int64_t tempo_lag(double speed);
     static constexpr const char *kLoudnorm = "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000";
+    // Perf round 5B: opened clip decoders still held (bounded by eviction).
+    std::size_t open_sources() const { return sources_.size(); }
+    bool direct_mix() const { return direct_; }
 
 private:
     struct Biquad {
@@ -77,6 +80,12 @@ private:
     void read_clip(const Clip &c, std::int64_t off, int n, float *out);
     SampleSource &source(const Clip &clip);
     std::string track_signature() const;
+    void evict_sources(Micros t);
+    bool needs_graph() const;
+    FramePtr next_direct();
+    FramePtr next_graph();
+    void mix_block(float *dst, int n);
+    void apply_peaks(const float *interleaved, int n);
 
     const Project &project_;
     AVSampleFormat out_format_;
@@ -99,6 +108,13 @@ private:
     std::array<std::atomic<float>, 2> peaks_{};
     double duck_env_ = 1.0;    // current bed gain, 1 = no duck
     double voice_hold_ = 0.0;  // last voice peak
+    bool direct_ = false;
+    std::vector<float> mix_;
+    std::vector<std::vector<float>> track_bufs_;
+    std::vector<int> track_ids_;
+    std::map<int, std::size_t> clip_cursor_;  // track id -> first clip that may overlap
+    FramePtr out_hold_;
+    Micros keep_window_ = kSecond;
 };
 
 }  // namespace lve

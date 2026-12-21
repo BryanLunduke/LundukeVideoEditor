@@ -1307,6 +1307,7 @@ void Inspector::thumb_worker() {
             o.scale = job.project.width > 0 ? std::min(1.0, double(kThumbW * 2) / job.project.width) : 1.0;
             o.out_format = AV_PIX_FMT_RGBA;
             o.fast_scaling = true;
+            o.preview = true;
             o.frame_cache_mb = 0;
             // One compositor: the clip's frame is decoded once and stays
             // while each effect in turn is rendered over it.

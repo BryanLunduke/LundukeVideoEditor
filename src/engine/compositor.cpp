@@ -571,7 +571,7 @@ FramePtr Compositor::conform(const AVFrame *f, int w, int h, AVPixelFormat fmt) 
 FramePtr Compositor::try_fast(const std::vector<Layer> &layers, Micros t) {
     if (const char *off = std::getenv("LVE_NO_FAST_COMPOSITE"); off && *off == '1')
         return {};
-    if (opt_.depth != 8 || opt_.chroma != 420 || !opt_.output_lut.empty())
+    if (opt_.depth != 8 || opt_.chroma != 420 || (!opt_.gpu_grade && !opt_.output_lut.empty()))
         return {};
     // The graph always lands in the 8-bit working format first. A 10-bit
     // output with an 8-bit working space must still flatten (test_10bit).
@@ -611,13 +611,14 @@ FramePtr Compositor::try_fast(const std::vector<Layer> &layers, Micros t) {
     if ((project_.needs_alpha(c) && !const_opacity) || c.transition > 0)
         return {};
     if (opt_.effects) {
-        if (clip_crop(c).any() || clip_chroma(c) || clip_blurfill(c) || !c.grade.identity())
+        if (clip_crop(c).any() || clip_chroma(c) || clip_blurfill(c) || (!opt_.gpu_grade && !c.grade.identity()))
             return {};
         for (const auto &e : c.effects)
-            if (!video_filter(e, opt_.scale, cw_, ch_, &c).empty())
+            if (!video_filter(e, opt_.scale, cw_, ch_, &c, opt_.preview).empty())
                 return {};
-        if (const Track *tr = project_.track_of(c.id); tr && !tr->lut.empty())
-            return {};
+        if (!opt_.gpu_grade)
+            if (const Track *tr = project_.track_of(c.id); tr && !tr->lut.empty())
+                return {};
     }
     FrameSource *src = nullptr;
     try {
@@ -971,7 +972,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             in.tags = layer_colour(c, src);
             if (opt_.effects) {
                 if (const Effect *st = c.effect("stabilize"); st && st->enabled) {
-                    const std::string f = video_filter(*st, opt_.scale, in.w, in.h, &c);
+                    const std::string f = video_filter(*st, opt_.scale, in.w, in.h, &c, opt_.preview);
                     in.vidstab = f.find("vidstabtransform") != std::string::npos;
                 }
             }
@@ -987,7 +988,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             bool fx = false;
             if (opt_.effects)
                 for (const auto &e : c.effects)
-                    fx |= !video_filter(e, opt_.scale, f->width, f->height, &c).empty();
+                    fx |= !video_filter(e, opt_.scale, f->width, f->height, &c, opt_.preview).empty();
             const char *noconv = std::getenv("LVE_NO_STILL_PRECONVERT");
             in.preconv = !fx && !(opt_.effects && clip_crop(c).any()) && !c.has_keys("scale") &&
                          !(noconv && *noconv == '1');
@@ -1017,7 +1018,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
         const std::string si = std::to_string(i);
         if (in.adjust) {
             // An adjustment layer grades everything composited so far.
-            const std::string f = grade_filter(clip_of(in.clip).grade, work_);
+            const std::string f = skip_grade_ ? std::string() : grade_filter(clip_of(in.clip).grade, work_);
             if (!f.empty()) {
                 std::snprintf(buf, sizeof buf, "[b%d]", b);
                 desc += buf + f;
@@ -1119,7 +1120,8 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             // there and the live scale follows.
             in.zoom_live = c.has_keys("scale") && !in.outgoing && !project_.needs_alpha(c) && !rotated(c) &&
                            cs.empty() && !(opt_.effects && clip_blurfill(c)) &&
-                           (!opt_.effects || (grade_filter(c.grade, work_).empty() && (!ztr || ztr->lut.empty())));
+                           (!opt_.effects || skip_grade_ ||
+                            (grade_filter(c.grade, work_).empty() && (!ztr || ztr->lut.empty())));
             fx_ahead = in.zoom_live && opt_.effects && !c.effects.empty();
             if (fx_ahead) {
                 int mw = sw, mh = sh;
@@ -1135,7 +1137,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
                 }
                 const double fs = opt_.scale * double(mw) / std::max(1, unzoomed.w);
                 for (const auto &e : c.effects) {
-                    const std::string f = video_filter(e, fs, mw, mh, &c);
+                    const std::string f = video_filter(e, fs, mw, mh, &c, opt_.preview);
                     if (!f.empty())
                         parts.push_back(f);
                 }
@@ -1146,11 +1148,15 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
                 // Cover the frame with a blurred copy, then fit the sharp
                 // picture in the centre (portrait clips on a landscape film).
                 const double sigma = clip_blurfill_sigma(c, opt_.scale);
+                // Perf round 5B: blur the cover at 1/4 resolution (sigma scaled
+                // with it) and scale back; the fill looks the same and costs less.
+                const int bw = std::max(2, (cw_ / 4) & ~1), bh = std::max(2, (ch_ / 4) & ~1);
+                const double bsig = std::max(0.4, sigma) / 4.0;
                 std::snprintf(buf, sizeof buf,
                               "split[bfg%s][bbg%s];[bbg%s]scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
-                              "gblur=sigma=%.3f,setsar=1[bb%s];[bfg%s]scale=%d:%d:force_original_aspect_ratio=decrease,"
-                              "setsar=1[ff%s];[bb%s][ff%s]overlay=(W-w)/2:(H-h)/2",
-                              si.c_str(), si.c_str(), si.c_str(), cw_, ch_, cw_, ch_, std::max(0.4, sigma), si.c_str(),
+                              "scale=%d:%d,gblur=sigma=%.3f,scale=%d:%d,setsar=1[bb%s];[bfg%s]scale=%d:%d:"
+                              "force_original_aspect_ratio=decrease,setsar=1[ff%s];[bb%s][ff%s]overlay=(W-w)/2:(H-h)/2",
+                              si.c_str(), si.c_str(), si.c_str(), cw_, ch_, cw_, ch_, bw, bh, bsig, cw_, ch_, si.c_str(),
                               si.c_str(), cw_, ch_, si.c_str(), si.c_str(), si.c_str());
                 pl.w = cw_;
                 pl.h = ch_;
@@ -1174,7 +1180,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
             parts.push_back(buf);
             if (!cs.empty())
                 parts.push_back(cs);
-            if (opt_.effects) {
+            if (opt_.effects && !skip_grade_) {
                 // The clip's LUT and grade (PW1, PW2), then its track's LUT.
                 const std::string gr = grade_filter(c.grade, work_);
                 if (!gr.empty())
@@ -1204,7 +1210,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
         std::vector<std::string> fx;
         if (opt_.effects && !fx_ahead)
             for (const auto &e : c.effects) {
-                const std::string f = video_filter(e, opt_.scale, pl.w, pl.h, &c);
+                const std::string f = video_filter(e, opt_.scale, pl.w, pl.h, &c, opt_.preview);
                 if (!f.empty())
                     fx.push_back(f);
             }
@@ -1297,7 +1303,7 @@ std::unique_ptr<Compositor::Graph> Compositor::build(const std::vector<Layer> &l
         in.sent_y = y;
         ++b;
     }
-    if (!opt_.output_lut.empty()) {
+    if (!opt_.output_lut.empty() && !skip_grade_) {
         // The output LUT (PW1): a look or a display transform on the whole
         // picture, last, in preview and export alike.
         std::snprintf(buf, sizeof buf, "[b%d]", b);
@@ -1448,7 +1454,9 @@ Compositor::Graph *Compositor::graph_for(const std::vector<Layer> &layers) {
 
 std::string Compositor::describe(Micros t) {
     now_ = t;
-    return graph_for(usable(with_views(project_.layers_at(t))))->text;
+    const auto layers = usable(with_views(project_.layers_at(t)));
+    gpu_grade_frame(layers, t);
+    return graph_for(layers)->text;
 }
 
 const Clip &Compositor::clip_of(int id) const {
@@ -1467,10 +1475,50 @@ std::vector<Layer> Compositor::with_views(std::vector<Layer> layers) {
     return layers;
 }
 
+bool Compositor::gpu_grade_frame(const std::vector<Layer> &layers, Micros t) {
+    preview_lut_.reset();
+    skip_grade_ = false;
+    if (!opt_.gpu_grade || !opt_.effects)
+        return false;
+    auto look = preview_composite_lut(project_, t, opt_.output_lut);
+    // preview_composite_lut returns null when two clips disagree; an empty
+    // look with a grade that failed to bake also stays on the CPU path.
+    bool any = !opt_.output_lut.empty();
+    Grade first;
+    bool have = false;
+    std::string track;
+    for (const auto &l : layers) {
+        if (!l.clip)
+            continue;
+        if (l.clip->kind == ClipKind::Adjust && !l.clip->grade.identity())
+            any = true;
+        if (l.clip->kind != ClipKind::Media && l.clip->kind != ClipKind::Image)
+            continue;
+        const Track *tr = l.track;
+        const std::string tl = tr ? tr->lut : std::string();
+        if (!have) {
+            have = true;
+            first = l.clip->grade;
+            track = tl;
+            any |= !first.identity() || !tl.empty();
+        } else if (l.clip->grade != first || tl != track) {
+            return false;
+        }
+    }
+    if (!any)
+        return true;  // nothing to grade; skip_grade stays false (no LUT)
+    if (!look)
+        return false;
+    preview_lut_ = std::move(look);
+    skip_grade_ = true;
+    return true;
+}
+
 FramePtr Compositor::render(Micros t) {
     times_ = RenderTimes{};
     now_ = t;
     const auto layers = usable(with_views(project_.layers_at(t)));
+    gpu_grade_frame(layers, t);
     if (FramePtr fast = try_fast(layers, t))
         return fast;
     Graph *g = nullptr;

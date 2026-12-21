@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -82,6 +83,51 @@ void Lut3D::apply(const double in[3], double out[3]) const {
             v += w * at(i0[0] + dr, i0[1] + dg, i0[2] + db, c);
         }
         out[c] = v;
+    }
+}
+
+void Lut3D::apply_tetra(const double in[3], double out[3]) const {
+    if (size1 > 1 || size < 2) {
+        apply(in, out);
+        return;
+    }
+    double p[3];
+    for (int c = 0; c < 3; ++c) {
+        const double span = dmax[c] - dmin[c];
+        p[c] = span > 0 ? std::clamp((in[c] - dmin[c]) / span, 0.0, 1.0) : in[c];
+    }
+    const int n = size;
+    int i0[3];
+    double t[3];
+    for (int c = 0; c < 3; ++c) {
+        const double f = p[c] * (n - 1);
+        i0[c] = std::min(n - 2, int(f));
+        t[c] = f - i0[c];
+    }
+    auto at = [&](int r, int g, int b, int c) { return double(rgb[(std::size_t(b) * n * n + std::size_t(g) * n + r) * 3 + c]); };
+    const double dr = t[0], dg = t[1], db = t[2];
+    const int r0 = i0[0], g0 = i0[1], b0 = i0[2];
+    auto mix4 = [&](int r1, int g1, int b1, int r2, int g2, int b2, double w1, double w2, double w3) {
+        for (int c = 0; c < 3; ++c) {
+            const double c000 = at(r0, g0, b0, c);
+            out[c] = c000 + w1 * (at(r1, g1, b1, c) - c000) + w2 * (at(r2, g2, b2, c) - at(r1, g1, b1, c)) +
+                     w3 * (at(r0 + 1, g0 + 1, b0 + 1, c) - at(r2, g2, b2, c));
+        }
+    };
+    if (dr >= dg) {
+        if (dg >= db)
+            mix4(r0 + 1, g0, b0, r0 + 1, g0 + 1, b0, dr, dg, db);
+        else if (dr >= db)
+            mix4(r0 + 1, g0, b0, r0 + 1, g0, b0 + 1, dr, db, dg);
+        else
+            mix4(r0, g0, b0 + 1, r0 + 1, g0, b0 + 1, db, dr, dg);
+    } else {
+        if (dr >= db)
+            mix4(r0, g0 + 1, b0, r0 + 1, g0 + 1, b0, dg, dr, db);
+        else if (dg >= db)
+            mix4(r0, g0 + 1, b0, r0, g0 + 1, b0 + 1, dg, db, dr);
+        else
+            mix4(r0, g0, b0 + 1, r0, g0 + 1, b0 + 1, db, dg, dr);
     }
 }
 
@@ -417,6 +463,261 @@ std::string grade_filter(const Grade &g, AVPixelFormat work) {
         return lut_filter(g.lut, work);
     const std::string baked = bake_grade(g);
     return lut_filter(baked, work);
+}
+
+namespace {
+
+std::string grade_ram_key(const Grade &g) {
+    std::string id = "g2|";
+    if (!g.lut.empty() && g.lut_mix > 0) {
+        struct stat st {};
+        ::stat(g.lut.c_str(), &st);
+        id += g.lut + "|" + std::to_string((long long)st.st_mtime) + "|";
+    }
+    char buf[512];
+    std::snprintf(buf, sizeof buf, "%.6f|%.6f %.6f %.6f %.6f|%.6f %.6f %.6f %.6f|%.6f %.6f %.6f %.6f|%.4f %.4f %.4f %.4f %.4f",
+                  g.lut_mix, g.lift[0], g.lift[1], g.lift[2], g.lift[3], g.gamma[0], g.gamma[1], g.gamma[2], g.gamma[3],
+                  g.gain[0], g.gain[1], g.gain[2], g.gain[3], g.temperature, g.tint, g.contrast, g.pivot, g.saturation);
+    id += buf;
+    for (const auto &c : g.curves) {
+        id += "|";
+        for (const auto &pt : c)
+            id += std::to_string(pt.first) + "," + std::to_string(pt.second) + ";";
+    }
+    id += g.enabled ? "|1" : "|0";
+    return id;
+}
+
+std::shared_ptr<Lut3D> resample_lut(const Lut3D &src, int n) {
+    auto out = std::make_shared<Lut3D>();
+    out->size = n;
+    out->rgb.resize(std::size_t(n) * n * n * 3);
+    for (int b = 0; b < n; ++b)
+        for (int g = 0; g < n; ++g)
+            for (int r = 0; r < n; ++r) {
+                double in[3] = {double(r) / (n - 1), double(g) / (n - 1), double(b) / (n - 1)};
+                double o[3];
+                src.apply_tetra(in, o);
+                const std::size_t i = (std::size_t(b) * n * n + std::size_t(g) * n + r) * 3;
+                out->rgb[i] = float(o[0]);
+                out->rgb[i + 1] = float(o[1]);
+                out->rgb[i + 2] = float(o[2]);
+            }
+    return out;
+}
+
+std::mutex g_ram_mutex;
+std::map<std::string, std::shared_ptr<const Lut3D>> g_ram_luts;
+
+void yuv709_to_rgb(int Y, int U, int V, double rgb[3]) {
+    const double y = 1.1643 * (Y / 255.0 - 0.062745);
+    const double u = U / 255.0 - 0.5;
+    const double v = V / 255.0 - 0.5;
+    rgb[0] = std::clamp(y + 1.7927 * v, 0.0, 1.0);
+    rgb[1] = std::clamp(y - 0.2132 * u - 0.5329 * v, 0.0, 1.0);
+    rgb[2] = std::clamp(y + 2.1124 * u, 0.0, 1.0);
+}
+
+void rgb_to_yuv709(const double rgb[3], int &Y, int &U, int &V) {
+    const double y = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+    const double u = (rgb[2] - y) / 1.8556;
+    const double v = (rgb[0] - y) / 1.5748;
+    Y = std::clamp(int(std::lround((y * 219.0 / 255.0 + 16.0 / 255.0) * 255.0)), 0, 255);
+    U = std::clamp(int(std::lround((u + 0.5) * 255.0)), 0, 255);
+    V = std::clamp(int(std::lround((v + 0.5) * 255.0)), 0, 255);
+}
+
+}  // namespace
+
+std::shared_ptr<const Lut3D> bake_lut_ram(const Grade &g, std::string *error) {
+    if (g.identity())
+        return nullptr;
+    const std::string key = grade_ram_key(g);
+    {
+        std::lock_guard<std::mutex> lock(g_ram_mutex);
+        auto it = g_ram_luts.find(key);
+        if (it != g_ram_luts.end())
+            return it->second;
+    }
+    std::shared_ptr<const Lut3D> lut;
+    if (!g.lut.empty() && g.lut_mix > 0) {
+        lut = cached_cube(g.lut, error);
+        if (!lut && g.grade_identity())
+            return nullptr;
+    }
+    auto baked = std::make_shared<Lut3D>();
+    baked->size = kGradeLutSize;
+    baked->rgb.resize(std::size_t(kGradeLutSize) * kGradeLutSize * kGradeLutSize * 3);
+    const Lut3D *lp = lut.get();
+    const int n = kGradeLutSize;
+    for (int b = 0; b < n; ++b)
+        for (int gch = 0; gch < n; ++gch)
+            for (int r = 0; r < n; ++r) {
+                double v[3] = {double(r) / (n - 1), double(gch) / (n - 1), double(b) / (n - 1)};
+                grade_rgb(g, lp, v);
+                const std::size_t i = (std::size_t(b) * n * n + std::size_t(gch) * n + r) * 3;
+                baked->rgb[i] = float(v[0]);
+                baked->rgb[i + 1] = float(v[1]);
+                baked->rgb[i + 2] = float(v[2]);
+            }
+    std::lock_guard<std::mutex> lock(g_ram_mutex);
+    if (g_ram_luts.size() > 32)
+        g_ram_luts.clear();
+    g_ram_luts[key] = baked;
+    return baked;
+}
+
+std::shared_ptr<const Lut3D> cube_lut_ram(const std::string &path, std::string *error) {
+    auto src = cached_cube(path, error);
+    if (!src)
+        return nullptr;
+    if (src->size == kGradeLutSize && src->size1 == 0 && src->dmin[0] == 0 && src->dmax[0] == 1)
+        return src;
+    const std::string key = "cube|" + path + "|" + std::to_string(src->size) + "|" + std::to_string(src->size1);
+    {
+        std::lock_guard<std::mutex> lock(g_ram_mutex);
+        auto it = g_ram_luts.find(key);
+        if (it != g_ram_luts.end())
+            return it->second;
+    }
+    auto baked = resample_lut(*src, kGradeLutSize);
+    std::lock_guard<std::mutex> lock(g_ram_mutex);
+    g_ram_luts[key] = baked;
+    return baked;
+}
+
+std::shared_ptr<const Lut3D> fold_lut(const Lut3D *first, const Lut3D *second) {
+    if (!first)
+        return second ? resample_lut(*second, kGradeLutSize) : nullptr;
+    if (!second)
+        return first->size == kGradeLutSize && first->size1 == 0 ? std::shared_ptr<const Lut3D>(resample_lut(*first, kGradeLutSize))
+                                                                : resample_lut(*first, kGradeLutSize);
+    auto out = std::make_shared<Lut3D>();
+    out->size = kGradeLutSize;
+    out->rgb.resize(std::size_t(kGradeLutSize) * kGradeLutSize * kGradeLutSize * 3);
+    const int n = kGradeLutSize;
+    for (int b = 0; b < n; ++b)
+        for (int g = 0; g < n; ++g)
+            for (int r = 0; r < n; ++r) {
+                double v[3] = {double(r) / (n - 1), double(g) / (n - 1), double(b) / (n - 1)};
+                double mid[3], o[3];
+                first->apply_tetra(v, mid);
+                second->apply_tetra(mid, o);
+                const std::size_t i = (std::size_t(b) * n * n + std::size_t(g) * n + r) * 3;
+                out->rgb[i] = float(o[0]);
+                out->rgb[i + 1] = float(o[1]);
+                out->rgb[i + 2] = float(o[2]);
+            }
+    return out;
+}
+
+bool apply_lut_frame(AVFrame *f, const Lut3D &lut) {
+    if (!f || (lut.size < 2 && lut.size1 < 2))
+        return false;
+    if (av_frame_make_writable(f) < 0)
+        return false;
+    auto grade_px = [&](double rgb[3]) {
+        double o[3];
+        lut.apply_tetra(rgb, o);
+        rgb[0] = o[0];
+        rgb[1] = o[1];
+        rgb[2] = o[2];
+    };
+    if (f->format == AV_PIX_FMT_RGBA) {
+        for (int y = 0; y < f->height; ++y) {
+            std::uint8_t *row = f->data[0] + std::ptrdiff_t(y) * f->linesize[0];
+            for (int x = 0; x < f->width; ++x) {
+                double rgb[3] = {row[4 * x] / 255.0, row[4 * x + 1] / 255.0, row[4 * x + 2] / 255.0};
+                grade_px(rgb);
+                row[4 * x] = std::uint8_t(std::clamp(int(std::lround(rgb[0] * 255.0)), 0, 255));
+                row[4 * x + 1] = std::uint8_t(std::clamp(int(std::lround(rgb[1] * 255.0)), 0, 255));
+                row[4 * x + 2] = std::uint8_t(std::clamp(int(std::lround(rgb[2] * 255.0)), 0, 255));
+            }
+        }
+        return true;
+    }
+    if (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P || f->format == AV_PIX_FMT_NV12) {
+        const int cw = (f->width + 1) / 2, ch = (f->height + 1) / 2;
+        const bool nv12 = f->format == AV_PIX_FMT_NV12;
+        for (int cy = 0; cy < ch; ++cy) {
+            for (int cx = 0; cx < cw; ++cx) {
+                int U, V;
+                if (nv12) {
+                    U = f->data[1][cy * f->linesize[1] + 2 * cx];
+                    V = f->data[1][cy * f->linesize[1] + 2 * cx + 1];
+                } else {
+                    U = f->data[1][cy * f->linesize[1] + cx];
+                    V = f->data[2][cy * f->linesize[2] + cx];
+                }
+                double acc_u = 0, acc_v = 0;
+                int n = 0;
+                for (int dy = 0; dy < 2; ++dy)
+                    for (int dx = 0; dx < 2; ++dx) {
+                        const int x = cx * 2 + dx, y = cy * 2 + dy;
+                        if (x >= f->width || y >= f->height)
+                            continue;
+                        double rgb[3];
+                        yuv709_to_rgb(f->data[0][y * f->linesize[0] + x], U, V, rgb);
+                        grade_px(rgb);
+                        int Yo, Uo, Vo;
+                        rgb_to_yuv709(rgb, Yo, Uo, Vo);
+                        f->data[0][y * f->linesize[0] + x] = std::uint8_t(Yo);
+                        acc_u += Uo;
+                        acc_v += Vo;
+                        ++n;
+                    }
+                if (n) {
+                    const int Uo = int(std::lround(acc_u / n)), Vo = int(std::lround(acc_v / n));
+                    if (nv12) {
+                        f->data[1][cy * f->linesize[1] + 2 * cx] = std::uint8_t(Uo);
+                        f->data[1][cy * f->linesize[1] + 2 * cx + 1] = std::uint8_t(Vo);
+                    } else {
+                        f->data[1][cy * f->linesize[1] + cx] = std::uint8_t(Uo);
+                        f->data[2][cy * f->linesize[2] + cx] = std::uint8_t(Vo);
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+std::shared_ptr<const Lut3D> preview_composite_lut(const Project &p, Micros t, const std::string &output_lut) {
+    std::shared_ptr<const Lut3D> look;
+    bool have_clip = false;
+    Grade clip_grade;
+    std::string track_lut;
+    for (const Layer &l : p.layers_at(t)) {
+        if (!l.clip)
+            continue;
+        const Clip &c = *l.clip;
+        if (c.kind == ClipKind::Adjust) {
+            if (!c.grade.identity()) {
+                auto g = bake_lut_ram(c.grade);
+                look = fold_lut(look.get(), g.get());
+            }
+            continue;
+        }
+        if (c.kind != ClipKind::Media && c.kind != ClipKind::Image)
+            continue;
+        const Track *tr = l.track;
+        const std::string tl = tr ? tr->lut : std::string();
+        if (!have_clip) {
+            have_clip = true;
+            clip_grade = c.grade;
+            track_lut = tl;
+            if (!c.grade.identity())
+                look = bake_lut_ram(c.grade);
+            if (!tl.empty())
+                look = fold_lut(look.get(), cube_lut_ram(tl).get());
+        } else if (c.grade != clip_grade || tl != track_lut) {
+            return nullptr;  // different looks: keep the CPU/export graph path
+        }
+    }
+    if (!output_lut.empty())
+        look = fold_lut(look.get(), cube_lut_ram(output_lut).get());
+    return look;
 }
 
 }  // namespace lve

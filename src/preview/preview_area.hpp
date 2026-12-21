@@ -5,14 +5,18 @@
 // letterboxed. Same approach as Lunduke Video (GtkGLArea + libepoxy).
 // Round 2: PBO uploads, Before/After split, zebras and false colour in
 // shaders, with a CPU fallback when the GL program will not compile.
+// Round 5B: YUV/NV12 PBO uploads, a direct NV12 shader, and a sampler3D
+// colour-grade LUT for live preview.
 
 #include "../engine/av.hpp"
+#include "../engine/grade.hpp"
 
 #include <gtkmm.h>
 
 #include <chrono>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <string>
 
 class PreviewArea : public Gtk::GLArea {
@@ -24,6 +28,8 @@ public:
     void show_frame(lve::FramePtr frame);
     void show_compare(lve::FramePtr after, lve::FramePtr before, double split);
     void set_overlay(const std::string &mode, double zebra_ire, int zebra_phase);
+    // Live colour grade / LUT. Null turns the 3D LUT off.
+    void set_lut(std::shared_ptr<const lve::Lut3D> lut);
     bool shaders_ok() const { return shaders_ok_; }
     double displayed_fps() const;
     long displayed() const { return displayed_; }
@@ -39,11 +45,15 @@ protected:
 private:
     void upload(unsigned tex, int &tw, int &th, const AVFrame *f, int pbo_index);
     void upload_yuv(const AVFrame *f);
-    unsigned program_ = 0, yuv_program_ = 0, vao_ = 0, vbo_ = 0, tex_ = 0, tex_before_ = 0;
-    unsigned tex_y_ = 0, tex_u_ = 0, tex_v_ = 0;
+    void upload_lut();
+    void bind_lut(unsigned prog);
+    unsigned program_ = 0, yuv_program_ = 0, nv12_program_ = 0, vao_ = 0, vbo_ = 0, tex_ = 0, tex_before_ = 0;
+    unsigned tex_y_ = 0, tex_u_ = 0, tex_v_ = 0, tex_uv_ = 0, tex_lut_ = 0;
     bool yuv_ = false;
+    bool nv12_ = false;
     int yuv_w_ = 0, yuv_h_ = 0;
     unsigned pbo_[2] = {0, 0};
+    unsigned pbo_yuv_[2] = {0, 0};
     int pbo_i_ = 0;
     int tex_w_ = 0, tex_h_ = 0;
     int before_w_ = 0, before_h_ = 0;
@@ -59,4 +69,7 @@ private:
     long displayed_ = 0;
     std::deque<std::chrono::steady_clock::time_point> recent_;
     std::string renderer_;
+    std::shared_ptr<const lve::Lut3D> lut_;
+    std::shared_ptr<const lve::Lut3D> lut_uploaded_;
+    int lut_size_ = 0;
 };

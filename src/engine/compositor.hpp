@@ -21,6 +21,7 @@
 #include "colour.hpp"
 #include "conform.hpp"
 #include "effects.hpp"
+#include "grade.hpp"
 #include "media.hpp"
 #include "timeline.hpp"
 #include "nested_sig.hpp"
@@ -70,6 +71,12 @@ struct CompositorOptions {
     int chroma = 420;
     // A .cube LUT applied last to the whole picture (PW1), "" = none.
     std::string output_lut;
+    // Preview / Half / Quarter: lighter denoise, and (with gpu_grade) skip
+    // baking .cube files into the filter graph.
+    bool preview = false;
+    // Live preview: leave grades off the graph so a slider drag does not
+    // rebuild it. The look is applied later (GPU 3D LUT or CPU fallback).
+    bool gpu_grade = false;
 };
 
 // A solid colour frame (0xRRGGBB) in a working format (BT.709 limited).
@@ -114,6 +121,8 @@ public:
     // while the playhead is dragged; the exact frame follows).
     void set_keyframe_scrub(bool on) { keyframe_scrub_ = on; }
     std::size_t open_decoders() const { return sources_.size(); }
+    // Perf round 5B: the 3D LUT the last gpu_grade frame still needs, or null.
+    std::shared_ptr<const Lut3D> preview_lut() const { return preview_lut_; }
     // While playing forward: open the next clip that starts within `ahead`
     // of t on a helper thread, so its cut doesn't stall (P4). Cheap to call
     // every frame.
@@ -281,6 +290,9 @@ private:
     // A clip's zoom keyframe value now, in steps of 0.2 % (graphs are
     // rebuilt as it changes).
     double zoom_of(const Clip &c) const;
+    bool gpu_grade_frame(const std::vector<Layer> &layers, Micros t);
+    std::shared_ptr<const Lut3D> preview_lut_;
+    bool skip_grade_ = false;
 };
 
 }  // namespace lve

@@ -1,3 +1,18 @@
+lunduke-video-editor (0.6.0~perf-5b) UNRELEASED; urgency=medium
+
+  * Performance round 5B (dev/test build):
+    - Live colour grade bakes a 33-point 3D LUT in RAM and applies it in
+      the preview shader; dragging a grade slider writes no .cube file and
+      does not rebuild the filter graph. zoom_live stays on with a grade.
+    - Blurred vertical fill blurs at 1/4 resolution. Preview denoise is a
+      single-frame spatial pass; export keeps full hqdn3d.
+    - YUV420P and NV12 preview uploads use PBOs; NV12 goes to the shader
+      as Y + interleaved UV with no CPU split.
+    - Plain audio tracks mix in a reused buffer (no amix graph). Gain, pan
+      and fades use a tight inner loop. Decoders behind the playhead close.
+
+ -- LCOS <lcos@lunduke.com>  Mon, 21 Dec 2026 19:00:00 +0000
+
 lunduke-video-editor (0.6.0~perf-5a) UNRELEASED; urgency=medium
 
   * Performance round 5A (dev/test build):
