@@ -232,7 +232,7 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
         if (!from_preview)
             seek(editor_.playhead());
     });
-    tick_ = Glib::signal_timeout().connect(sigc::mem_fun(*this, &PreviewPanel::tick), 33);
+    arm_tick(33);
     update_time();
     engine_->seek(0);
     update_start();
@@ -343,12 +343,21 @@ void PreviewPanel::toggle_play() {
         play(1.0);
 }
 
+void PreviewPanel::arm_tick(int ms) {
+    if (tick_ms_ == ms && tick_.connected())
+        return;
+    tick_.disconnect();
+    tick_ms_ = ms;
+    tick_ = Glib::signal_timeout().connect(sigc::mem_fun(*this, &PreviewPanel::tick), ms);
+}
+
 void PreviewPanel::play(double speed) {
     if (speed > 0 && editor_.playhead() >= editor_.project.duration() - editor_.project.frame_time(1))
         seek(0);
     if (on_play)
         on_play();
     engine_->play(speed);
+    arm_tick(33);
     update_play_button();
 }
 
@@ -522,6 +531,13 @@ bool PreviewPanel::tick() {
         meters_.queue_draw();
         // One more paint after the meters reach zero, then stay quiet.
         meters_dirty_ = live;
+    }
+    // Idle: 4 Hz is enough for the playhead-ended check; 30 Hz burned CPU
+    // while paused (the GtkGLArea toplevel still woke for every timeout).
+    const int want = (engine_->playing() || live || meters_dirty_) ? 33 : 250;
+    if (want != tick_ms_) {
+        arm_tick(want);
+        return false;
     }
     return true;
 }

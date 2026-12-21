@@ -21,6 +21,7 @@ extern "C" {
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <exception>
 #include <map>
 #include <mutex>
@@ -597,17 +598,77 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
                     std::fprintf(stderr, "export: %.1f ms a frame, %d render worker(s)\n", ms, workers);
             }
             if (workers <= 1 && !automatic) {
-                for (std::int64_t k = 0; k < count; ++k) {
-                    FramePtr f = comp->render(time_of(k));
-                    f->pts = k;
-                    writer->video(f.get());
-                    ++r.frames;
-                    feed_audio(av_rescale(k + 1, std::int64_t(AudioMixer::kRate) * fps_den, fps_num));
-                    if (!progress(double(k + 1) / count)) {
-                        r.cancelled = true;
-                        break;
+                // Round 3: composite frame N+1 while the encoder writes N.
+                std::mutex mu;
+                std::condition_variable cv;
+                std::deque<FramePtr> ready;
+                bool done = false, stop = false;
+                std::exception_ptr failure;
+                std::thread render([&] {
+                    try {
+                        for (std::int64_t k = 0; k < count; ++k) {
+                            {
+                                std::unique_lock<std::mutex> lock(mu);
+                                cv.wait(lock, [&] { return stop || ready.size() < 3; });
+                                if (stop)
+                                    return;
+                            }
+                            FramePtr f = comp->render(time_of(k));
+                            f->pts = k;
+                            std::lock_guard<std::mutex> lock(mu);
+                            ready.push_back(std::move(f));
+                            cv.notify_all();
+                        }
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lock(mu);
+                        failure = std::current_exception();
                     }
+                    std::lock_guard<std::mutex> lock(mu);
+                    done = true;
+                    cv.notify_all();
+                });
+                try {
+                    for (std::int64_t k = 0; k < count; ++k) {
+                        FramePtr f;
+                        {
+                            std::unique_lock<std::mutex> lock(mu);
+                            cv.wait(lock, [&] { return failure || !ready.empty() || done; });
+                            if (failure)
+                                break;
+                            if (ready.empty())
+                                break;
+                            f = std::move(ready.front());
+                            ready.pop_front();
+                        }
+                        cv.notify_all();
+                        writer->video(f.get());
+                        ++r.frames;
+                        feed_audio(av_rescale(k + 1, std::int64_t(AudioMixer::kRate) * fps_den, fps_num));
+                        if (!progress(double(k + 1) / count)) {
+                            r.cancelled = true;
+                            std::lock_guard<std::mutex> lock(mu);
+                            stop = true;
+                            cv.notify_all();
+                            break;
+                        }
+                    }
+                } catch (...) {
+                    {
+                        std::lock_guard<std::mutex> lock(mu);
+                        stop = true;
+                    }
+                    cv.notify_all();
+                    render.join();
+                    throw;
                 }
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    stop = true;
+                }
+                cv.notify_all();
+                render.join();
+                if (failure)
+                    std::rethrow_exception(failure);
                 r.graphs_built = comp->graphs_built();
             } else {
                 // Round 2: each worker owns one contiguous range (snapped to
@@ -616,7 +677,6 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
                 const int fb = std::max(1, av_image_get_buffer_size(co.out_format, comp->width(), comp->height(), 1));
                 const std::int64_t budget = std::int64_t(192) << 20;
                 const std::int64_t window = std::max<std::int64_t>(8, budget / std::max(1, fb));
-                const auto ranges = export_ranges(project, start, end, fps_num, fps_den, count, workers);
                 std::vector<std::unique_ptr<Compositor>> comps;
                 comps.push_back(std::move(comp));
                 for (int w = 1; w < workers; ++w)
@@ -626,24 +686,43 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
                 std::map<std::int64_t, FramePtr> ready;
                 bool stop = false;
                 std::exception_ptr failure;
+                std::atomic<std::int64_t> next_out{0};
+                // Round 3: more segments than workers so a worker that
+                // finishes a plain stretch can take leftover work. Each
+                // worker keeps one compositor and walks a segment forward.
+                const int segs = std::max(workers, std::min(workers * 2, int(std::max<std::int64_t>(1, count / 16))));
+                const auto steal = export_ranges(project, start, end, fps_num, fps_den, count, segs);
+                std::atomic<int> next_seg{0};
                 std::vector<std::thread> pool;
                 for (int w = 0; w < workers; ++w) {
                     pool.emplace_back([&, w] {
                         Compositor &c = *comps[std::size_t(w)];
-                        const auto range = ranges[std::size_t(w)];
                         try {
-                            for (std::int64_t k = range.first; k < range.second; ++k) {
-                                {
-                                    std::unique_lock<std::mutex> lock(mu);
-                                    cv.wait(lock, [&] { return stop || std::int64_t(ready.size()) < window; });
-                                    if (stop)
-                                        return;
+                            for (;;) {
+                                const int s = next_seg.fetch_add(1);
+                                if (s >= segs)
+                                    return;
+                                const auto range = steal[std::size_t(s)];
+                                for (std::int64_t k = range.first; k < range.second; ++k) {
+                                    {
+                                        std::unique_lock<std::mutex> lock(mu);
+                                        // Do not let a later segment fill the
+                                        // ready map while the encoder still
+                                        // needs an earlier frame (master
+                                        // deadlocked that way with 2 workers).
+                                        cv.wait(lock, [&] {
+                                            return stop || (k < next_out.load() + window &&
+                                                            std::int64_t(ready.size()) < window);
+                                        });
+                                        if (stop)
+                                            return;
+                                    }
+                                    FramePtr f = c.render(time_of(k));
+                                    f->pts = k;
+                                    std::lock_guard<std::mutex> lock(mu);
+                                    ready[k] = std::move(f);
+                                    cv.notify_all();
                                 }
-                                FramePtr f = c.render(time_of(k));
-                                f->pts = k;
-                                std::lock_guard<std::mutex> lock(mu);
-                                ready[k] = std::move(f);
-                                cv.notify_all();
                             }
                         } catch (...) {
                             std::lock_guard<std::mutex> lock(mu);
@@ -674,6 +753,7 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
                                 break;
                             f = std::move(ready[k]);
                             ready.erase(k);
+                            next_out = k + 1;
                         }
                         cv.notify_all();
                         writer->video(f.get());

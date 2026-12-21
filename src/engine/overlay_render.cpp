@@ -8,7 +8,11 @@
 #include <algorithm>
 #include <memory>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <list>
+#include <map>
+#include <mutex>
 #include <string>
 
 namespace lve {
@@ -49,6 +53,13 @@ FramePtr surface_to_frame(cairo_surface_t *s) {
             const unsigned a = in[4 * x + 3];
             if (a == 0) {
                 std::memset(out + 4 * x, 0, 4);
+                continue;
+            }
+            if (a == 255) {
+                out[4 * x + 0] = in[4 * x + 0];
+                out[4 * x + 1] = in[4 * x + 1];
+                out[4 * x + 2] = in[4 * x + 2];
+                out[4 * x + 3] = 255;
                 continue;
             }
             for (int c = 0; c < 3; ++c)
@@ -182,7 +193,57 @@ void text_size(const TextStyle &style, double scale, int &w, int &h) {
     pango_font_description_free(g.desc);
 }
 
+namespace {
+
+std::string text_cache_key(const TextStyle &s, double scale) {
+    char buf[256];
+    std::snprintf(buf, sizeof buf, "%.4f|%.3f|%d%d%d|%08x%08x%.2f%d%d%08x%08x%d|%d%d|", scale, s.size, s.bold, s.italic,
+                  s.align, s.color, s.outline, s.outline_width, s.shadow, s.box, s.box_color, s.accent, s.padding,
+                  s.even_lines, s.wrap);
+    return std::string(buf) + s.font + "|" + s.text;
+}
+
+struct TextCache {
+    std::mutex mu;
+    std::map<std::string, FramePtr> frames;
+    std::list<std::string> order;
+};
+
+TextCache &text_cache() {
+    static TextCache c;
+    return c;
+}
+
+FramePtr render_text_uncached(const TextStyle &style, double scale);
+
+}  // namespace
+
 FramePtr render_text(const TextStyle &style, double scale) {
+    const std::string key = text_cache_key(style, scale);
+    {
+        TextCache &c = text_cache();
+        std::lock_guard<std::mutex> lock(c.mu);
+        auto it = c.frames.find(key);
+        if (it != c.frames.end())
+            return ref_frame(it->second.get());
+    }
+    FramePtr made = render_text_uncached(style, scale);
+    if (!made)
+        return made;
+    TextCache &c = text_cache();
+    std::lock_guard<std::mutex> lock(c.mu);
+    if (c.frames.size() >= 64) {
+        c.frames.erase(c.order.front());
+        c.order.pop_front();
+    }
+    c.frames[key] = ref_frame(made.get());
+    c.order.push_back(key);
+    return made;
+}
+
+namespace {
+
+FramePtr render_text_uncached(const TextStyle &style, double scale) {
     Geometry g = measure(style, scale);
     // Freed on every path, including when surface_to_frame throws
     // (review-1 B6).
@@ -228,5 +289,7 @@ FramePtr render_text(const TextStyle &style, double scale) {
     cairo_surface_flush(s);
     return surface_to_frame(s);
 }
+
+}  // namespace
 
 }  // namespace lve

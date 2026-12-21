@@ -265,4 +265,9 @@ private:
     sigc::connection focus_conn_;
     std::map<std::string, bool> offline_;  // path -> missing
     bool is_offline(const std::string &path);
+    double last_playhead_x_ = -1;
+    Cairo::RefPtr<Cairo::Surface> mini_layer_;
+    std::uint64_t mini_rev_ = 0;
+    int mini_w_ = 0, mini_h_ = 0;
+    void invalidate_playhead(double old_x, double new_x);
 };

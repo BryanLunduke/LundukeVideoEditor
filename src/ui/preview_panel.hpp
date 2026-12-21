@@ -143,6 +143,8 @@ private:
     double unmuted_volume_ = -1;
     Gtk::Label speed_;
     sigc::connection tick_;
+    int tick_ms_ = 33;
+    void arm_tick(int ms);
 
     std::map<std::string, std::pair<int, int>> image_sizes_;
     bool compare_ = false;

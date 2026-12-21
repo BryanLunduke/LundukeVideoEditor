@@ -526,6 +526,13 @@ void PreviewEngine::run() {
         const auto r1 = Clock::now();
         out.render_ms = std::chrono::duration<double, std::milli>(r1 - r0).count();
         out.time = t;
+        if (do_seek) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (seek_pending_ && seek_id_ != sid) {
+                // A newer scrub target arrived while this frame decoded.
+                continue;
+            }
+        }
         position_ = t;
         // Open the next clip before its cut (review-1 P4). Not in the
         // uncapped bench mode, which measures raw rendering.

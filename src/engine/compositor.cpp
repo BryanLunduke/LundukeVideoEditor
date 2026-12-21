@@ -151,6 +151,7 @@ Compositor::~Compositor() {
     stop_preroll();
     graphs_.clear();
     sws_freeContext(conform_sws_);
+    sws_freeContext(fast_sws_);
 }
 
 AVPixelFormat Compositor::alpha_fmt() const { return opt_.depth > 8 ? AV_PIX_FMT_GRAY10LE : AV_PIX_FMT_GRAY8; }
@@ -561,6 +562,94 @@ FramePtr Compositor::conform(const AVFrame *f, int w, int h, AVPixelFormat fmt) 
                                         SWS_BILINEAR, nullptr, nullptr, nullptr);
     if (conform_sws_)
         sws_scale(conform_sws_, f->data, f->linesize, 0, f->height, out->data, out->linesize);
+    return out;
+}
+
+FramePtr Compositor::try_fast(const std::vector<Layer> &layers, Micros t) {
+    if (const char *off = std::getenv("LVE_NO_FAST_COMPOSITE"); off && *off == '1')
+        return {};
+    if (opt_.depth != 8 || opt_.chroma != 420 || !opt_.output_lut.empty())
+        return {};
+    // The graph always lands in the 8-bit working format first. A 10-bit
+    // output with an 8-bit working space must still flatten (test_10bit).
+    if (opt_.out_format != work_ && opt_.out_format != AV_PIX_FMT_RGBA && opt_.out_format != AV_PIX_FMT_NV12)
+        return {};
+    if (layers.size() != 1)
+        return {};
+    const Clip &c = *layers.front().clip;
+    if (c.kind != ClipKind::Media || !c.fit || rotated(c) || c.moves() || layers.front().outgoing)
+        return {};
+    if (project_.needs_alpha(c) || c.transition > 0)
+        return {};
+    if (opt_.effects) {
+        if (clip_crop(c).any() || clip_chroma(c) || clip_blurfill(c) || !c.grade.identity())
+            return {};
+        for (const auto &e : c.effects)
+            if (!video_filter(e, opt_.scale, cw_, ch_, &c).empty())
+                return {};
+        if (const Track *tr = project_.track_of(c.id); tr && !tr->lut.empty())
+            return {};
+    }
+    FrameSource *src = nullptr;
+    try {
+        src = &source(c);
+    } catch (const std::exception &) {
+        return {};
+    }
+    const AVRational sar = src->sar();
+    if (sar.num > 0 && sar.den > 0 && sar.num != sar.den)
+        return {};
+    const Placement pl = place_picture(project_, c, src->width(), src->height(), sar, opt_.scale, true);
+    if (pl.w != cw_ || pl.h != ch_ || pl.x != 0 || pl.y != 0)
+        return {};
+    // Same-size pictures only: a scale belongs in the graph (Half / Quarter
+    // preview), where the existing swscale flags already match.
+    if (src->width() != cw_ || src->height() != ch_)
+        return {};
+    const ColourTags tags = layer_colour(c, *src);
+    if (!to_working(tags, work_).empty() || is_full_range(tags))
+        return {};
+    const AVPixelFormat src_fmt = src->pix_fmt();
+    if (src_fmt != AV_PIX_FMT_YUV420P && src_fmt != AV_PIX_FMT_YUVJ420P && src_fmt != AV_PIX_FMT_NV12)
+        return {};
+
+    const auto t0 = Clock::now();
+    const AVFrame *f = nullptr;
+    try {
+        VideoSource *vs = keyframe_scrub_ ? dynamic_cast<VideoSource *>(src) : nullptr;
+        f = vs ? vs->key_frame_at(c.source_time(t), nullptr, true) : src->frame_at(c.source_time(t));
+    } catch (const std::exception &) {
+        return {};
+    }
+    times_.decode_ms = ms_since(t0);
+    if (!f)
+        return {};
+
+    const auto t1 = Clock::now();
+    FramePtr out;
+    if (f->width == cw_ && f->height == ch_ && f->format == opt_.out_format) {
+        out = ref_frame(f);
+    } else {
+        out = make_frame();
+        out->width = cw_;
+        out->height = ch_;
+        out->format = opt_.out_format;
+        check(av_frame_get_buffer(out.get(), 32), "fast composite");
+        const int flags = (opt_.fast_scaling || opt_.scale < 0.99) ? SWS_BILINEAR : SWS_BICUBIC;
+        fast_sws_ = sws_getCachedContext(fast_sws_, f->width, f->height, AVPixelFormat(f->format), cw_, ch_,
+                                         opt_.out_format, flags, nullptr, nullptr, nullptr);
+        if (!fast_sws_)
+            return {};
+        const int *coeff = sws_getCoefficients(SWS_CS_ITU709);
+        const AVPixFmtDescriptor *od = av_pix_fmt_desc_get(opt_.out_format);
+        const int dst_full = od && (od->flags & AV_PIX_FMT_FLAG_RGB) ? 1 : 0;
+        sws_setColorspaceDetails(fast_sws_, coeff, 0, coeff, dst_full, 0, 1 << 16, 1 << 16);
+        sws_scale(fast_sws_, f->data, f->linesize, 0, f->height, out->data, out->linesize);
+    }
+    times_.graph_ms = ms_since(t1);
+    out->pts = t;
+    ++fast_frames_;
+    evict(t);
     return out;
 }
 
@@ -1281,6 +1370,8 @@ FramePtr Compositor::render(Micros t) {
     times_ = RenderTimes{};
     now_ = t;
     const auto layers = usable(with_views(project_.layers_at(t)));
+    if (FramePtr fast = try_fast(layers, t))
+        return fast;
     Graph *g = nullptr;
     try {
         g = graph_for(layers);
@@ -1344,11 +1435,16 @@ FramePtr Compositor::render(Micros t) {
             const std::int64_t key = a + 256 * std::int64_t(wipe_edge(wipe) + 1);
             if (!in.alpha || key == in.alpha_key)
                 return;
-            in.alpha_frame = make_frame();
-            in.alpha_frame->width = in.aw;
-            in.alpha_frame->height = in.ah;
-            in.alpha_frame->format = alpha_fmt();
-            check(av_frame_get_buffer(in.alpha_frame.get(), 0), "alpha plane");
+            if (!in.alpha_frame || in.alpha_frame->width != in.aw || in.alpha_frame->height != in.ah ||
+                in.alpha_frame->format != alpha_fmt()) {
+                in.alpha_frame = make_frame();
+                in.alpha_frame->width = in.aw;
+                in.alpha_frame->height = in.ah;
+                in.alpha_frame->format = alpha_fmt();
+                check(av_frame_get_buffer(in.alpha_frame.get(), 0), "alpha plane");
+            } else {
+                check(av_frame_make_writable(in.alpha_frame.get()), "alpha writable");
+            }
             std::vector<std::uint8_t> row;
             wipe_row(row, in.aw, a, wipe);
             if (opt_.depth > 8) {

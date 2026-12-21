@@ -103,6 +103,8 @@ public:
     int height() const { return ch_; }
     const RenderTimes &last_times() const { return times_; }
     int graphs_built() const { return graphs_built_; }
+    // Perf round 3: frames that skipped the filter graph (straight cut).
+    int fast_frames() const { return fast_frames_; }
     // Perf round 1 (item 4): graphs kept across an edit (commands instead of a rebuild).
     int graphs_retargeted() const { return graphs_retargeted_; }
     // Perf round 1 (item 10): show the keyframe at or before each clip's
@@ -197,6 +199,8 @@ private:
     std::uint64_t spans_rev_ = 0;
     bool spans_valid_ = false;
     FramePtr conform(const AVFrame *f, int w, int h, AVPixelFormat fmt);
+    // Straight-cut fast path: one fitted media layer, no effects, graph skipped.
+    FramePtr try_fast(const std::vector<Layer> &layers, Micros t);
 
     const Project &project_;
     CompositorOptions opt_;
@@ -259,9 +263,11 @@ private:
     std::list<std::unique_ptr<Graph>> graphs_;  // most recent first
     FramePtr black_;
     SwsContext *conform_sws_ = nullptr;
+    SwsContext *fast_sws_ = nullptr;
     RenderTimes times_;
     int graphs_built_ = 0;
     int graphs_retargeted_ = 0;
+    int fast_frames_ = 0;
     bool keyframe_scrub_ = false;
     Micros now_ = 0;  // the time being rendered (zoom keyframes)
     // Captions draw as a view of their clip in the track's style (see
