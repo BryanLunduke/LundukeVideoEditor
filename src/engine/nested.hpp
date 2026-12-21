@@ -22,8 +22,8 @@ class NestedSource : public FrameSource {
 public:
     NestedSource(const Project &parent, int sequence, const CompositorOptions &parent_options);
     const AVFrame *frame_at(Micros t) override;
-    int width() const override { return comp_->width(); }
-    int height() const override { return comp_->height(); }
+    int width() const override { return comp_ ? comp_->width() : w_; }
+    int height() const override { return comp_ ? comp_->height() : h_; }
     AVPixelFormat pix_fmt() const override { return fmt_; }
     AVRational sar() const override { return {1, 1}; }
     ColourTags colour() const override;
@@ -35,7 +35,17 @@ private:
     AVPixelFormat fmt_;
     std::unique_ptr<Compositor> comp_;
     FramePtr cur_;
+    FramePtr black_;
+    int seq_ = 0;
+    int w_ = 2, h_ = 2;
+    bool blocked_ = false;
 };
+
+// Runtime nest stack: a programmatic cycle or a nest deeper than the cap
+// is refused so the renderer cannot hang or stack-overflow.
+bool nested_can_enter(int sequence);
+bool nested_enter(int sequence);
+void nested_leave();
 
 class NestedAudio : public SampleSource {
 public:
@@ -48,6 +58,8 @@ private:
     std::unique_ptr<AudioMixer> mix_;
     std::vector<float> buf_;  // interleaved stereo from buf_start_
     std::int64_t buf_start_ = -1;
+    int seq_ = 0;
+    bool blocked_ = false;
 };
 
 }  // namespace lve

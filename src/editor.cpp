@@ -466,39 +466,45 @@ void Editor::import_async(const std::string &path, const std::function<void(bool
             done(true, {});
         return;
     }
-    if (have && have->pending) {
-        if (done) {
-            std::lock_guard<std::mutex> lock(import_mutex_);
-            import_waiters_[have->path].push_back(done);
-        }
-        return;
-    }
-    MediaItem stub;
-    stub.path = path;
-    auto slash = path.rfind('/');
-    stub.name = slash == std::string::npos ? path : path.substr(slash + 1);
-    stub.pending = true;
-    stub.codecs = "Reading…";
+    const std::string probe_path = have ? have->path : path;
+    const std::string probe_key = canonical_media_path(probe_path);
     {
-        std::lock_guard<std::mutex> lock(mutex);
-        project.add_media(stub);
-        project.touch();
-    }
-    notify_changed();
-    if (done) {
         std::lock_guard<std::mutex> lock(import_mutex_);
-        import_waiters_[path].push_back(done);
+        if (active_import_probes_.count(probe_key)) {
+            // Probe already running for this path: wait for that job.
+            if (done)
+                import_waiters_[probe_path].push_back(done);
+            return;
+        }
+        active_import_probes_.insert(probe_key);
+        if (done)
+            import_waiters_[probe_path].push_back(done);
+    }
+    if (!have) {
+        MediaItem stub;
+        stub.path = path;
+        auto slash = path.rfind('/');
+        stub.name = slash == std::string::npos ? path : path.substr(slash + 1);
+        stub.pending = true;
+        stub.codecs = "Reading…";
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            project.add_media(stub);
+            project.touch();
+        }
+        notify_changed();
     }
     const std::uint64_t gen = import_gen_.load();
     ++import_jobs_;
-    import_threads_.emplace_back([this, path, gen] {
+    import_threads_.emplace_back([this, probe_path, probe_key, gen] {
         ImportDone r;
-        r.path = path;
+        r.path = probe_path;
         r.gen = gen;
-        r.ok = probe_media(path, r.item, &r.error);
+        r.ok = probe_media(probe_path, r.item, &r.error);
         {
             std::lock_guard<std::mutex> lock(import_mutex_);
             import_done_.push_back(std::move(r));
+            active_import_probes_.erase(probe_key);
         }
         imported_.emit();
         --import_jobs_;

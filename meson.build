@@ -1,7 +1,7 @@
 project(
   'lunduke-video-editor',
   'cpp',
-  version: '0.6.0~fix-1',
+  version: '0.6.0~fix-2',
   license: 'GPL-3.0-or-later',
   meson_version: '>=0.56.0',
   default_options: [
@@ -689,6 +689,47 @@ test_audit_ui = executable(
   install: false,
 )
 test('audit_ui', test_audit_ui, timeout: 60)
+
+# Round 2 audit: nested cycles, nested overlaps, stabilize PTS, subtitle \N.
+test_round2_fixes = executable(
+  'test_round2_fixes',
+  files('tests/test_round2_fixes.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('round2_fixes', test_round2_fixes, timeout: 300, is_parallel: false)
+
+test_round2_ui = executable(
+  'test_round2_ui',
+  files(
+    'tests/test_round2_ui.cpp',
+    'src/editor.cpp',
+    'src/main_window.cpp',
+    'src/preview/audio_output.cpp',
+    'src/preview/source_sound.cpp',
+    'src/preview/recorder.cpp',
+    'src/preview/preview_engine.cpp',
+    'src/preview/preview_area.cpp',
+    'src/ui/timeline_view.cpp',
+    'src/ui/media_bin.cpp',
+    'src/ui/inspector.cpp',
+    'src/ui/colour_panel.cpp',
+    'src/ui/preview_panel.cpp',
+    'src/ui/export_dialog.cpp',
+    'src/ui/scopes_window.cpp',
+    'src/ui/source_monitor.cpp',
+    'src/ui/theme.cpp',
+    'src/ui/glyphs.cpp',
+    'src/ui/widgets.cpp',
+    'src/ui/render_util.cpp',
+  ),
+  dependencies: [gtkmm_dep, gdk_x11_dep, engine_dep, avdevice_dep, epoxy_dep, thread_dep],
+  cpp_args: app_cpp_args,
+  install: false,
+)
+test('round2_ui', find_program('xvfb-run'),
+  args: ['-a', '-s', '-screen 0 1600x1000x24', test_round2_ui.full_path()],
+  depends: test_round2_ui, timeout: 60)
 
 # Fix 1: source monitor sound (shuttle resampling, the clock the picture follows).
 test_source_sound = executable(

@@ -125,6 +125,7 @@ private:
         bool outgoing = false;
         bool still = false;
         bool adjust = false;  // an adjustment layer: no input, a grade on the composite
+        bool vidstab = false;  // vidstabtransform needs source-time PTS, then sequential again
         ColourTags tags;  // media layers: what the source is converted from
         AVFilterContext *src = nullptr;
         AVFilterContext *alpha = nullptr;  // gray plane input, media layers with changing opacity
