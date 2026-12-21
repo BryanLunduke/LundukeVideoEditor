@@ -177,12 +177,20 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
         redraw();
     });
     playhead_conn_ = editor_.signal_playhead.connect([this](bool from_preview) {
+        const double before = hadj_ ? hadj_->get_value() : 0;
         if (from_preview)
             ensure_visible(editor_.playhead());
         time_label_.set_text(format_time(editor_.playhead(), editor_.project.fps()));
         // Only the playhead moved: the cached clip layer stays valid
-        // (review-1 P2), so just repaint.
-        canvas_.queue_draw();
+        // (review-1 P2). A scroll (playhead walked off the edge) still
+        // needs a full paint.
+        if (hadj_ && hadj_->get_value() != before) {
+            canvas_.queue_draw();
+        } else {
+            const double nx = x_of(editor_.playhead());
+            invalidate_playhead(last_playhead_x_, nx);
+            last_playhead_x_ = nx;
+        }
         minimap_.queue_draw();
     });
     media_conn_ = editor_.signal_media.connect([this] {
@@ -236,9 +244,23 @@ TimelineView::~TimelineView() {
 
 // Anything but the playhead changed: rebuild the cached clip layer on the
 // next paint.
+void TimelineView::invalidate_playhead(double old_x, double new_x) {
+    const int h = canvas_.get_allocated_height();
+    auto strip = [&](double x) {
+        const int x0 = std::max(0, int(std::floor(x)) - 28);
+        const int x1 = int(std::ceil(x)) + 88;  // line plus the timecode bubble
+        canvas_.queue_draw_area(x0, 0, std::max(1, x1 - x0), h);
+    };
+    if (old_x >= 0)
+        strip(old_x);
+    strip(new_x);
+}
+
 void TimelineView::redraw() {
     layer_dirty_ = true;
+    mini_layer_.clear();
     canvas_.queue_draw();
+    minimap_.queue_draw();
 }
 
 // Redraw every frame for MS milliseconds after now (one short animation).
@@ -2779,30 +2801,49 @@ void TimelineView::minimap_zoom_to(double left, double right) {
 bool TimelineView::on_minimap_draw(const Cairo::RefPtr<Cairo::Context> &cr) {
     const int w = minimap_.get_allocated_width();
     const int h = minimap_.get_allocated_height();
-    cr->set_source_rgb(0.08, 0.09, 0.11);
-    cr->rectangle(0, 0, w, h);
-    cr->fill();
     const Project &p = editor_.project;
     MinimapMap map = minimap_map();
     map.width = w;
-    int row = 0;
-    const int rows = std::max(1, int(p.tracks.size()));
-    const double rh = std::max(2.0, double(h - 4) / rows);
-    for (const Track &t : p.tracks) {
-        const double y = 2 + row * rh;
-        for (const Clip &c : t.clips) {
-            const double x0 = map.x_of(c.start);
-            const double x1 = map.x_of(c.end());
-            if (t.kind == TrackKind::Audio)
-                cr->set_source_rgb(0.28, 0.55, 0.42);
-            else if (t.kind == TrackKind::Overlay)
-                cr->set_source_rgb(0.72, 0.62, 0.28);
-            else
-                cr->set_source_rgb(0.32, 0.48, 0.72);
-            cr->rectangle(x0, y, std::max(1.0, x1 - x0), std::max(1.5, rh - 1));
-            cr->fill();
+    const bool rebuild = !mini_layer_ || mini_rev_ != p.revision() || mini_w_ != w || mini_h_ != h;
+    if (rebuild && w > 0 && h > 0) {
+        if (auto win = minimap_.get_window())
+            mini_layer_ = win->create_similar_image_surface(Cairo::FORMAT_ARGB32, w, h, 0);
+        if (mini_layer_) {
+            auto mc = Cairo::Context::create(mini_layer_);
+            mc->set_source_rgb(0.08, 0.09, 0.11);
+            mc->rectangle(0, 0, w, h);
+            mc->fill();
+            int row = 0;
+            const int rows = std::max(1, int(p.tracks.size()));
+            const double rh = std::max(2.0, double(h - 4) / rows);
+            for (const Track &t : p.tracks) {
+                const double y = 2 + row * rh;
+                for (const Clip &c : t.clips) {
+                    const double x0 = map.x_of(c.start);
+                    const double x1 = map.x_of(c.end());
+                    if (t.kind == TrackKind::Audio)
+                        mc->set_source_rgb(0.28, 0.55, 0.42);
+                    else if (t.kind == TrackKind::Overlay)
+                        mc->set_source_rgb(0.72, 0.62, 0.28);
+                    else
+                        mc->set_source_rgb(0.32, 0.48, 0.72);
+                    mc->rectangle(x0, y, std::max(1.0, x1 - x0), std::max(1.5, rh - 1));
+                    mc->fill();
+                }
+                ++row;
+            }
+            mini_rev_ = p.revision();
+            mini_w_ = w;
+            mini_h_ = h;
         }
-        ++row;
+    }
+    if (mini_layer_) {
+        cr->set_source(mini_layer_, 0, 0);
+        cr->paint();
+    } else {
+        cr->set_source_rgb(0.08, 0.09, 0.11);
+        cr->rectangle(0, 0, w, h);
+        cr->fill();
     }
     double vx = 0, vw = 0;
     map.viewport(vx, vw);

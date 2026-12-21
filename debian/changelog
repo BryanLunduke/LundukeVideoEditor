@@ -1,3 +1,18 @@
+lunduke-video-editor (0.6.0~perf-3) UNRELEASED; urgency=medium
+
+  * Performance round 3 (dev/test build):
+    - Straight-cut compositor path skips the filter graph when one fitted
+      clip fills the frame; titles reuse a raster cache; alpha planes and
+      swscale contexts are reused.
+    - Export pipelines composite with encode, parallel workers steal leftover
+      segments, and a later range can no longer fill the ready map and stall
+      the encoder. Audio skips the resampler when the decoder is already
+      48 kHz stereo float.
+    - Scrub drops a stale decode when a newer seek arrives; paused preview
+      meters tick at 4 Hz; timeline playhead and minimap paints stay cheap.
+
+ -- LCOS <lcos@lunduke.com>  Mon, 21 Dec 2026 16:00:00 +0000
+
 lunduke-video-editor (0.6.0~fix-2) UNRELEASED; urgency=medium
 
   * Round 2 audit fixes (dev/test build):

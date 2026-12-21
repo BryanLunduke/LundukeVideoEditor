@@ -691,13 +691,30 @@ bool AudioSource::decode_more() {
                 fifo_start_ = av_rescale_q(ts, st->time_base, AVRational{1, kRate});
                 positioned_ = true;
             }
-            const int max_out = swr_get_out_samples(swr_, frame_->nb_samples);
             const std::size_t old = fifo_.size();
-            fifo_.resize(old + std::size_t(max_out) * 2);
-            std::uint8_t *dst = reinterpret_cast<std::uint8_t *>(fifo_.data() + old);
-            const int got = swr_convert(swr_, &dst, max_out, const_cast<const std::uint8_t **>(frame_->extended_data),
-                                        frame_->nb_samples);
-            fifo_.resize(old + std::size_t(std::max(got, 0)) * 2);
+            const bool stereo = frame_->ch_layout.nb_channels == 2;
+            // Round 3: skip the resampler when the decoder already matches
+            // the mix (48 kHz stereo float).
+            if (stereo && frame_->sample_rate == kRate && frame_->format == AV_SAMPLE_FMT_FLT) {
+                fifo_.resize(old + std::size_t(frame_->nb_samples) * 2);
+                std::memcpy(fifo_.data() + old, frame_->data[0], sizeof(float) * std::size_t(frame_->nb_samples) * 2);
+            } else if (stereo && frame_->sample_rate == kRate && frame_->format == AV_SAMPLE_FMT_FLTP) {
+                fifo_.resize(old + std::size_t(frame_->nb_samples) * 2);
+                const float *l = reinterpret_cast<const float *>(frame_->data[0]);
+                const float *r = reinterpret_cast<const float *>(frame_->data[1]);
+                float *dst = fifo_.data() + old;
+                for (int i = 0; i < frame_->nb_samples; ++i) {
+                    dst[2 * i] = l[i];
+                    dst[2 * i + 1] = r[i];
+                }
+            } else {
+                const int max_out = swr_get_out_samples(swr_, frame_->nb_samples);
+                fifo_.resize(old + std::size_t(max_out) * 2);
+                std::uint8_t *dst = reinterpret_cast<std::uint8_t *>(fifo_.data() + old);
+                const int got = swr_convert(swr_, &dst, max_out, const_cast<const std::uint8_t **>(frame_->extended_data),
+                                            frame_->nb_samples);
+                fifo_.resize(old + std::size_t(std::max(got, 0)) * 2);
+            }
             av_frame_unref(frame_);
             return true;
         }

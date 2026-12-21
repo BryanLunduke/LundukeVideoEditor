@@ -1,7 +1,7 @@
 project(
   'lunduke-video-editor',
   'cpp',
-  version: '0.6.0~fix-2',
+  version: '0.6.0~perf-3',
   license: 'GPL-3.0-or-later',
   meson_version: '>=0.56.0',
   default_options: [
@@ -512,6 +512,15 @@ test_perf_round2 = executable(
 )
 test('perf_round2', test_perf_round2, timeout: 180)
 
+# Perf round 3: fast composite path, title cache, 2-worker export.
+test_perf_round3 = executable(
+  'test_perf_round3',
+  files('tests/test_perf_round3.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('perf_round3', test_perf_round3, timeout: 180)
+
 # Perf round 2: off-thread autosave and import probing.
 test_offthread = executable(
   'test_offthread',
@@ -745,6 +754,44 @@ bench_conform = executable(
   'bench_conform',
   files('tests/bench_conform.cpp'),
   dependencies: [engine_dep],
+  build_by_default: false,
+  install: false,
+)
+
+# Performance round 3: reproducible engine and UI harness (run by hand).
+bench_perf_round3 = executable(
+  'bench_perf_round3',
+  files('tests/bench_perf_round3.cpp'),
+  dependencies: [engine_dep],
+  build_by_default: false,
+  install: false,
+)
+bench_perf_round3_ui = executable(
+  'bench_perf_round3_ui',
+  files(
+    'tests/bench_perf_round3_ui.cpp',
+    'src/editor.cpp',
+    'src/main_window.cpp',
+    'src/preview/audio_output.cpp',
+    'src/preview/source_sound.cpp',
+    'src/preview/recorder.cpp',
+    'src/preview/preview_engine.cpp',
+    'src/preview/preview_area.cpp',
+    'src/ui/timeline_view.cpp',
+    'src/ui/media_bin.cpp',
+    'src/ui/inspector.cpp',
+    'src/ui/colour_panel.cpp',
+    'src/ui/preview_panel.cpp',
+    'src/ui/export_dialog.cpp',
+    'src/ui/scopes_window.cpp',
+    'src/ui/source_monitor.cpp',
+    'src/ui/theme.cpp',
+    'src/ui/glyphs.cpp',
+    'src/ui/widgets.cpp',
+    'src/ui/render_util.cpp',
+  ),
+  dependencies: [gtkmm_dep, gdk_x11_dep, engine_dep, avdevice_dep, epoxy_dep, thread_dep],
+  cpp_args: app_cpp_args,
   build_by_default: false,
   install: false,
 )
