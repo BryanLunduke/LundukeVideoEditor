@@ -61,6 +61,8 @@ struct CompositorOptions {
     // fast decoder paths), for Half and Quarter preview. Never in export.
     // LVE_DRAFT_DECODE=0 turns it off.
     bool draft_decode = false;
+    // Round 4: slice threads so a random preview seek returns sooner.
+    bool slice_threads = false;
     // Working space precision: 8 or 10 bits, chroma 420, 422 or 444 (FW4).
     // Every layer is converted to BT.709 limited range in this format
     // before compositing (FW1).
@@ -225,6 +227,7 @@ private:
         int threads = 0;
         std::size_t cache_bytes = 0;
         bool draft = false;
+        bool slice = false;
         bool shared = false;
         int cache_w = 0, cache_h = 0;
     };

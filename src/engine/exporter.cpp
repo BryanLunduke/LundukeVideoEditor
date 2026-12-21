@@ -282,6 +282,294 @@ std::vector<std::pair<std::int64_t, std::int64_t>> export_ranges(const Project &
     return ranges;
 }
 
+namespace {
+
+bool keyframe_at(const std::string &path, Micros t) {
+    AVFormatContext *fmt = nullptr;
+    if (avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0)
+        return false;
+    if (avformat_find_stream_info(fmt, nullptr) < 0) {
+        avformat_close_input(&fmt);
+        return false;
+    }
+    const int vs = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (vs < 0) {
+        avformat_close_input(&fmt);
+        return false;
+    }
+    AVStream *st = fmt->streams[vs];
+    std::int64_t ts = av_rescale_q(t, AVRational{1, 1000000}, st->time_base);
+    if (st->start_time != AV_NOPTS_VALUE)
+        ts += st->start_time;
+    av_seek_frame(fmt, vs, ts, AVSEEK_FLAG_BACKWARD);
+    AVPacket *pkt = av_packet_alloc();
+    bool key = t <= 1000;
+    Micros best = INT64_MIN;
+    for (int n = 0; n < 400 && av_read_frame(fmt, pkt) >= 0; ++n) {
+        if (pkt->stream_index == vs && pkt->pts != AV_NOPTS_VALUE) {
+            Micros pt = av_rescale_q(pkt->pts, st->time_base, AVRational{1, 1000000});
+            if (st->start_time != AV_NOPTS_VALUE)
+                pt -= av_rescale_q(st->start_time, st->time_base, AVRational{1, 1000000});
+            if (pt + 2000 >= t && (pkt->flags & AV_PKT_FLAG_KEY))
+                key = std::llabs(pt - t) <= 40000;
+            if (pt > t + 40000)
+                break;
+            best = pt;
+        }
+        av_packet_unref(pkt);
+    }
+    (void)best;
+    av_packet_free(&pkt);
+    avformat_close_input(&fmt);
+    return key;
+}
+
+bool clip_plain(const Project &p, const Clip &c) {
+    if (c.kind != ClipKind::Media || c.path.empty() || is_sequence_path(c.path))
+        return false;
+    if (c.speed != 1.0 || c.hold > 0 || !c.fit || c.fill || !c.effects.empty() || !c.keys.empty())
+        return false;
+    if (c.transition > 0 || std::fabs(c.xf.rotation) > 0.01 || c.xf.opacity < 0.999 || c.xf.scale != 1.0)
+        return false;
+    if (!c.grade.identity())
+        return false;
+    if (c.interp.any())
+        return false;
+    (void)p;
+    return true;
+}
+
+// Round 4: stream-copy H.264 when the timeline is straight cuts of matching
+// sources and every cut lands on a keyframe. Audio is mixed and encoded.
+bool try_smart_copy(const Project &project, const ExportSettings &s, Micros start, Micros end, int fps_num, int fps_den,
+                    const std::string &tmp, ExportResult &r) {
+    if (const char *off = std::getenv("LVE_NO_SMART_COPY"); off && *off == '1')
+        return false;
+    if (!s.video || s.video_codec != "libx264")
+        return false;
+    if (s.loudnorm || s.loudness_target != 0)
+        return false;
+    if (!s.lut.empty() || (s.lut_from_project && !project.output_lut.empty()))
+        return false;
+    if (project.precision > 8)
+        return false;
+    if (s.captions != CaptionExport::None && !caption_cues(project).empty())
+        return false;
+    if (s.chapters && !project.markers.empty())
+        return false;
+    // Soft subtitles and chapters are written by the normal Writer path.
+    const std::string ext = s.path.size() > 4 ? s.path.substr(s.path.rfind('.') + 1) : "";
+    if (ext != "mp4" && ext != "mov" && ext != "m4v")
+        return false;
+    if (s.width > 0 && s.width != project.width)
+        return false;
+    if (s.height > 0 && s.height != project.height)
+        return false;
+    if (s.fps_num > 0 && (s.fps_num != project.fps_num || s.fps_den != project.fps_den))
+        return false;
+    if (start != 0 || end != project.duration())
+        return false;
+
+    const Track *video = nullptr;
+    for (const Track &tr : project.tracks) {
+        if (tr.hidden)
+            continue;
+        if (tr.kind == TrackKind::Overlay && !tr.clips.empty())
+            return false;
+        if (tr.kind == TrackKind::Video) {
+            if (video && !tr.clips.empty())
+                return false;
+            if (!tr.clips.empty())
+                video = &tr;
+        }
+    }
+    if (!video || video->clips.empty() || !video->lut.empty())
+        return false;
+    Micros expect = 0;
+    for (const Clip &c : video->clips) {
+        if (!clip_plain(project, c))
+            return false;
+        if (std::llabs(c.start - expect) > project.frame_time(1))
+            return false;
+        expect = c.end();
+        if (!keyframe_at(c.path, c.in))
+            return false;
+    }
+
+    AVFormatContext *out = nullptr;
+    if (avformat_alloc_output_context2(&out, nullptr, nullptr, tmp.c_str()) < 0 || !out)
+        return false;
+    AVStream *vst = avformat_new_stream(out, nullptr);
+    const AVCodec *aenc = s.audio ? avcodec_find_encoder_by_name(s.audio_codec.c_str()) : nullptr;
+    AVCodecContext *actx = nullptr;
+    AVStream *ast = nullptr;
+    if (s.audio) {
+        if (!aenc) {
+            avformat_free_context(out);
+            return false;
+        }
+        actx = avcodec_alloc_context3(aenc);
+        actx->sample_rate = 48000;
+        AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
+        av_channel_layout_copy(&actx->ch_layout, &stereo);
+        actx->sample_fmt = aenc->sample_fmts ? aenc->sample_fmts[0] : AV_SAMPLE_FMT_FLTP;
+        actx->bit_rate = s.audio_bitrate;
+        actx->time_base = AVRational{1, 48000};
+        if (out->oformat->flags & AVFMT_GLOBALHEADER)
+            actx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        if (avcodec_open2(actx, aenc, nullptr) < 0) {
+            avcodec_free_context(&actx);
+            avformat_free_context(out);
+            return false;
+        }
+        ast = avformat_new_stream(out, nullptr);
+        avcodec_parameters_from_context(ast->codecpar, actx);
+        ast->time_base = actx->time_base;
+    }
+
+    bool header_ok = false;
+    AVPacket *pkt = av_packet_alloc();
+    std::int64_t frames = 0;
+    try {
+        Micros timeline = 0;
+        for (const Clip &c : video->clips) {
+            AVFormatContext *in = nullptr;
+            check(avformat_open_input(&in, c.path.c_str(), nullptr, nullptr), "smart copy open");
+            check(avformat_find_stream_info(in, nullptr), "smart copy probe");
+            const int vs = av_find_best_stream(in, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+            if (vs < 0)
+                throw AvError("smart copy: no video");
+            AVStream *ist = in->streams[vs];
+            if (ist->codecpar->codec_id != AV_CODEC_ID_H264 || ist->codecpar->width != project.width ||
+                ist->codecpar->height != project.height) {
+                avformat_close_input(&in);
+                throw AvError("smart copy: source does not match");
+            }
+            if (!header_ok) {
+                avcodec_parameters_copy(vst->codecpar, ist->codecpar);
+                vst->codecpar->codec_tag = 0;
+                vst->time_base = ist->time_base;
+                vst->avg_frame_rate = AVRational{fps_num, fps_den};
+                if (!(out->oformat->flags & AVFMT_NOFILE))
+                    check(avio_open(&out->pb, tmp.c_str(), AVIO_FLAG_WRITE), "smart copy create");
+                AVDictionary *opts = nullptr;
+                av_dict_set(&opts, "movflags", "+faststart", 0);
+                check(avformat_write_header(out, &opts), "smart copy header");
+                av_dict_free(&opts);
+                header_ok = true;
+            }
+            std::int64_t seek = av_rescale_q(c.in, AVRational{1, 1000000}, ist->time_base);
+            if (ist->start_time != AV_NOPTS_VALUE)
+                seek += ist->start_time;
+            av_seek_frame(in, vs, seek, AVSEEK_FLAG_BACKWARD);
+            bool first = true;
+            while (av_read_frame(in, pkt) >= 0) {
+                if (pkt->stream_index != vs) {
+                    av_packet_unref(pkt);
+                    continue;
+                }
+                Micros pt = 0;
+                if (pkt->pts != AV_NOPTS_VALUE) {
+                    pt = av_rescale_q(pkt->pts, ist->time_base, AVRational{1, 1000000});
+                    if (ist->start_time != AV_NOPTS_VALUE)
+                        pt -= av_rescale_q(ist->start_time, ist->time_base, AVRational{1, 1000000});
+                }
+                if (pt + 1000 < c.in) {
+                    av_packet_unref(pkt);
+                    continue;
+                }
+                if (pt >= c.out - 1000) {
+                    av_packet_unref(pkt);
+                    break;
+                }
+                if (first && !(pkt->flags & AV_PKT_FLAG_KEY)) {
+                    av_packet_unref(pkt);
+                    avformat_close_input(&in);
+                    throw AvError("smart copy: cut is not a keyframe");
+                }
+                first = false;
+                const Micros rel = timeline + (pt - c.in);
+                pkt->pts = av_rescale_q(rel, AVRational{1, 1000000}, vst->time_base);
+                pkt->dts = pkt->dts == AV_NOPTS_VALUE
+                               ? pkt->pts
+                               : av_rescale_q(timeline + (av_rescale_q(pkt->dts, ist->time_base, AVRational{1, 1000000}) -
+                                                          (ist->start_time != AV_NOPTS_VALUE
+                                                               ? av_rescale_q(ist->start_time, ist->time_base,
+                                                                              AVRational{1, 1000000})
+                                                               : 0) -
+                                                          c.in),
+                                              AVRational{1, 1000000}, vst->time_base);
+                pkt->duration = av_rescale_q(pkt->duration, ist->time_base, vst->time_base);
+                pkt->stream_index = vst->index;
+                pkt->pos = -1;
+                check(av_interleaved_write_frame(out, pkt), "smart copy write");
+                av_packet_unref(pkt);
+                ++frames;
+            }
+            avformat_close_input(&in);
+            timeline += c.duration();
+        }
+        if (actx && ast) {
+            AudioMixer mix(project, actx->sample_fmt, actx->frame_size > 0 ? actx->frame_size : 1024);
+            mix.seek(0);
+            const std::int64_t total = av_rescale(project.duration(), 48000, kSecond);
+            std::int64_t done = 0;
+            AVPacket *ap = av_packet_alloc();
+            while (done < total) {
+                FramePtr a = mix.next();
+                a->pts = done;
+                done += a->nb_samples;
+                check(avcodec_send_frame(actx, a.get()), "smart copy audio");
+                for (;;) {
+                    const int ret = avcodec_receive_packet(actx, ap);
+                    if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+                        break;
+                    check(ret, "smart copy audio packet");
+                    av_packet_rescale_ts(ap, actx->time_base, ast->time_base);
+                    ap->stream_index = ast->index;
+                    check(av_interleaved_write_frame(out, ap), "smart copy audio write");
+                    av_packet_unref(ap);
+                }
+            }
+            avcodec_send_frame(actx, nullptr);
+            for (;;) {
+                const int ret = avcodec_receive_packet(actx, ap);
+                if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+                    break;
+                check(ret, "smart copy audio flush");
+                av_packet_rescale_ts(ap, actx->time_base, ast->time_base);
+                ap->stream_index = ast->index;
+                check(av_interleaved_write_frame(out, ap), "smart copy audio write");
+                av_packet_unref(ap);
+            }
+            av_packet_free(&ap);
+        }
+        av_write_trailer(out);
+    } catch (...) {
+        av_packet_free(&pkt);
+        avcodec_free_context(&actx);
+        if (out->pb)
+            avio_closep(&out->pb);
+        avformat_free_context(out);
+        g_unlink(tmp.c_str());
+        return false;
+    }
+    av_packet_free(&pkt);
+    avcodec_free_context(&actx);
+    if (out->pb)
+        avio_closep(&out->pb);
+    avformat_free_context(out);
+    r.frames = long(frames);
+    r.smart_copy = true;
+    r.video_codec = "copy-h264";
+    r.width = project.width;
+    r.height = project.height;
+    r.seconds_of_video = double(project.duration()) / kSecond;
+    return frames > 0;
+}
+
+}  // namespace
+
 ExportResult export_project(const Project &project, const ExportSettings &s) {
     const auto t0 = std::chrono::steady_clock::now();
     ExportResult r;
@@ -342,6 +630,15 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
         const Micros start = std::clamp<Micros>(s.start, 0, std::max<Micros>(0, end));
         if (end - start <= 0)
             throw AvError("the timeline is empty");
+
+        if (try_smart_copy(project, s, start, end, fps_num, fps_den, tmp, r)) {
+            if (g_rename(tmp.c_str(), s.path.c_str()) != 0)
+                throw AvError("cannot write " + s.path);
+            r.ok = true;
+            r.wall_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            r.realtime_factor = r.wall_seconds > 0 ? r.seconds_of_video / r.wall_seconds : 0;
+            return r;
+        }
 
         const Project picture = project_for_caption_export(project, s.captions);
 

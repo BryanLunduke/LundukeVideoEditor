@@ -298,6 +298,47 @@ int main(int argc, char **argv) {
     bench_scrub(out, "layered Full", layered, 1.0, 40);
     bench_drag(out, "simple Full", simple, 1.0);
     bench_drag(out, "layered Full", layered, 1.0);
+    // Neighbourhood GOP scrub: 2-frame steps around 3 s, after a warm seek.
+    {
+        CompositorOptions co;
+        co.scale = 1.0;
+        co.fast_scaling = true;
+        co.frame_cache_mb = 192;
+        Compositor c(simple, co);
+        Micros t = Micros(3.0 * kSecond);
+        c.render(t);
+        std::vector<double> times;
+        for (int i = 0; i < 40; ++i) {
+            t += (i % 2 ? -1 : 1) * simple.frame_time(2);
+            t = std::clamp<Micros>(t, 0, simple.duration() - simple.frame_time(1));
+            const auto a = Clock::now();
+            c.render(t);
+            times.push_back(ms(a, Clock::now()));
+        }
+        const Pct q = pct(times);
+        line(out, "gopscrub  simple Full            40 steps  median %6.2f ms  p95 %6.2f ms  max %6.2f ms\n", q.median,
+             q.p95, q.max);
+    }
+    {
+        CompositorOptions co;
+        co.scale = 1.0;
+        co.fast_scaling = true;
+        co.frame_cache_mb = 48;
+        Compositor c(simple, co);
+        c.set_keyframe_scrub(true);
+        c.render(0);
+        std::mt19937 rng(42);
+        std::uniform_real_distribution<double> pos(0, 7.5);
+        std::vector<double> times;
+        for (int i = 0; i < 20; ++i) {
+            const auto a = Clock::now();
+            c.render(Micros(pos(rng) * kSecond));
+            times.push_back(ms(a, Clock::now()));
+        }
+        const Pct q = pct(times);
+        line(out, "keyscrub  simple Full            20 jumps  median %6.1f ms  p95 %6.1f ms  max %6.1f ms\n", q.median,
+             q.p95, q.max);
+    }
 
     const std::string tmp = "/tmp/lve-perf3-export";
     g_mkdir_with_parents(tmp.c_str(), 0755);
@@ -308,6 +349,32 @@ int main(int argc, char **argv) {
     // Two workers can stall on master when the later range fills the ready
     // map; keep the measurement, but do not block the rest of the harness.
     bench_export(out, "layered 2 workers", layered, 2, tmp + "/layered-2.mp4");
+    {
+        ExportSettings s = preset_settings("youtube-1080p");
+        s.path = tmp + "/simple-draft.mp4";
+        s.loudnorm = false;
+        s.loudness_target = 0;
+        s.render_threads = 1;
+        s.speed = "ultrafast";
+        const ExportResult r = export_project(simple, s);
+        const double fps = r.wall_seconds > 0 ? r.frames / r.wall_seconds : 0;
+        line(out, "export    %-22s %ld frames  %.3f s wall  %.1f fps  %.2fx realtime  graphs %d  %s%s\n", "simple draft",
+             r.frames, r.wall_seconds, fps, r.realtime_factor, r.graphs_built, r.ok ? "ok" : r.error.c_str(),
+             r.smart_copy ? "  smart-copy" : "");
+    }
+    {
+        ExportSettings s = preset_settings("youtube-1080p");
+        s.path = tmp + "/simple-copy.mp4";
+        s.loudnorm = false;
+        s.loudness_target = 0;
+        s.render_threads = 1;
+        s.speed = "veryfast";
+        const ExportResult r = export_project(simple, s);
+        const double fps = r.wall_seconds > 0 ? r.frames / r.wall_seconds : 0;
+        line(out, "export    %-22s %ld frames  %.3f s wall  %.1f fps  %.2fx realtime  graphs %d  %s%s\n",
+             "simple smart-copy", r.frames, r.wall_seconds, fps, r.realtime_factor, r.graphs_built,
+             r.ok ? "ok" : r.error.c_str(), r.smart_copy ? "  smart-copy" : "");
+    }
 
     if (out)
         std::fclose(out);

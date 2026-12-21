@@ -1075,9 +1075,13 @@ void TimelineView::draw_overlay(const Cairo::RefPtr<Cairo::Context> &cr, int, in
     cr->stroke();
     {
         const std::string tc = format_time(editor_.playhead(), p.fps());
-        auto layout = canvas_.create_pango_layout(tc);
-        Pango::FontDescription fd("Monospace Bold 8");
-        layout->set_font_description(fd);
+        if (!playhead_layout_ || playhead_tc_ != tc) {
+            playhead_layout_ = canvas_.create_pango_layout(tc);
+            Pango::FontDescription fd("Monospace Bold 8");
+            playhead_layout_->set_font_description(fd);
+            playhead_tc_ = tc;
+        }
+        auto layout = playhead_layout_;
         int tw, th;
         layout->get_pixel_size(tw, th);
         const double bw = tw + 12;

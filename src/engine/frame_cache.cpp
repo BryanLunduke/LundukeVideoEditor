@@ -28,7 +28,8 @@ std::size_t SharedFrameCache::default_budget() {
         return std::size_t(64) << 20;
     if (ram < (std::size_t(10) << 30))
         return std::size_t(128) << 20;
-    return std::size_t(256) << 20;
+    // Round 4: hold about five seconds of 1080p YUV around the playhead.
+    return std::size_t(384) << 20;
 }
 
 int SharedFrameCache::preroll_prepared_limit() {

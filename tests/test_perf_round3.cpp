@@ -98,9 +98,11 @@ int main() {
     es.loudnorm = false;
     es.render_threads = 2;
     es.speed = "ultrafast";
+    setenv("LVE_NO_SMART_COPY", "1", 1);
     const ExportResult er = export_project(p, es);
     CHECK(er.ok);
     CHECK(er.frames >= 40);
+    unsetenv("LVE_NO_SMART_COPY");
 
     // Audio still reads after the passthrough path.
     AudioSource as(path);

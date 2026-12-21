@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 namespace {
 
@@ -66,6 +67,25 @@ in vec2 v_uv;
 out vec4 color;
 uniform sampler2D tex;
 void main() { color = vec4(texture(tex, v_uv).rgb, 1.0); }
+)";
+
+// Round 4: BT.709 limited YUV -> RGB in the fragment shader.
+const char *kFragmentYuv = R"(#version 150
+in vec2 v_uv;
+out vec4 color;
+uniform sampler2D tex_y;
+uniform sampler2D tex_u;
+uniform sampler2D tex_v;
+void main() {
+    float y = texture(tex_y, v_uv).r;
+    float u = texture(tex_u, v_uv).r - 0.5;
+    float v = texture(tex_v, v_uv).r - 0.5;
+    y = 1.1643 * (y - 0.062745);
+    float r = y + 1.7927 * v;
+    float g = y - 0.2132 * u - 0.5329 * v;
+    float b = y + 2.1124 * u;
+    color = vec4(clamp(r, 0.0, 1.0), clamp(g, 0.0, 1.0), clamp(b, 0.0, 1.0), 1.0);
+}
 )";
 
 unsigned compile(unsigned type, const char *src) {
@@ -137,6 +157,7 @@ void PreviewArea::on_realize() {
     shaders_ok_ = program_ != 0;
     if (!program_)
         program_ = link_program(kFragmentSimple);
+    yuv_program_ = link_program(kFragmentYuv);
     if (!program_) {
         std::fprintf(stderr, "preview: no usable GL program\n");
         return;
@@ -146,7 +167,10 @@ void PreviewArea::on_realize() {
     glGenBuffers(1, &vbo_);
     glGenTextures(1, &tex_);
     glGenTextures(1, &tex_before_);
-    for (unsigned t : {tex_, tex_before_}) {
+    glGenTextures(1, &tex_y_);
+    glGenTextures(1, &tex_u_);
+    glGenTextures(1, &tex_v_);
+    for (unsigned t : {tex_, tex_before_, tex_y_, tex_u_, tex_v_}) {
         glBindTexture(GL_TEXTURE_2D, t);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -163,6 +187,11 @@ void PreviewArea::on_unrealize() {
     if (!has_error()) {
         glDeleteTextures(1, &tex_);
         glDeleteTextures(1, &tex_before_);
+        glDeleteTextures(1, &tex_y_);
+        glDeleteTextures(1, &tex_u_);
+        glDeleteTextures(1, &tex_v_);
+        if (yuv_program_)
+            glDeleteProgram(yuv_program_);
         if (pbo_ok_)
             glDeleteBuffers(2, pbo_);
         glDeleteBuffers(1, &vbo_);
@@ -177,6 +206,44 @@ void PreviewArea::show_frame(lve::FramePtr frame) {
     pending_before_.reset();
     compare_ = false;
     queue_render();
+}
+
+void PreviewArea::upload_yuv(const AVFrame *f) {
+    auto plane = [](unsigned tex, int w, int h, const std::uint8_t *data, int stride, bool resize) {
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, stride);
+        if (resize)
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, w, h, 0, GL_RED, GL_UNSIGNED_BYTE, data);
+        else
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RED, GL_UNSIGNED_BYTE, data);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    };
+    const bool resize = f->width != yuv_w_ || f->height != yuv_h_;
+    plane(tex_y_, f->width, f->height, f->data[0], f->linesize[0], resize);
+    if (f->format == AV_PIX_FMT_NV12) {
+        // Split NV12 chroma into U and V so the same shader runs.
+        const int cw = (f->width + 1) / 2, ch = (f->height + 1) / 2;
+        std::vector<std::uint8_t> u(std::size_t(cw) * ch), v(std::size_t(cw) * ch);
+        for (int y = 0; y < ch; ++y) {
+            const std::uint8_t *row = f->data[1] + std::ptrdiff_t(y) * f->linesize[1];
+            for (int x = 0; x < cw; ++x) {
+                u[std::size_t(y) * cw + x] = row[2 * x];
+                v[std::size_t(y) * cw + x] = row[2 * x + 1];
+            }
+        }
+        plane(tex_u_, cw, ch, u.data(), cw, resize);
+        plane(tex_v_, cw, ch, v.data(), cw, resize);
+    } else {
+        const int cw = (f->width + 1) / 2, ch = (f->height + 1) / 2;
+        plane(tex_u_, cw, ch, f->data[1], f->linesize[1], resize);
+        plane(tex_v_, cw, ch, f->data[2], f->linesize[2], resize);
+    }
+    yuv_w_ = f->width;
+    yuv_h_ = f->height;
+    tex_w_ = f->width;
+    tex_h_ = f->height;
+    yuv_ = true;
 }
 
 void PreviewArea::show_compare(lve::FramePtr after, lve::FramePtr before, double split) {
@@ -242,10 +309,16 @@ bool PreviewArea::on_render(const Glib::RefPtr<Gdk::GLContext> &) {
 
     const bool fresh = bool(pending_);
     if (pending_) {
-        upload(tex_, tex_w_, tex_h_, pending_.get(), pbo_i_);
-        pbo_i_ ^= 1;
-        if (compare_ && pending_before_)
-            upload(tex_before_, before_w_, before_h_, pending_before_.get(), pbo_i_);
+        const int fmt = pending_->format;
+        if (yuv_program_ && !compare_ && (fmt == AV_PIX_FMT_YUV420P || fmt == AV_PIX_FMT_YUVJ420P || fmt == AV_PIX_FMT_NV12)) {
+            upload_yuv(pending_.get());
+        } else {
+            yuv_ = false;
+            upload(tex_, tex_w_, tex_h_, pending_.get(), pbo_i_);
+            pbo_i_ ^= 1;
+            if (compare_ && pending_before_)
+                upload(tex_before_, before_w_, before_h_, pending_before_.get(), pbo_i_);
+        }
         pending_.reset();
         pending_before_.reset();
     }
@@ -264,7 +337,8 @@ bool PreviewArea::on_render(const Glib::RefPtr<Gdk::GLContext> &) {
         float(-qw), float(qh),  0.f, 0.f,  //
         float(qw),  float(qh),  1.f, 0.f,
     };
-    glUseProgram(program_);
+    const unsigned prog = (yuv_ && yuv_program_ && !compare_) ? yuv_program_ : program_;
+    glUseProgram(prog);
     glBindVertexArray(vao_);
     glBindBuffer(GL_ARRAY_BUFFER, vbo_);
     glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STREAM_DRAW);
@@ -272,6 +346,17 @@ bool PreviewArea::on_render(const Glib::RefPtr<Gdk::GLContext> &) {
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), nullptr);
     glEnableVertexAttribArray(1);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), reinterpret_cast<void *>(2 * sizeof(float)));
+    if (yuv_ && yuv_program_ && !compare_) {
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, tex_y_);
+        glUniform1i(glGetUniformLocation(prog, "tex_y"), 0);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, tex_u_);
+        glUniform1i(glGetUniformLocation(prog, "tex_u"), 1);
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, tex_v_);
+        glUniform1i(glGetUniformLocation(prog, "tex_v"), 2);
+    } else {
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, tex_);
     glUniform1i(glGetUniformLocation(program_, "tex"), 0);
@@ -286,6 +371,7 @@ bool PreviewArea::on_render(const Glib::RefPtr<Gdk::GLContext> &) {
         glUniform1f(glGetUniformLocation(program_, "zebra"), float(zebra_ire_));
         glUniform1i(glGetUniformLocation(program_, "phase"), zebra_phase_);
         glUniform2f(glGetUniformLocation(program_, "tex_size"), float(tex_w_), float(tex_h_));
+    }
     }
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glBindVertexArray(0);

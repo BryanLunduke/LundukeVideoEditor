@@ -365,6 +365,7 @@ void PreviewPanel::pause() {
     engine_->pause();
     update_play_button();
     editor_.set_playhead(engine_->position(), true);
+    arm_tick(33);
 }
 
 void PreviewPanel::shuttle(int dir) {
@@ -392,6 +393,8 @@ void PreviewPanel::seek(Micros t) {
     t = std::clamp<Micros>(t, 0, std::max<Micros>(0, editor_.project.duration()));
     seek_time_ = Clock::now();
     shown_seek_ = engine_->seek(t);
+    if (!tick_.connected())
+        arm_tick(33);
     if (editor_.playhead() != t)
         editor_.set_playhead(t, true);
     update_time();
@@ -446,11 +449,46 @@ void PreviewPanel::on_frame() {
         return;
     if (engine_->playing())
         editor_.set_playhead(f.time, true);
-    if (on_picture)
-        on_picture(f.frame.get());
+    if (on_picture) {
+        if (f.frame->format == AV_PIX_FMT_RGBA) {
+            on_picture(f.frame.get());
+        } else {
+            // Scopes still read RGBA.
+            FramePtr rgba = make_frame();
+            rgba->width = f.frame->width;
+            rgba->height = f.frame->height;
+            rgba->format = AV_PIX_FMT_RGBA;
+            if (av_frame_get_buffer(rgba.get(), 32) >= 0) {
+                SwsContext *sws = sws_getContext(f.frame->width, f.frame->height, AVPixelFormat(f.frame->format),
+                                                 rgba->width, rgba->height, AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr,
+                                                 nullptr, nullptr);
+                if (sws) {
+                    sws_scale(sws, f.frame->data, f.frame->linesize, 0, f.frame->height, rgba->data, rgba->linesize);
+                    sws_freeContext(sws);
+                    on_picture(rgba.get());
+                }
+            }
+        }
+    }
     const int phase = engine_->playing() ? (zebra_phase_ += 2) : 0;
     area_.set_overlay(overlay_mode_, zebra_ire_, phase);
-    if (!area_.shaders_ok()) {
+    if (!area_.shaders_ok() || (f.frame && f.frame->format != AV_PIX_FMT_RGBA && !area_.shaders_ok())) {
+        if (f.frame && f.frame->format != AV_PIX_FMT_RGBA) {
+            FramePtr rgba = make_frame();
+            rgba->width = f.frame->width;
+            rgba->height = f.frame->height;
+            rgba->format = AV_PIX_FMT_RGBA;
+            if (av_frame_get_buffer(rgba.get(), 32) >= 0) {
+                SwsContext *sws = sws_getContext(f.frame->width, f.frame->height, AVPixelFormat(f.frame->format),
+                                                 rgba->width, rgba->height, AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr,
+                                                 nullptr, nullptr);
+                if (sws) {
+                    sws_scale(sws, f.frame->data, f.frame->linesize, 0, f.frame->height, rgba->data, rgba->linesize);
+                    sws_freeContext(sws);
+                    f.frame = std::move(rgba);
+                }
+            }
+        }
         if (f.compare && f.before && f.frame && f.before->width == f.frame->width) {
             av_frame_make_writable(f.frame.get());
             const int half = std::clamp(int(f.frame->width * f.compare_split), 0, f.frame->width);
@@ -534,7 +572,12 @@ bool PreviewPanel::tick() {
     }
     // Idle: 4 Hz is enough for the playhead-ended check; 30 Hz burned CPU
     // while paused (the GtkGLArea toplevel still woke for every timeout).
-    const int want = (engine_->playing() || live || meters_dirty_) ? 33 : 250;
+    const int want = (engine_->playing() || live || meters_dirty_) ? 33 : 0;
+    if (want == 0) {
+        tick_.disconnect();
+        tick_ms_ = 0;
+        return false;
+    }
     if (want != tick_ms_) {
         arm_tick(want);
         return false;
