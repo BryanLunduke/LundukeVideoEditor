@@ -142,6 +142,40 @@ Micros Clip::next_key_time(Micros now) const {
 
 void Project::touch() { revision_ = ++g_revision; }
 
+void Project::copy_meta_from(const Project &src) {
+    if (this == &src)
+        return;
+    width = src.width;
+    height = src.height;
+    fps_num = src.fps_num;
+    fps_den = src.fps_den;
+    sample_rate = src.sample_rate;
+    precision = src.precision;
+    output_lut = src.output_lut;
+    markers = src.markers;
+    media = src.media;
+    folders = src.folders;
+    in_point = src.in_point;
+    out_point = src.out_point;
+    sequence_id = src.sequence_id;
+    sequence_name = src.sequence_name;
+    next_id_ = src.next_id_;
+    revision_ = src.revision_;
+    if (sequences.size() != src.sequences.size()) {
+        sequences = src.sequences;
+        for (auto &seq : sequences)
+            seq.tracks.clear();
+        return;
+    }
+    for (std::size_t i = 0; i < sequences.size(); ++i) {
+        sequences[i].id = src.sequences[i].id;
+        sequences[i].name = src.sequences[i].name;
+        sequences[i].markers = src.sequences[i].markers;
+        sequences[i].in_point = src.sequences[i].in_point;
+        sequences[i].out_point = src.sequences[i].out_point;
+    }
+}
+
 const Effect *Clip::effect(const std::string &type) const {
     for (const auto &e : effects)
         if (e.type == type && e.enabled)

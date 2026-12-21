@@ -295,17 +295,17 @@ void MediaBin::make_draggable(Gtk::Widget &w, const std::string &payload) {
 }
 
 Glib::RefPtr<Gdk::Pixbuf> MediaBin::strip_for(const std::string &path, ThumbStrip &info) {
-    auto it = strips_.find(path);
-    if (it != strips_.end() && it->second.first) {
-        info = it->second.second;
-        return it->second.first;
+    if (auto *hit = strips_.get(path); hit && hit->first) {
+        info = hit->second;
+        return hit->first;
     }
     ThumbStrip ts;
     if (!editor_.analyzer.thumbs(path, ts) || ts.png.empty() || ts.count < 1)
         return {};
     try {
         auto pb = Gdk::Pixbuf::create_from_file(ts.png);
-        strips_[path] = {pb, ts};
+        const std::size_t bytes = pb ? std::size_t(pb->get_rowstride()) * std::size_t(std::max(0, pb->get_height())) : 1;
+        strips_.put(path, {pb, ts}, bytes);
         info = ts;
         return pb;
     } catch (...) {

@@ -74,7 +74,7 @@ bool Editor::edit(const std::string &label, const std::function<bool(Project &)>
         return false;
     if (dragging_)
         return drag(fn);
-    Project before = project;
+    History::TrackSnap before = History::snapshot_tracks(project, edit_snap_.tracks.empty() ? nullptr : &edit_snap_);
     bool ok;
     {
         std::lock_guard<std::mutex> lock(mutex);
@@ -85,7 +85,7 @@ bool Editor::edit(const std::string &label, const std::function<bool(Project &)>
     if (!ok) {
         // Make sure a failed edit left nothing half done.
         std::lock_guard<std::mutex> lock(mutex);
-        project = before;
+        History::restore_tracks(project, before);
         return false;
     }
     const gint64 now = g_get_monotonic_time();
@@ -93,6 +93,7 @@ bool Editor::edit(const std::string &label, const std::function<bool(Project &)>
                         !history.can_redo() && now - merge_time_ < 2 * G_USEC_PER_SEC;
     if (!merged)
         history.checkpoint(before, label);
+    edit_snap_ = History::snapshot_tracks(project, &before);
     merge_key_ = merge;
     merge_size_ = history.undo_size();
     merge_time_ = now;

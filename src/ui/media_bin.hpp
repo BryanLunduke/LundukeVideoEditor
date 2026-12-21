@@ -11,6 +11,8 @@
 
 #include <gtkmm.h>
 
+#include "lru_cache.hpp"
+
 #include <map>
 #include <string>
 #include <vector>
@@ -68,7 +70,7 @@ private:
     Gtk::Label *empty_hint_ = nullptr;
     std::string signature_;    // rebuild tiles only when the media list changes
     std::string selected_;     // path of the selected tile
-    std::map<std::string, std::pair<Glib::RefPtr<Gdk::Pixbuf>, lve::ThumbStrip>> strips_;
+    LruCache<std::string, std::pair<Glib::RefPtr<Gdk::Pixbuf>, lve::ThumbStrip>> strips_{0, std::size_t(32) << 20};
     sigc::connection changed_, media_;
     Gtk::Menu menu_;
     void tile_menu(const std::string &path, GdkEventButton *e);

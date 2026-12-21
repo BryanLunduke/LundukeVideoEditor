@@ -882,11 +882,19 @@ void MainWindow::cmd_scopes() {
         scopes_->on_reset_loudness = [this] { preview_->engine().reset_loudness(); };
         scopes_->signal_overlay.connect(
             [this](const std::string &mode, double ire) { preview_->set_exposure_overlay(mode, ire); });
-        preview_->on_picture = [this](const AVFrame *f) {
-            if (scopes_)
-                scopes_->show_picture(f);
-        };
+        scopes_->signal_hide().connect([this] { preview_->on_picture = nullptr; });
+        scopes_->signal_show().connect([this] {
+            preview_->on_picture = [this](const AVFrame *f) {
+                if (scopes_ && scopes_->get_visible())
+                    scopes_->show_picture(f);
+            };
+            preview_->engine().refresh();
+        });
     }
+    preview_->on_picture = [this](const AVFrame *f) {
+        if (scopes_ && scopes_->get_visible())
+            scopes_->show_picture(f);
+    };
     scopes_->present();
     preview_->engine().refresh();  // a picture for the scopes straight away
 }
@@ -1183,7 +1191,7 @@ void MainWindow::hint(const std::string &text) { status_left_.set_text(text); }
 
 void MainWindow::update_status() {
     // PF1: proxy making waits while the preview plays.
-    editor_.analyzer.set_paused(preview_->engine().playing());
+    editor_.analyzer.set_paused(preview_->engine().playing() || preview_->engine().scrubbing());
     const AnalyzerStatus a = editor_.analyzer.status();
     std::string right;
     if (a.queued > 0) {

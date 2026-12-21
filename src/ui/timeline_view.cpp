@@ -195,7 +195,7 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
     });
     media_conn_ = editor_.signal_media.connect([this] {
         thumbs_.clear();
-        thumbs_bytes_ = 0;
+        clip_bodies_.clear();
         peaks_.clear();
         offline_.clear();
         redraw();
@@ -271,9 +271,14 @@ void TimelineView::start_tick(guint &tick, gint64 &t0, int ms) {
     guint *tp = &tick;
     gint64 *tp0 = &t0;
     tick = canvas_.add_tick_callback([this, tp, tp0, ms](const Glib::RefPtr<Gdk::FrameClock> &) {
-        redraw();
+        // Selection and filmstrip fades only dirty the cached clip bodies
+        // that actually changed; the rest of the layer stays valid.
+        layer_dirty_ = true;
+        canvas_.queue_draw();
         if (g_get_monotonic_time() - *tp0 > gint64(ms) * 1000 + 20000) {
             *tp = 0;
+            layer_dirty_ = true;
+            canvas_.queue_draw();
             return false;
         }
         return true;
@@ -315,7 +320,12 @@ void TimelineView::apply_zoom(double pps, double anchor) {
     update_scroll();
     double value = anchor - (anchor_x >= 0 && anchor_x <= w ? anchor_x : w / 2) / pps_;
     hadj_->set_value(std::max(0.0, value));
-    redraw();
+    if (zoom_preview_ && layer_) {
+        canvas_.queue_draw();
+    } else {
+        clip_bodies_.clear();
+        redraw();
+    }
     signal_zoom_changed.emit(pps_);
 }
 
@@ -337,6 +347,7 @@ void TimelineView::set_zoom(double pps, double anchor, bool animate) {
     zoom_to_ = pps;
     zoom_anchor_ = anchor;
     zoom_t0_ = g_get_monotonic_time();
+    zoom_preview_ = true;
     if (!zoom_tick_)
         zoom_tick_ = canvas_.add_tick_callback([this](const Glib::RefPtr<Gdk::FrameClock> &) {
             const double t = (g_get_monotonic_time() - zoom_t0_) / 150000.0;
@@ -344,6 +355,9 @@ void TimelineView::set_zoom(double pps, double anchor, bool animate) {
             apply_zoom(zoom_from_ * std::pow(zoom_to_ / zoom_from_, e), zoom_anchor_);
             if (t >= 1) {
                 zoom_tick_ = 0;
+                zoom_preview_ = false;
+                clip_bodies_.clear();
+                apply_zoom(zoom_to_, zoom_anchor_);
                 return false;
             }
             return true;
@@ -826,10 +840,9 @@ Micros TimelineView::snap(Micros t, const std::vector<int> &exclude, bool *snapp
 // Converting the whole strip with set_source_pixbuf for every tile on every
 // draw was most of the timeline's cost (review-1 P2).
 Cairo::RefPtr<Cairo::Surface> TimelineView::thumbs_for(const std::string &path, ThumbStrip &info) {
-    auto it = thumbs_.find(path);
-    if (it != thumbs_.end()) {
-        info = it->second.second;
-        return it->second.first;
+    if (auto *hit = thumbs_.get(path)) {
+        info = hit->second;
+        return hit->first;
     }
     Cairo::RefPtr<Cairo::Surface> pb;
     ThumbStrip strip;
@@ -847,17 +860,11 @@ Cairo::RefPtr<Cairo::Surface> TimelineView::thumbs_for(const std::string &path, 
             pb.clear();
         }
     }
-    // Bounded: a strip is at most ~8 MB (121 frames of 128x128 ARGB), but a
-    // project can name hundreds of files. Past 64 MB, start over; the strips
-    // in use are decoded again from their PNGs on the next draw.
-    constexpr std::size_t kThumbBudget = std::size_t(64) << 20;
-    const std::size_t bytes = std::size_t(std::max(0, strip.count)) * std::size_t(std::max(0, strip.w)) * std::size_t(std::max(0, strip.h)) * 4;
-    if (thumbs_bytes_ + bytes > kThumbBudget) {
-        thumbs_.clear();
-        thumbs_bytes_ = 0;
-    }
-    thumbs_bytes_ += bytes;
-    thumbs_[path] = {pb, strip};
+    // Bounded LRU: a strip is at most ~8 MB (121 frames of 128x128 ARGB).
+    // Past 64 MB the least recently used strips go, not the whole cache.
+    const std::size_t bytes = std::size_t(std::max(0, strip.count)) * std::size_t(std::max(0, strip.w)) *
+                              std::size_t(std::max(0, strip.h)) * 4;
+    thumbs_.put(path, {pb, strip}, std::max<std::size_t>(1, bytes));
     info = strip;
     if (pb && !thumb_ready_.count(path)) {
         thumb_ready_[path] = theme::animations() ? g_get_monotonic_time() : 0;
@@ -885,6 +892,19 @@ bool TimelineView::on_draw_canvas(const Cairo::RefPtr<Cairo::Context> &cr) {
     // During playback the preview repaints the whole window every frame;
     // this keeps the timeline's part of that to one blit.
     const LayerKey key{editor_.project.revision(), pps_, hadj_->get_value(), w, h, canvas_.get_scale_factor()};
+    if (zoom_preview_ && layer_ && layer_key_.w == w && layer_key_.h == h && layer_key_.scale == key.scale &&
+        layer_key_.pps > 0) {
+        const double sx = pps_ / layer_key_.pps;
+        const double dx = (layer_key_.scroll - hadj_->get_value()) * pps_;
+        cr->save();
+        cr->translate(dx, 0);
+        cr->scale(sx, 1.0);
+        cr->set_source(layer_, 0, 0);
+        cr->paint();
+        cr->restore();
+        draw_overlay(cr, w, h);
+        return true;
+    }
     if (w > 0 && h > 0 && (!layer_ || layer_dirty_ || !(key == layer_key_))) {
         if (!layer_ || layer_key_.w != w || layer_key_.h != h || layer_key_.scale != key.scale) {
             layer_.clear();
@@ -1278,6 +1298,15 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
     // Overlay pictures (picture-in-picture, logos) on upper tracks.
     const bool overlay_pic = !text && !audio && (t.kind == TrackKind::Overlay || !c.fit);
 
+    const int alpha_q = int(std::lround(thumb_alpha(c.path) * 20.0));
+    ClipBody &body = clip_bodies_[c.id];
+    const bool cache_hit = body.ready && body.surface && body.revision == p.revision() && body.alpha_q == alpha_q &&
+                           std::fabs(body.pps - pps_) < 1e-6 && std::fabs(body.cw - cw) < 0.4 && std::fabs(body.h - h) < 0.4;
+    if (cache_hit) {
+        cr->set_source(body.surface, std::floor(x0) - 1, std::floor(y) - 1);
+        cr->paint();
+    } else {
+
     // Soft drop shadow.
     rounded_rect(cr, x0 + 0.5, y + 1.5, cw - 1, h - 1, 5);
     cr->set_source_rgba(0, 0, 0, 0.35);
@@ -1333,6 +1362,14 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
                 const double first = std::max(x0, 0.0);
                 const double last = std::min(x1, canvas_w);
                 const double k0 = std::max(0.0, std::floor((first - x0 - 1) / (tw + 1)));
+                const double alpha = thumb_alpha(c.path);
+                // One clip for the visible strip, then a repeating pattern
+                // per tile instead of save/clip/translate/scale/paint.
+                cr->save();
+                cr->rectangle(first, y + hh + 1.5, std::max(0.0, last - first), th);
+                cr->clip();
+                auto pat = Cairo::SurfacePattern::create(pb);
+                pat->set_filter(Cairo::FILTER_GOOD);
                 for (double k = k0; x0 + 1 + k * (tw + 1) < last; k += 1) {
                     const double tx = x0 + 1 + k * (tw + 1);
                     const Micros src = c.kind == ClipKind::Image || c.hold > 0
@@ -1340,15 +1377,15 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
                                            : c.in + c.source_span(Micros((k * (tw + 1) + tw / 2) / pps_ * kSecond));
                     int idx = info.interval > 0 ? int(src / info.interval) : 0;
                     idx = std::clamp(idx, 0, info.count - 1);
-                    cr->save();
+                    Cairo::Matrix m = Cairo::identity_matrix();
+                    m.translate(tx - idx * tw, y + hh + 1.5);
+                    m.scale(s, s);
+                    pat->set_matrix(m);
+                    cr->set_source(pat);
                     cr->rectangle(tx, y + hh + 1.5, tw, th);
-                    cr->clip();
-                    cr->translate(tx - idx * tw, y + hh + 1.5);
-                    cr->scale(s, s);
-                    cr->set_source(pb, 0, 0);
-                    cr->paint_with_alpha(thumb_alpha(c.path));
-                    cr->restore();
+                    cr->paint_with_alpha(alpha);
                 }
+                cr->restore();
                 cr->set_source_rgba(0, 0, 0, 0.10);
                 cr->rectangle(x0, y + hh, cw, h - hh);
                 cr->fill();
@@ -1395,19 +1432,31 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
             cr->set_source_rgba(tint.r, tint.g, tint.b, 0.95);
             const double amp_max = wh / 2 - 3;
             const double start = x0 + 2 + std::floor(std::max(0.0, first - x0 - 2) / 3) * 3;
+            // One path for the whole waveform; peaks are walked once with a
+            // running max for the current 3 px zoom bucket.
+            std::size_t cursor = 0;
+            int run = 0;
+            cr->begin_new_path();
             for (double x = start; x < last - 1; x += 3) {
                 const Micros a = c.in + c.source_span(Micros((x - x0) / pps_ * kSecond));
                 const Micros b = c.in + c.source_span(Micros((x + 3 - x0) / pps_ * kSecond));
                 std::size_t ia = std::size_t(std::max<Micros>(0, a) * Analyzer::kPeaksPerSecond / kSecond);
                 std::size_t ib = std::size_t(std::max<Micros>(0, b) * Analyzer::kPeaksPerSecond / kSecond) + 1;
                 ib = std::min(ib, pk->size());
-                int m = 0;
-                for (std::size_t i = ia; i < ib; ++i)
-                    m = std::max<int>(m, (*pk)[i]);
-                const double bh = std::max(0.8, std::min(1.0, m / 255.0 * vol) * amp_max);
+                ia = std::min(ia, pk->size());
+                if (ia < cursor) {
+                    cursor = ia;
+                    run = 0;
+                }
+                while (cursor < ib) {
+                    run = std::max<int>(run, (*pk)[cursor]);
+                    ++cursor;
+                }
+                const double bh = std::max(0.8, std::min(1.0, run / 255.0 * vol) * amp_max);
                 rounded_rect(cr, x, mid - bh, 2, bh * 2, 1);
-                cr->fill();
+                run = 0;
             }
+            cr->fill();
         }
         // Volume line: centre of the clip is 100 %, top is 200 %. With
         // volume points it follows them (and the fades) exactly as it plays.
@@ -1613,6 +1662,25 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
     cr->set_line_width(1);
     cr->set_source_rgba(1, 1, 1, 0.16);
     cr->stroke();
+    {
+        const int sx = int(std::floor(x0)) - 1;
+        const int sy = int(std::floor(y)) - 1;
+        const int sw = std::max(2, int(std::ceil(cw)) + 4);
+        const int sh = std::max(2, int(std::ceil(h)) + 6);
+        auto surf = Cairo::ImageSurface::create(Cairo::FORMAT_ARGB32, sw, sh);
+        auto gc = Cairo::Context::create(surf);
+        cr->get_target()->flush();
+        gc->set_source(cr->get_target(), -sx, -sy);
+        gc->paint();
+        body.surface = surf;
+        body.pps = pps_;
+        body.cw = cw;
+        body.h = h;
+        body.revision = p.revision();
+        body.alpha_q = alpha_q;
+        body.ready = true;
+    }
+    }
 
     // Fade handles: knobs on the top corners of the selected or hovered
     // clip. Drag one in to fade in or out; the shape shows the fade.

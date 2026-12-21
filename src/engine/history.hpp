@@ -53,7 +53,12 @@ public:
         std::vector<std::vector<std::shared_ptr<Track>>> sequence_tracks;
     };
     static TrackSnap snapshot_tracks(const Project &p);
+    // Share unchanged tracks with `share_with` (round 5A).
+    static TrackSnap snapshot_tracks(const Project &p, const TrackSnap *share_with);
     static void restore_tracks(Project &p, const TrackSnap &s);
+    // Copy `src` into `dst`, keeping dst tracks that still match `src`.
+    static void assign_sharing(Project &dst, const Project &src);
+    void checkpoint(const TrackSnap &before, const std::string &label);
 
 private:
     struct Entry {

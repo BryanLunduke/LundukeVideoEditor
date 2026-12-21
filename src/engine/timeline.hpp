@@ -623,6 +623,8 @@ public:
     // Audio: is this track heard (mute and solo)?
     bool audible(const Track &track) const;
 
+    // Copy scalars, media, markers and sequence shells; leave tracks alone.
+    void copy_meta_from(const Project &src);
     // Bumped by every edit, so caches know to rebuild.
     std::uint64_t revision() const { return revision_; }
     // Revisions come from one process-wide counter, so a project restored by

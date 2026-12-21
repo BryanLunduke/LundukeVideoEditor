@@ -68,6 +68,7 @@ public:
     void prioritize(const std::set<std::string> &paths);
     // Hold all work (while the preview plays).
     void set_paused(bool on);
+    bool paused() const { return paused_; }
     // The proxy width for a source width at a divisor.
     static int proxy_width(int source_width, int divisor);
     // Worker thread: something finished for `path` (use a Dispatcher).
