@@ -8,6 +8,10 @@
 #include "../engine/compositor.hpp"
 #include "../engine/media.hpp"
 #include "../engine/overlay_render.hpp"
+
+extern "C" {
+#include <libswscale/swscale.h>
+}
 #include "glyphs.hpp"
 #include "theme.hpp"
 #include "ui_util.hpp"
@@ -22,6 +26,22 @@ using Clock = std::chrono::steady_clock;
 namespace {
 double ms_since(Clock::time_point t) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+}
+
+bool scale_rgba(SwsContext *&sws, int &cw, int &ch, int &cf, const AVFrame *src, AVFrame *dst) {
+    if (!sws || cw != src->width || ch != src->height || cf != src->format) {
+        if (sws)
+            sws_freeContext(sws);
+        sws = sws_getContext(src->width, src->height, AVPixelFormat(src->format), dst->width, dst->height, AV_PIX_FMT_RGBA,
+                             SWS_BILINEAR, nullptr, nullptr, nullptr);
+        cw = src->width;
+        ch = src->height;
+        cf = src->format;
+    }
+    if (!sws)
+        return false;
+    sws_scale(sws, src->data, src->linesize, 0, src->height, dst->data, dst->linesize);
+    return true;
 }
 }  // namespace
 
@@ -219,6 +239,7 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
 
     engine_->set_quality(0.5);
     editor_.signal_changed.connect([this] {
+        sync_draft_quality();
         update_start();
         edit_time_ = Clock::now();
         edit_pending_ = true;
@@ -226,6 +247,7 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
         handles_.queue_draw();
         update_time();
     });
+    editor_.signal_file.connect([this] { sync_draft_quality(); });
     editor_.signal_selection.connect([this] { handles_.queue_draw(); });
     editor_.signal_media.connect([this] { engine_->media_changed(); });
     editor_.signal_playhead.connect([this](bool from_preview) {
@@ -334,6 +356,21 @@ PreviewPanel::~PreviewPanel() {
     tick_.disconnect();
     engine_->set_notify(nullptr);
     engine_.reset();
+    if (scopes_sws_)
+        sws_freeContext(scopes_sws_);
+    if (display_sws_)
+        sws_freeContext(display_sws_);
+}
+
+void PreviewPanel::sync_draft_quality() {
+    const bool drag = editor_.dragging();
+    if (drag == draft_drag_)
+        return;
+    draft_drag_ = drag;
+    if (quality_.active() != "full")
+        return;
+    engine_->set_quality(drag ? 0.5 : 1.0);
+    engine_->refresh();
 }
 
 void PreviewPanel::toggle_play() {
@@ -391,6 +428,7 @@ void PreviewPanel::step(int frames) {
 
 void PreviewPanel::seek(Micros t) {
     t = std::clamp<Micros>(t, 0, std::max<Micros>(0, editor_.project.duration()));
+    editor_.analyzer.set_paused(true);
     seek_time_ = Clock::now();
     shown_seek_ = engine_->seek(t);
     if (!tick_.connected())
@@ -449,25 +487,19 @@ void PreviewPanel::on_frame() {
         return;
     if (engine_->playing())
         editor_.set_playhead(f.time, true);
+    sync_draft_quality();
     if (on_picture) {
         if (f.frame->format == AV_PIX_FMT_RGBA) {
             on_picture(f.frame.get());
         } else {
-            // Scopes still read RGBA.
+            // Scopes still read RGBA. Reuse the scaler while the window is open.
             FramePtr rgba = make_frame();
             rgba->width = f.frame->width;
             rgba->height = f.frame->height;
             rgba->format = AV_PIX_FMT_RGBA;
-            if (av_frame_get_buffer(rgba.get(), 32) >= 0) {
-                SwsContext *sws = sws_getContext(f.frame->width, f.frame->height, AVPixelFormat(f.frame->format),
-                                                 rgba->width, rgba->height, AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr,
-                                                 nullptr, nullptr);
-                if (sws) {
-                    sws_scale(sws, f.frame->data, f.frame->linesize, 0, f.frame->height, rgba->data, rgba->linesize);
-                    sws_freeContext(sws);
-                    on_picture(rgba.get());
-                }
-            }
+            if (av_frame_get_buffer(rgba.get(), 32) >= 0 &&
+                scale_rgba(scopes_sws_, scopes_sws_w_, scopes_sws_h_, scopes_sws_fmt_, f.frame.get(), rgba.get()))
+                on_picture(rgba.get());
         }
     }
     const int phase = engine_->playing() ? (zebra_phase_ += 2) : 0;
@@ -478,16 +510,9 @@ void PreviewPanel::on_frame() {
             rgba->width = f.frame->width;
             rgba->height = f.frame->height;
             rgba->format = AV_PIX_FMT_RGBA;
-            if (av_frame_get_buffer(rgba.get(), 32) >= 0) {
-                SwsContext *sws = sws_getContext(f.frame->width, f.frame->height, AVPixelFormat(f.frame->format),
-                                                 rgba->width, rgba->height, AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr,
-                                                 nullptr, nullptr);
-                if (sws) {
-                    sws_scale(sws, f.frame->data, f.frame->linesize, 0, f.frame->height, rgba->data, rgba->linesize);
-                    sws_freeContext(sws);
-                    f.frame = std::move(rgba);
-                }
-            }
+            if (av_frame_get_buffer(rgba.get(), 32) >= 0 &&
+                scale_rgba(display_sws_, display_sws_w_, display_sws_h_, display_sws_fmt_, f.frame.get(), rgba.get()))
+                f.frame = std::move(rgba);
         }
         if (f.compare && f.before && f.frame && f.before->width == f.frame->width) {
             av_frame_make_writable(f.frame.get());
@@ -547,6 +572,7 @@ void PreviewPanel::update_play_button() {
 }
 
 bool PreviewPanel::tick() {
+    sync_draft_quality();
     if (engine_->take_ended()) {
         update_play_button();
         editor_.set_playhead(engine_->position(), true);

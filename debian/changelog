@@ -1,3 +1,18 @@
+lunduke-video-editor (0.6.0~perf-5a) UNRELEASED; urgency=medium
+
+  * Performance round 5A (dev/test build):
+    - Hidden Scopes skip the YUV to RGBA conversion; a visible Scopes
+      window reuses one SwsContext.
+    - Timeline zoom stretches the cached layer, then repaints once; clip
+      bodies, waveforms and filmstrips are cached or batched.
+    - Effects gallery thumbnails key on the clip, not the playhead.
+    - Full preview drops to Half while a slider drag is live; analysis
+      pauses while scrubbing.
+    - Timeline, media bin and gallery thumbnails use bounded LRU caches.
+    - Edits and preview revisions copy only mutated tracks.
+
+ -- LCOS <lcos@lunduke.com>  Mon, 21 Dec 2026 18:00:00 +0000
+
 lunduke-video-editor (0.6.0~perf-4) UNRELEASED; urgency=medium
 
   * Performance round 4 (dev/test build):

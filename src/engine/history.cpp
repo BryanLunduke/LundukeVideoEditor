@@ -95,21 +95,50 @@ std::size_t approx_bytes(const Project &p) {
     return n;
 }
 
-History::TrackSnap History::snapshot_tracks(const Project &p) {
+History::TrackSnap History::snapshot_tracks(const Project &p) { return snapshot_tracks(p, nullptr); }
+
+History::TrackSnap History::snapshot_tracks(const Project &p, const TrackSnap *share_with) {
     TrackSnap s;
     s.shell = p;
     s.shell.tracks.clear();
     for (auto &seq : s.shell.sequences)
         seq.tracks.clear();
+    const auto *prev = share_with ? &share_with->tracks : nullptr;
     for (const auto &t : p.tracks)
-        s.tracks.push_back(std::make_shared<Track>(t));
-    for (const auto &seq : p.sequences) {
+        s.tracks.push_back(share_track(t, prev));
+    for (std::size_t i = 0; i < p.sequences.size(); ++i) {
+        const auto *prev_seq =
+            share_with && i < share_with->sequence_tracks.size() ? &share_with->sequence_tracks[i] : nullptr;
         std::vector<std::shared_ptr<Track>> st;
-        for (const auto &t : seq.tracks)
-            st.push_back(std::make_shared<Track>(t));
+        for (const auto &t : p.sequences[i].tracks)
+            st.push_back(share_track(t, prev_seq));
         s.sequence_tracks.push_back(std::move(st));
     }
     return s;
+}
+
+void History::assign_sharing(Project &dst, const Project &src) {
+    if (&dst == &src)
+        return;
+    dst.copy_meta_from(src);
+    auto share_vec = [](std::vector<Track> &out, const std::vector<Track> &in) {
+        if (out.size() != in.size()) {
+            out = in;
+            return;
+        }
+        for (std::size_t i = 0; i < in.size(); ++i) {
+            if (out[i].id == in[i].id && track_equal(out[i], in[i]))
+                continue;
+            out[i] = in[i];
+        }
+    };
+    share_vec(dst.tracks, src.tracks);
+    if (dst.sequences.size() != src.sequences.size()) {
+        dst.sequences = src.sequences;
+        return;
+    }
+    for (std::size_t i = 0; i < src.sequences.size(); ++i)
+        share_vec(dst.sequences[i].tracks, src.sequences[i].tracks);
 }
 
 void History::restore_tracks(Project &p, const TrackSnap &s) {
@@ -199,6 +228,42 @@ void History::checkpoint(const Project &before, const std::string &label) {
     redo_.clear();
     const Entry *prev = undo_.empty() ? nullptr : &undo_.back();
     push(undo_, capture(before, label, prev));
+    trim();
+}
+
+void History::checkpoint(const TrackSnap &before, const std::string &label) {
+    for (const auto &e : redo_)
+        bytes_ -= e.bytes;
+    redo_.clear();
+    const Entry *prev = undo_.empty() ? nullptr : &undo_.back();
+    Entry e;
+    e.shell = before.shell;
+    e.label = label;
+    e.revision = before.shell.revision();
+    const auto *prev_tracks = prev ? &prev->tracks : nullptr;
+    for (const auto &t : before.tracks)
+        e.tracks.push_back(t ? share_track(*t, prev_tracks) : t);
+    for (std::size_t i = 0; i < before.sequence_tracks.size(); ++i) {
+        const auto *prev_seq = prev && i < prev->sequence_tracks.size() ? &prev->sequence_tracks[i] : nullptr;
+        std::vector<std::shared_ptr<Track>> st;
+        for (const auto &t : before.sequence_tracks[i])
+            st.push_back(t ? share_track(*t, prev_seq) : t);
+        e.sequence_tracks.push_back(std::move(st));
+    }
+    e.bytes = approx_bytes(e.shell) + label.size();
+    std::map<const Track *, bool> seen;
+    auto add = [&](const std::shared_ptr<Track> &t) {
+        if (!t || seen[t.get()])
+            return;
+        seen[t.get()] = true;
+        e.bytes += track_bytes(*t);
+    };
+    for (const auto &t : e.tracks)
+        add(t);
+    for (const auto &seq : e.sequence_tracks)
+        for (const auto &t : seq)
+            add(t);
+    push(undo_, std::move(e));
     trim();
 }
 

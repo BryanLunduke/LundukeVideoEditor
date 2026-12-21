@@ -69,6 +69,8 @@ public:
     void set_uncapped(bool on) { uncapped_ = on; }
     // Scrub. The newest request wins; returns its id.
     std::uint64_t seek(Micros t);
+    // True for a short window after the last seek, so background work can wait.
+    bool scrubbing() const;
     // The project changed: show the current frame again.
     void refresh();
     Micros position() const { return position_; }
@@ -129,6 +131,7 @@ private:
     Micros seek_target_ = 0;
     std::uint64_t seek_id_ = 0;
     std::chrono::steady_clock::time_point seek_time_{};
+    std::atomic<std::int64_t> last_seek_us_{0};
     std::atomic<Micros> position_{0};
     std::uint64_t play_session_ = 0;
 

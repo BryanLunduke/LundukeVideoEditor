@@ -8,6 +8,7 @@
 #include "glyphs.hpp"
 #include "render_util.hpp"
 #include "theme.hpp"
+#include "lru_cache.hpp"
 #include "ui_util.hpp"
 
 #include <algorithm>
@@ -84,9 +85,7 @@ Inspector::Inspector(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8), e
     editor_.signal_selection.connect([this] { sync(); });
     editor_.signal_changed.connect([this] { sync(); });
     editor_.signal_playhead.connect([this](bool) {
-        if (stack_.get_visible_child_name() == "effects")
-            sync_gallery();
-        else
+        if (stack_.get_visible_child_name() != "effects")
             sync_anim();
     });
     stack_.property_visible_child_name().signal_changed().connect([this] { sync_gallery(); });
@@ -1247,22 +1246,21 @@ bool Inspector::render_next_thumb() {
     const Clip *c = p.clip(id);
     if (!c || thumbs_.empty() || stack_.get_visible_child_name() != "effects")
         return false;
-    // A frame of this clip alone, at the playhead if it is over the clip.
-    const Micros at = std::clamp(editor_.playhead(), c->start, std::max(c->start, c->end() - p.frame_time(1)));
+    // One stable frame per clip (in-point / mid), not the playhead, so
+    // scrubbing with the Effects tab open does not re-render the gallery.
+    const Micros at = c->start + std::min<Micros>(c->duration() / 2, kSecond / 4);
     ThumbJob job;
     for (const Thumb &th : thumbs_) {
         Micros t = at;
         if (th.type == "fade")  // the start and end are black; show it part way in
             t = c->start + std::min<Micros>(c->duration() / 2, kSecond / 4);
-        // Key on what the picture depends on: the clip's own settings and time.
         char key[160];
-        std::snprintf(key, sizeof key, "%s|%d|%lld|%lld|%lld|%s", c->path.c_str(), id, (long long)t, (long long)c->in,
-                      (long long)c->start, th.type.c_str());
-        auto it = thumb_cache_.find(key);
-        if (it != thumb_cache_.end()) {
-            if (it->second)
-                th.image->set(it->second->scale_simple(
-                    kThumbW, std::max(1, kThumbW * it->second->get_height() / it->second->get_width()), Gdk::INTERP_BILINEAR));
+        std::snprintf(key, sizeof key, "%s|%d|%lld|%lld|%s", c->path.c_str(), id, (long long)c->in, (long long)c->start,
+                      th.type.c_str());
+        if (auto *hit = thumb_cache_.get(key)) {
+            if (*hit)
+                th.image->set((*hit)->scale_simple(
+                    kThumbW, std::max(1, kThumbW * (*hit)->get_height() / (*hit)->get_width()), Gdk::INTERP_BILINEAR));
             continue;
         }
         job.items.push_back(ThumbItem{th.type, key, t});
@@ -1364,9 +1362,7 @@ void Inspector::thumbs_ready() {
                 std::memcpy(pb->get_pixels() + std::ptrdiff_t(y) * pb->get_rowstride(),
                             d.rgba.data() + std::size_t(y) * d.w * 4, std::size_t(d.w) * 4);
         }
-        if (thumb_cache_.size() > 200)
-            thumb_cache_.clear();
-        thumb_cache_[d.key] = pb;
+        thumb_cache_.put(d.key, pb);
         if (d.gen != gen || !pb)
             continue;
         for (const Thumb &th : thumbs_)

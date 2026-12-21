@@ -17,6 +17,8 @@
 #include <map>
 #include <memory>
 
+struct SwsContext;
+
 class PreviewPanel : public Gtk::Box {
 public:
     explicit PreviewPanel(Editor &editor);
@@ -162,6 +164,12 @@ private:
     lve::TrackBox track_box_{0, 0, 64, 64};
     double track_x0_ = 0, track_y0_ = 0;
 
+    void sync_draft_quality();
+    SwsContext *scopes_sws_ = nullptr;
+    int scopes_sws_w_ = 0, scopes_sws_h_ = 0, scopes_sws_fmt_ = -1;
+    SwsContext *display_sws_ = nullptr;
+    int display_sws_w_ = 0, display_sws_h_ = 0, display_sws_fmt_ = -1;
+    bool draft_drag_ = false;
     std::uint64_t shown_seek_ = 0;
     std::chrono::steady_clock::time_point seek_time_{}, edit_time_{};
     bool edit_pending_ = false;

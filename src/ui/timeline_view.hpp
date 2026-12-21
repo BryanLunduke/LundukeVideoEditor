@@ -12,6 +12,8 @@
 
 #include <gtkmm.h>
 
+#include "lru_cache.hpp"
+
 #include <map>
 #include <memory>
 #include <string>
@@ -260,8 +262,16 @@ private:
 
     Glib::RefPtr<Gtk::GestureZoom> pinch_;  // touchpad pinch zooms like Ctrl+scroll
     double pinch_base_ = 0;
-    std::map<std::string, std::pair<Cairo::RefPtr<Cairo::Surface>, lve::ThumbStrip>> thumbs_;
-    std::size_t thumbs_bytes_ = 0;  // decoded size of thumbs_, capped at 64 MB
+    LruCache<std::string, std::pair<Cairo::RefPtr<Cairo::Surface>, lve::ThumbStrip>> thumbs_{0, std::size_t(64) << 20};
+    struct ClipBody {
+        Cairo::RefPtr<Cairo::Surface> surface;
+        double pps = 0, cw = 0, h = 0;
+        std::uint64_t revision = 0;
+        int alpha_q = 100;
+        bool ready = false;
+    };
+    std::map<int, ClipBody> clip_bodies_;
+    bool zoom_preview_ = false;
     std::map<std::string, std::shared_ptr<const std::vector<std::uint8_t>>> peaks_;
     sigc::connection playhead_conn_, changed_conn_, media_conn_, selection_conn_;
     sigc::connection focus_conn_;

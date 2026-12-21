@@ -1,7 +1,7 @@
 project(
   'lunduke-video-editor',
   'cpp',
-  version: '0.6.0~perf-4',
+  version: '0.6.0~perf-5a',
   license: 'GPL-3.0-or-later',
   meson_version: '>=0.56.0',
   default_options: [
@@ -529,6 +529,59 @@ test_perf_round4 = executable(
   install: false,
 )
 test('perf_round4', test_perf_round4, timeout: 180)
+
+# Perf round 5A: LRU caches, track-sharing copies, timeline and gallery UI.
+test_perf_round5a = executable(
+  'test_perf_round5a',
+  files(
+    'tests/test_perf_round5a.cpp',
+    'src/editor.cpp',
+    'src/preview/audio_output.cpp',
+    'src/preview/preview_engine.cpp',
+    'src/ui/timeline_view.cpp',
+    'src/ui/inspector.cpp',
+    'src/ui/colour_panel.cpp',
+    'src/ui/widgets.cpp',
+    'src/ui/glyphs.cpp',
+    'src/ui/theme.cpp',
+    'src/ui/render_util.cpp',
+  ),
+  dependencies: [gtkmm_dep, gdk_x11_dep, engine_dep, avdevice_dep, epoxy_dep, thread_dep],
+  install: false,
+)
+test('perf_round5a', find_program('xvfb-run'),
+  args: ['-a', '-s', '-screen 0 1600x1000x24', test_perf_round5a.full_path()],
+  depends: test_perf_round5a, timeout: 90)
+
+bench_perf_round5a = executable(
+  'bench_perf_round5a',
+  files(
+    'tests/bench_perf_round5a.cpp',
+    'src/editor.cpp',
+    'src/main_window.cpp',
+    'src/preview/audio_output.cpp',
+    'src/preview/source_sound.cpp',
+    'src/preview/recorder.cpp',
+    'src/preview/preview_engine.cpp',
+    'src/preview/preview_area.cpp',
+    'src/ui/timeline_view.cpp',
+    'src/ui/media_bin.cpp',
+    'src/ui/inspector.cpp',
+    'src/ui/colour_panel.cpp',
+    'src/ui/preview_panel.cpp',
+    'src/ui/export_dialog.cpp',
+    'src/ui/scopes_window.cpp',
+    'src/ui/source_monitor.cpp',
+    'src/ui/theme.cpp',
+    'src/ui/glyphs.cpp',
+    'src/ui/widgets.cpp',
+    'src/ui/render_util.cpp',
+  ),
+  dependencies: [gtkmm_dep, gdk_x11_dep, engine_dep, avdevice_dep, epoxy_dep, thread_dep],
+  cpp_args: app_cpp_args,
+  build_by_default: false,
+  install: false,
+)
 
 # Perf round 2: off-thread autosave and import probing.
 test_offthread = executable(

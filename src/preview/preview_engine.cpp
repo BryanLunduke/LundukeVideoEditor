@@ -6,6 +6,7 @@
 #include <glib.h>
 
 #include "../engine/audio_mixer.hpp"
+#include "../engine/history.hpp"
 #include "audio_output.hpp"
 
 #include <algorithm>
@@ -180,6 +181,7 @@ std::uint64_t PreviewEngine::seek(Micros t) {
         seek_target_ = t;
         id = ++seek_id_;
         seek_time_ = Clock::now();
+        last_seek_us_ = now_us();
         ++play_session_;
     }
     position_ = t;
@@ -193,6 +195,11 @@ std::uint64_t PreviewEngine::seek(Micros t) {
     }
     cv_.notify_all();
     return id;
+}
+
+bool PreviewEngine::scrubbing() const {
+    const std::int64_t t = last_seek_us_.load();
+    return t > 0 && now_us() - t < 300000;
 }
 
 void PreviewEngine::refresh() {
@@ -401,7 +408,7 @@ void PreviewEngine::run() {
         {
             std::lock_guard<std::mutex> plock(project_mutex_);
             if (!comp_ || project_.revision() != snapshot_.revision())
-                snapshot_ = project_;
+                History::assign_sharing(snapshot_, project_);
         }
         // 10-bit projects preview in 10 bits at Full quality (FW4); below
         // Full the preview is a draft and stays 8-bit.

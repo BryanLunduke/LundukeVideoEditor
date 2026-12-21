@@ -144,6 +144,7 @@ private:
     std::size_t merge_size_ = 0;
     gint64 merge_time_ = 0;
     lve::History::TrackSnap drag_before_;
+    lve::History::TrackSnap edit_snap_;
     std::string drag_label_;
     bool drag_changed_ = false;
     bool drag_cancelled_ = false;
