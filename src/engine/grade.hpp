@@ -28,6 +28,8 @@ struct Lut3D {
     int size1 = 0;
     std::vector<float> table1;    // size1 * 3
     void apply(const double in[3], double out[3]) const;  // trilinear (3D) / linear (1D)
+    // Tetrahedral interpolation, matching FFmpeg lut3d (preview GPU / CPU fallback).
+    void apply_tetra(const double in[3], double out[3]) const;
 };
 
 // Parse an Adobe/Resolve .cube file (3D or 1D). False with a reason.
@@ -44,6 +46,20 @@ void grade_rgb(const Grade &g, const Lut3D *lut, double rgb[3]);
 // Path of a baked LUT for the clip's LUT and grade, written on first use.
 // "" when it changes nothing or the LUT cannot be read.
 std::string bake_grade(const Grade &g, std::string *error = nullptr);
+
+// Perf round 5B: the same 33-point bake, kept in RAM. No .cube file is written.
+constexpr int kGradeLutSize = 33;
+std::shared_ptr<const Lut3D> bake_lut_ram(const Grade &g, std::string *error = nullptr);
+// A user .cube resampled to kGradeLutSize (1D LUTs become a 3D table).
+std::shared_ptr<const Lut3D> cube_lut_ram(const std::string &path, std::string *error = nullptr);
+// Apply `first`, then `second`. Either may be null (identity).
+std::shared_ptr<const Lut3D> fold_lut(const Lut3D *first, const Lut3D *second);
+// In-place tetrahedral grade of an RGBA, YUV420P or NV12 frame (full-range RGB).
+bool apply_lut_frame(AVFrame *f, const Lut3D &lut);
+// Combined look for a live preview composite: clip grade, track LUT,
+// adjustment layers, then the output LUT. Null when two visible picture
+// clips carry different grades (those stay on the CPU/export path).
+std::shared_ptr<const Lut3D> preview_composite_lut(const Project &p, Micros t, const std::string &output_lut);
 
 // libavfilter text applying a grade, or a LUT file, to a layer in the
 // working format `work` (and back). "" for none.

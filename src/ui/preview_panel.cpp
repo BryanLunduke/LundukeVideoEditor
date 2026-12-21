@@ -6,6 +6,7 @@
 #include "../engine/scopes.hpp"
 
 #include "../engine/compositor.hpp"
+#include "../engine/grade.hpp"
 #include "../engine/media.hpp"
 #include "../engine/overlay_render.hpp"
 
@@ -488,9 +489,21 @@ void PreviewPanel::on_frame() {
     if (engine_->playing())
         editor_.set_playhead(f.time, true);
     sync_draft_quality();
+    auto grade_copy = [&](FramePtr &pic) {
+        if (!pic || !f.lut)
+            return;
+        if (av_frame_make_writable(pic.get()) >= 0)
+            apply_lut_frame(pic.get(), *f.lut);
+    };
     if (on_picture) {
         if (f.frame->format == AV_PIX_FMT_RGBA) {
-            on_picture(f.frame.get());
+            if (f.lut) {
+                FramePtr graded = ref_frame(f.frame.get());
+                grade_copy(graded);
+                on_picture(graded.get());
+            } else {
+                on_picture(f.frame.get());
+            }
         } else {
             // Scopes still read RGBA. Reuse the scaler while the window is open.
             FramePtr rgba = make_frame();
@@ -498,13 +511,17 @@ void PreviewPanel::on_frame() {
             rgba->height = f.frame->height;
             rgba->format = AV_PIX_FMT_RGBA;
             if (av_frame_get_buffer(rgba.get(), 32) >= 0 &&
-                scale_rgba(scopes_sws_, scopes_sws_w_, scopes_sws_h_, scopes_sws_fmt_, f.frame.get(), rgba.get()))
+                scale_rgba(scopes_sws_, scopes_sws_w_, scopes_sws_h_, scopes_sws_fmt_, f.frame.get(), rgba.get())) {
+                grade_copy(rgba);
                 on_picture(rgba.get());
+            }
         }
     }
     const int phase = engine_->playing() ? (zebra_phase_ += 2) : 0;
     area_.set_overlay(overlay_mode_, zebra_ire_, phase);
+    area_.set_lut(area_.shaders_ok() ? f.lut : nullptr);
     if (!area_.shaders_ok() || (f.frame && f.frame->format != AV_PIX_FMT_RGBA && !area_.shaders_ok())) {
+        grade_copy(f.frame);
         if (f.frame && f.frame->format != AV_PIX_FMT_RGBA) {
             FramePtr rgba = make_frame();
             rgba->width = f.frame->width;

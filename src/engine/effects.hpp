@@ -35,7 +35,7 @@ double effect_value(const Effect &e, const std::string &key);
 // Filter text for a video effect, applied after the layer is scaled to
 // `w`x`h` (preview scale `scale`). Empty when the effect does nothing.
 // Crop and fade are not filters (crop is placement, fade is opacity).
-std::string video_filter(const Effect &e, double scale, int w, int h, const Clip *clip = nullptr);
+std::string video_filter(const Effect &e, double scale, int w, int h, const Clip *clip = nullptr, bool preview = false);
 // True when this clip keys out a colour (needs an alpha plane to show lower tracks).
 bool clip_chroma(const Clip &c);
 // Vertical / portrait fill: blurred cover behind a fitted sharp picture.

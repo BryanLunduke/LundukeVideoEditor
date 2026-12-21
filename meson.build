@@ -1,7 +1,7 @@
 project(
   'lunduke-video-editor',
   'cpp',
-  version: '0.6.0~perf-5a',
+  version: '0.6.0~perf-5b',
   license: 'GPL-3.0-or-later',
   meson_version: '>=0.56.0',
   default_options: [
@@ -552,6 +552,26 @@ test_perf_round5a = executable(
 test('perf_round5a', find_program('xvfb-run'),
   args: ['-a', '-s', '-screen 0 1600x1000x24', test_perf_round5a.full_path()],
   depends: test_perf_round5a, timeout: 90)
+
+# Perf round 5B: GPU 3D LUT grade, blur fill, NV12 upload, audio mix.
+test_perf_round5b = executable(
+  'test_perf_round5b',
+  files('tests/test_perf_round5b.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('perf_round5b', test_perf_round5b, timeout: 180)
+
+bench_perf_round5b = executable(
+  'bench_perf_round5b',
+  files(
+    'tests/bench_perf_round5b.cpp',
+    'src/preview/preview_area.cpp',
+  ),
+  dependencies: [gtkmm_dep, gdk_x11_dep, engine_dep, epoxy_dep, thread_dep],
+  build_by_default: false,
+  install: false,
+)
 
 bench_perf_round5a = executable(
   'bench_perf_round5a',

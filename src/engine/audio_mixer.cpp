@@ -13,6 +13,9 @@
 #include <map>
 #include <mutex>
 #include <vector>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 namespace lve {
 
@@ -72,6 +75,14 @@ float AudioMixer::Biquad::run(float x, int ch) {
     return float(y);
 }
 
+bool AudioMixer::needs_graph() const {
+    if (const char *g = std::getenv("LVE_AUDIO_GRAPH"); g && *g == '1')
+        return true;
+    if (!post_.empty())
+        return true;
+    return out_format_ != AV_SAMPLE_FMT_FLT && out_format_ != AV_SAMPLE_FMT_FLTP;
+}
+
 AudioMixer::AudioMixer(const Project &project, AVSampleFormat out_format, int frame_size, const std::string &post)
     : project_(project), out_format_(out_format), frame_size_(frame_size), post_(post) {
     peaks_[0] = peaks_[1] = 0.f;
@@ -92,8 +103,21 @@ void AudioMixer::build() {
     avfilter_graph_free(&graph_);
     inputs_.clear();
     input_track_.clear();
-    graph_ = avfilter_graph_alloc();
+    track_ids_.clear();
     signature_ = track_signature();
+    direct_ = !needs_graph();
+    if (direct_) {
+        for (const auto &t : project_.tracks)
+            if (t.kind == TrackKind::Audio)
+                track_ids_.push_back(t.id);
+        if (track_ids_.empty())
+            track_ids_.push_back(0);
+        track_bufs_.assign(track_ids_.size(), std::vector<float>(std::size_t(kBlock) * 2, 0.f));
+        mix_.assign(std::size_t(std::max(frame_size_, kBlock)) * 2, 0.f);
+        in_pts_ = out_pts_ = 0;
+        return;
+    }
+    graph_ = avfilter_graph_alloc();
 
     std::vector<const Track *> tracks;
     for (const auto &t : project_.tracks)
@@ -142,9 +166,12 @@ void AudioMixer::build() {
 void AudioMixer::seek(Micros t) {
     pos_ = samples(std::max<Micros>(0, t));
     states_.clear();
+    clip_cursor_.clear();
     duck_env_ = 1.0;
     voice_hold_ = 0.0;
-    build();  // drops whatever amix had queued
+    evict_sources(t);
+    if (!direct_)
+        build();  // drops whatever amix had queued
 }
 
 void AudioMixer::project_changed() {
@@ -153,10 +180,30 @@ void AudioMixer::project_changed() {
         build();
         return;
     }
+    if (direct_)
+        return;
     for (std::size_t i = 0; i < input_track_.size(); ++i) {
         const Track *t = project_.track(input_track_[i]);
         if (t)
             set_track_volume(t->id, project_.audible(*t) ? t->volume : 0.0);
+    }
+}
+
+void AudioMixer::evict_sources(Micros t) {
+    const Micros w = keep_window_;
+    for (auto it = sources_.begin(); it != sources_.end();) {
+        const Clip *c = project_.clip(it->first);
+        if (c && c->start - w <= t && t <= c->end() + w)
+            ++it;
+        else
+            it = sources_.erase(it);
+    }
+    for (auto it = states_.begin(); it != states_.end();) {
+        const Clip *c = project_.clip(it->first);
+        if (c && c->start - w <= t && t <= c->end() + w)
+            ++it;
+        else
+            it = states_.erase(it);
     }
 }
 
@@ -435,11 +482,44 @@ void AudioMixer::read_clip(const Clip &c, std::int64_t off, int n, float *out) {
     st.next_off = off + n;
 }
 
+namespace {
+
+void accum_gain(float *dst, const float *src, int n, float gl, float gr) {
+    int i = 0;
+#if defined(__SSE2__)
+    const __m128 pan = _mm_set_ps(gr, gl, gr, gl);
+    for (; i + 2 <= n; i += 2) {
+        __m128 s = _mm_loadu_ps(src + 2 * i);
+        __m128 d = _mm_loadu_ps(dst + 2 * i);
+        _mm_storeu_ps(dst + 2 * i, _mm_add_ps(d, _mm_mul_ps(s, pan)));
+    }
+#endif
+    for (; i < n; ++i) {
+        dst[2 * i] += src[2 * i] * gl;
+        dst[2 * i + 1] += src[2 * i + 1] * gr;
+    }
+}
+
+}  // namespace
+
 void AudioMixer::fill(const Track &track, std::int64_t at, int n, float *out) {
     std::memset(out, 0, sizeof(float) * std::size_t(n) * 2);
     const Micros frame = project_.frame_time(1);
-    for (std::size_t j = 0; j < track.clips.size(); ++j) {
+    std::size_t j0 = 0;
+    if (!track.clips.empty()) {
+        std::size_t &cur = clip_cursor_[track.id];
+        if (cur >= track.clips.size())
+            cur = 0;
+        while (cur > 0 && samples(track.clips[cur].start) > at)
+            --cur;
+        while (cur + 1 < track.clips.size() && samples(track.clips[cur].end()) + samples(kSecond) < at)
+            ++cur;
+        j0 = cur > 0 ? cur - 1 : 0;  // previous clip may still tail-crossfade
+    }
+    for (std::size_t j = j0; j < track.clips.size(); ++j) {
         const Clip &c = track.clips[j];
+        if (samples(c.start) > at + n + samples(kSecond))
+            break;
         const std::int64_t cs = samples(c.start);
         const std::int64_t ce = samples(c.end());
         // Crossfade out under the next clip: keep playing past the out point
@@ -509,9 +589,15 @@ void AudioMixer::fill(const Track &track, std::int64_t at, int n, float *out) {
         }
         float *dst = out + (a - at) * 2;
         double kg = base;  // volume keyframes, looked up every 32 samples
-        for (int i = 0; i < count; ++i) {
+        const bool simple = !keyed && !clip_duck && !has_fade && tail_fade == 0 && early_out == 0 && xin == 0;
+        if (simple) {
+            accum_gain(dst, scratch_.data(), count, float(base * pan_l), float(base * pan_r));
+            continue;
+        }
+        int i = 0;
+        while (i < count) {
             const std::int64_t s = a + i;
-            if (keyed && (i & 31) == 0)
+            if (keyed)
                 kg = std::max(0.0, c.key_value("volume", c.start + av_rescale(s - cs, kSecond, kRate), c.volume)) * db;
             double g = kg;
             if (clip_duck)
@@ -525,13 +611,130 @@ void AudioMixer::fill(const Track &track, std::int64_t at, int n, float *out) {
                 g *= double(ce - s) / double(early_out);
             if (xin > 0 && s - (cs - lead) < xin)
                 g *= double(s - (cs - lead)) / double(xin);
-            dst[2 * i] += float(scratch_[std::size_t(2 * i)] * g * pan_l);
-            dst[2 * i + 1] += float(scratch_[std::size_t(2 * i + 1)] * g * pan_r);
+            // Constant-gain run: fades and keys change slowly, so a short
+            // span stays branch-free in the inner mix.
+            int run = 1;
+            if (!keyed && !has_fade && s < ce && !(early_out > 0 && s >= ce - early_out) &&
+                !(xin > 0 && s - (cs - lead) < xin)) {
+                const std::int64_t body_end = (early_out > 0) ? (ce - early_out) : ce;
+                run = int(std::min<std::int64_t>(count - i, std::max<std::int64_t>(1, body_end - s)));
+            } else if (keyed) {
+                run = std::min(count - i, 32 - (i & 31));
+            }
+            if (run <= 1 || s >= ce || (has_fade && s >= cs) || (xin > 0 && s - (cs - lead) < xin) ||
+                (early_out > 0 && s >= ce - early_out)) {
+                dst[2 * i] += float(scratch_[std::size_t(2 * i)] * g * pan_l);
+                dst[2 * i + 1] += float(scratch_[std::size_t(2 * i + 1)] * g * pan_r);
+                ++i;
+            } else {
+                accum_gain(dst + 2 * i, scratch_.data() + 2 * i, run, float(g * pan_l), float(g * pan_r));
+                i += run;
+            }
         }
     }
 }
 
-FramePtr AudioMixer::next() {
+void AudioMixer::apply_peaks(const float *interleaved, int n) {
+    float pk[2] = {0, 0};
+    for (int i = 0; i < n; ++i)
+        for (int ch = 0; ch < 2; ++ch)
+            pk[ch] = std::max(pk[ch], std::fabs(interleaved[2 * i + ch]));
+    peaks_[0] = pk[0];
+    peaks_[1] = pk[1];
+}
+
+void AudioMixer::mix_block(float *dst, int n) {
+    std::memset(dst, 0, sizeof(float) * std::size_t(n) * 2);
+    if (track_bufs_.size() != track_ids_.size())
+        track_bufs_.assign(track_ids_.size(), std::vector<float>());
+    double voice_peak = 0;
+    bool any_voice = false, any_duck = false;
+    for (const auto &tr : project_.tracks) {
+        if (tr.kind != TrackKind::Audio)
+            continue;
+        any_voice |= tr.voice;
+        any_duck |= tr.duck;
+        for (const auto &cl : tr.clips)
+            any_duck |= cl.effect("duck") && cl.effect("duck")->enabled;
+    }
+    for (std::size_t i = 0; i < track_ids_.size(); ++i) {
+        track_bufs_[i].resize(std::size_t(n) * 2);
+        const Track *t = track_ids_[i] ? project_.track(track_ids_[i]) : nullptr;
+        if (t)
+            fill(*t, pos_, n, track_bufs_[i].data());
+        else
+            std::memset(track_bufs_[i].data(), 0, sizeof(float) * std::size_t(n) * 2);
+        if (t && !t->muted && (t->voice || (!any_voice && !t->duck))) {
+            if (t->voice || any_duck) {
+                for (float s : track_bufs_[i])
+                    voice_peak = std::max(voice_peak, double(std::fabs(s)));
+            }
+        }
+    }
+    if (any_duck) {
+        const bool active = voice_peak > 0.02;
+        voice_hold_ = active ? voice_peak : voice_hold_ * 0.92;
+        double amount = 12, attack = 0.04, release = 0.28;
+        for (const auto &tr : project_.tracks) {
+            if (tr.kind == TrackKind::Audio && tr.duck) {
+                amount = tr.duck_amount;
+                attack = tr.duck_attack;
+                release = tr.duck_release;
+            }
+        }
+        const double target = (active || voice_hold_ > 0.02) ? std::pow(10.0, -std::max(0.0, amount) / 20.0) : 1.0;
+        const double tau = target < duck_env_ ? std::max(0.005, attack) : std::max(0.02, release);
+        const double coeff = 1.0 - std::exp(-double(n) / (tau * kRate));
+        duck_env_ += (target - duck_env_) * coeff;
+        for (std::size_t i = 0; i < track_ids_.size(); ++i) {
+            const Track *t = track_ids_[i] ? project_.track(track_ids_[i]) : nullptr;
+            if (t && t->duck) {
+                for (float &s : track_bufs_[i])
+                    s = float(s * duck_env_);
+            }
+        }
+    } else {
+        duck_env_ = 1.0;
+    }
+    for (std::size_t i = 0; i < track_ids_.size(); ++i) {
+        const Track *t = track_ids_[i] ? project_.track(track_ids_[i]) : nullptr;
+        const float vol = t && project_.audible(*t) ? float(t->volume) : 0.f;
+        if (vol == 0.f)
+            continue;
+        accum_gain(dst, track_bufs_[i].data(), n, vol, vol);
+    }
+}
+
+FramePtr AudioMixer::next_direct() {
+    const int n = std::max(1, frame_size_);
+    mix_.resize(std::size_t(n) * 2);
+    mix_block(mix_.data(), n);
+    FramePtr out = make_frame();
+    out->nb_samples = n;
+    out->format = out_format_;
+    out->sample_rate = kRate;
+    AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
+    av_channel_layout_copy(&out->ch_layout, &stereo);
+    check(av_frame_get_buffer(out.get(), 0), "audio mix");
+    if (out_format_ == AV_SAMPLE_FMT_FLT) {
+        std::memcpy(out->data[0], mix_.data(), sizeof(float) * std::size_t(n) * 2);
+    } else {
+        float *l = reinterpret_cast<float *>(out->extended_data[0]);
+        float *r = reinterpret_cast<float *>(out->extended_data[1]);
+        for (int i = 0; i < n; ++i) {
+            l[i] = mix_[std::size_t(2 * i)];
+            r[i] = mix_[std::size_t(2 * i + 1)];
+        }
+    }
+    out->pts = out_pts_;
+    out_pts_ += n;
+    pos_ += n;
+    apply_peaks(mix_.data(), n);
+    evict_sources(position());
+    return out;
+}
+
+FramePtr AudioMixer::next_graph() {
     FramePtr out = make_frame();
     for (int guard = 0; guard < 2000; ++guard) {
         int ret = av_buffersink_get_frame(sink_, out.get());
@@ -554,12 +757,17 @@ FramePtr AudioMixer::next() {
             }
             peaks_[0] = pk[0];
             peaks_[1] = pk[1];
+            evict_sources(position());
             return out;
         }
         if (ret != AVERROR(EAGAIN))
             throw AvError("audio pull", ret);
         // Fill every track, measure dialogue, then duck beds before the mix.
-        std::vector<std::vector<float>> blocks(inputs_.size(), std::vector<float>(std::size_t(kBlock) * 2, 0.f));
+        if (track_bufs_.size() != inputs_.size())
+            track_bufs_.assign(inputs_.size(), std::vector<float>(std::size_t(kBlock) * 2, 0.f));
+        auto &blocks = track_bufs_;
+        for (auto &b : blocks)
+            b.resize(std::size_t(kBlock) * 2);
         double voice_peak = 0;
         bool any_voice = false, any_duck = false;
         for (const auto &tr : project_.tracks) {
@@ -627,7 +835,11 @@ FramePtr AudioMixer::next() {
     throw AvError("audio mixer produced nothing");
 }
 
+FramePtr AudioMixer::next() { return direct_ ? next_direct() : next_graph(); }
+
 bool AudioMixer::set_track_volume(int track_id, double volume) {
+    if (direct_)
+        return project_.track(track_id) != nullptr;
     for (std::size_t i = 0; i < input_track_.size(); ++i) {
         if (input_track_[i] != track_id)
             continue;

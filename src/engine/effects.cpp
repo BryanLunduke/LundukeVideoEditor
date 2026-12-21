@@ -251,7 +251,7 @@ std::string stabilize_filter(const Effect &e, const Clip *clip) {
 
 }  // namespace
 
-std::string video_filter(const Effect &e, double scale, int w, int h, const Clip *clip) {
+std::string video_filter(const Effect &e, double scale, int w, int h, const Clip *clip, bool preview) {
     if (!e.enabled)
         return {};
     (void)w;
@@ -351,8 +351,12 @@ std::string video_filter(const Effect &e, double scale, int w, int h, const Clip
         if (s < 0.01 && t < 0.01)
             return {};
         if (filter_available("hqdn3d")) {
-            std::snprintf(buf, sizeof buf, "hqdn3d=%.2f:%.2f:%.2f:%.2f", 1.5 + s * 6.0, 1.2 + s * 4.5, 2.0 + t * 8.0,
-                          1.5 + t * 6.0);
+            // Preview: one-frame spatial denoise (temporal taps off). Export keeps hqdn3d.
+            if (preview)
+                std::snprintf(buf, sizeof buf, "hqdn3d=%.2f:%.2f:%.2f:%.2f", 1.5 + s * 6.0, 1.2 + s * 4.5, 0.0, 0.0);
+            else
+                std::snprintf(buf, sizeof buf, "hqdn3d=%.2f:%.2f:%.2f:%.2f", 1.5 + s * 6.0, 1.2 + s * 4.5, 2.0 + t * 8.0,
+                              1.5 + t * 6.0);
             return buf;
         }
         if (filter_available("nlmeans")) {

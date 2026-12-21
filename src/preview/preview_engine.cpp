@@ -427,6 +427,8 @@ void PreviewEngine::run() {
             co.out_format = (!compare && std::getenv("LVE_PREVIEW_RGBA") == nullptr) ? AV_PIX_FMT_YUV420P
                                                                                     : AV_PIX_FMT_RGBA;
             co.fast_scaling = true;
+            co.preview = true;
+            co.gpu_grade = true;
             co.slice_threads = true;
             co.draft_decode = scale < 0.99;  // item 12: Half and Quarter
             co.shared_cache = true;
@@ -539,6 +541,7 @@ void PreviewEngine::run() {
         try {
             comp_->set_keyframe_scrub(keyframes);
             out.frame = comp_->render(t);
+            out.lut = comp_->preview_lut();
             comp_->set_keyframe_scrub(false);
             if (compare && !playing_ && out.frame) {
                 FramePtr b = before_->render(t);

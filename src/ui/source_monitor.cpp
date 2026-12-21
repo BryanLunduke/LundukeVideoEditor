@@ -167,6 +167,7 @@ void SourceMonitor::open(const MediaItem &m, double project_fps, Micros in, Micr
     CompositorOptions o;
     o.out_format = AV_PIX_FMT_RGBA;
     o.fast_scaling = true;
+    o.preview = true;
     try {
         comp_ = std::make_unique<Compositor>(proj_, o);
     } catch (const std::exception &) {

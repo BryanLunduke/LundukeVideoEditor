@@ -10,6 +10,7 @@
 // always wins over playback.
 
 #include "../engine/compositor.hpp"
+#include "../engine/grade.hpp"
 #include "../engine/loudness.hpp"
 #include "audio_output.hpp"
 #include "../engine/timeline.hpp"
@@ -28,6 +29,7 @@ namespace lve {
 struct PreviewFrame {
     FramePtr frame;  // RGBA
     FramePtr before;  // Before/After: the picture without clip effects
+    std::shared_ptr<const Lut3D> lut;  // live 3D look, applied in the preview shader
     double compare_split = 0.5;
     bool compare = false;
     Micros time = 0;
