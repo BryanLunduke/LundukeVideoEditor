@@ -120,7 +120,7 @@ bool VideoSource::download_hw(AVFrame *hw, AVFrame *sw) {
     return sw->width > 0 && sw->height > 0;
 }
 
-VideoSource::VideoSource(const std::string &path, int threads) {
+VideoSource::VideoSource(const std::string &path, int threads, bool slice_threads) {
     open_input(path, &fmt_);
     stream_ = av_find_best_stream(fmt_, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
     if (stream_ < 0)
@@ -135,6 +135,8 @@ VideoSource::VideoSource(const std::string &path, int threads) {
     dec_ = avcodec_alloc_context3(codec);
     check(avcodec_parameters_to_context(dec_, st->codecpar), "decoder params");
     dec_->thread_count = threads;
+    if (slice_threads)
+        dec_->thread_type = FF_THREAD_SLICE;
     dec_->pkt_timebase = st->time_base;
     const bool want_hw = open_hardware();
     int opened = avcodec_open2(dec_, codec, nullptr);
@@ -146,6 +148,8 @@ VideoSource::VideoSource(const std::string &path, int threads) {
         dec_ = avcodec_alloc_context3(codec);
         check(avcodec_parameters_to_context(dec_, st->codecpar), "decoder params");
         dec_->thread_count = threads;
+        if (slice_threads)
+            dec_->thread_type = FF_THREAD_SLICE;
         dec_->pkt_timebase = st->time_base;
         opened = avcodec_open2(dec_, codec, nullptr);
     }

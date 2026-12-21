@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -131,10 +132,11 @@ int main(int argc, char **argv) {
         if (auto w = win.get_window())
             w->invalidate(true);
         // Drain the paint so the timed section includes the actual draw.
-        for (int n = 0; n < 8; ++n) {
-            while (Glib::MainContext::get_default()->iteration(false)) {
-            }
-            g_usleep(500);
+        // Force the paint now so the timer includes the draw, without the
+        // 4 ms of sleeps the round 3 harness added around every sample.
+        if (auto w = win.get_window())
+            gdk_window_process_updates(w->gobj(), TRUE);
+        while (Glib::MainContext::get_default()->iteration(false)) {
         }
     };
 
@@ -151,7 +153,11 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 60; ++i) {
         ed.set_playhead(step * (i % 40), false);
         const auto a = Clock::now();
-        force_draw();
+        // Playhead-only: the view already dirty-rects the strip.
+        if (auto w = win.get_window())
+            gdk_window_process_updates(w->gobj(), TRUE);
+        while (Glib::MainContext::get_default()->iteration(false)) {
+        }
         playhead.push_back(ms(a, Clock::now()));
     }
     const Pct qr = pct(rebuild), qp = pct(playhead);
@@ -168,7 +174,12 @@ int main(int argc, char **argv) {
     main.show_all();
     // Thumbnails, waveforms and proxies run in the analyzer; wait them out
     // so idle CPU is the paused editor.
-    pump_ms(8000);
+    // Wait until thumbs, peaks and proxies are done so idle is the paused
+    // editor, not the analyzer. Cap at 40 s.
+    for (int i = 0; i < 80 && main.editor().analyzer.status().queued > 0; ++i)
+        pump_ms(500);
+    main.editor().analyzer.wait_idle(2000);
+    pump_ms(500);
 
     auto cpu_pct = [&](int wait_ms) {
         const long t0 = cpu_ticks();
@@ -182,6 +193,49 @@ int main(int argc, char **argv) {
 
     const double idle = cpu_pct(3000);
     line(out, "cpu       idle (paused window)  %.1f %% of one core over 3.0 s\n", idle);
+    // Per-thread idle snapshot (clk_tck resolution).
+    {
+        const pid_t pid = getpid();
+        auto ticks_of = [&](std::map<std::string, long> &outm) {
+            gchar *dir = g_strdup_printf("/proc/%d/task", int(pid));
+            GDir *d = g_dir_open(dir, 0, nullptr);
+            g_free(dir);
+            if (!d)
+                return;
+            while (const char *tid = g_dir_read_name(d)) {
+                gchar *sp = g_strdup_printf("/proc/%d/task/%s/stat", int(pid), tid);
+                gchar *cp = g_strdup_printf("/proc/%d/task/%s/comm", int(pid), tid);
+                gchar *stat = nullptr, *comm = nullptr;
+                if (g_file_get_contents(sp, &stat, nullptr, nullptr) && g_file_get_contents(cp, &comm, nullptr, nullptr)) {
+                    long ut = 0, st = 0;
+                    // comm can contain spaces inside parentheses; skip to the last ')'
+                    const char *rp = std::strrchr(stat, ')');
+                    if (rp) {
+                        std::sscanf(rp + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %ld %ld", &ut, &st);
+                        std::string name = comm;
+                        while (!name.empty() && (name.back() == '\n' || name.back() == '\r'))
+                            name.pop_back();
+                        outm[std::string(tid) + " " + name] = ut + st;
+                    }
+                }
+                g_free(stat);
+                g_free(comm);
+                g_free(sp);
+                g_free(cp);
+            }
+            g_dir_close(d);
+        };
+        std::map<std::string, long> a, b;
+        ticks_of(a);
+        pump_ms(2000);
+        ticks_of(b);
+        const double hz = double(sysconf(_SC_CLK_TCK));
+        for (const auto &kv : b) {
+            const long dlt = kv.second - a[kv.first];
+            if (dlt > 0)
+                line(out, "cpu       idle thread %-24s %.2f %%\n", kv.first.c_str(), 100.0 * double(dlt) / hz / 2.0);
+        }
+    }
 
     // Playback: find PreviewPanel through the window is awkward; drive the
     // playhead as the preview would and keep the window mapped.

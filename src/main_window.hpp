@@ -39,6 +39,7 @@ public:
     ~MainWindow() override;
 
     bool open_project(const std::string &path);
+    Editor &editor() { return editor_; }
 
 protected:
     bool on_key_press_event(GdkEventKey *e) override;

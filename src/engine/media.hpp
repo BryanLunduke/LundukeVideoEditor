@@ -34,7 +34,7 @@ public:
 
 class VideoSource : public FrameSource {
 public:
-    explicit VideoSource(const std::string &path, int threads = 0);
+    explicit VideoSource(const std::string &path, int threads = 0, bool slice_threads = false);
     ~VideoSource() override;
     VideoSource(const VideoSource &) = delete;
     VideoSource &operator=(const VideoSource &) = delete;
@@ -84,6 +84,10 @@ public:
     // and takes the decoder's fast paths): softer, blockier pictures for a
     // small preview, decoded faster.
     void set_draft(bool on);
+    // Round 4: preview keeps every picture of a GOP in the cache, so a
+    // nearby scrub hits RAM. Export leaves this off and still skips
+    // non-reference pictures on a forward seek.
+    void set_keep_gop(bool on) { keep_gop_ = on; }
     // Sequential reading (FW11 conform): the frame after the one last
     // returned, or null at the end; pts() is the source time of the frame
     // last returned by frame_at() or next_frame().
@@ -146,6 +150,7 @@ private:
     // decoded with skip_frame = AVDISCARD_NONREF (nothing needs them).
     Micros skip_until_ = INT64_MIN;
     Micros frame_dur_ = 33333;
+    bool keep_gop_ = false;
 };
 
 // Stereo float samples at 48 kHz by sample number (a file, or a nested

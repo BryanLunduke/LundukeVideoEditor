@@ -19,6 +19,7 @@ extern "C" {
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 namespace lve {
 
@@ -212,6 +213,10 @@ void Writer::open(const std::string &path, const WriterOptions &o) {
     int threads = o.threads;
     if (const char *env = std::getenv("LVE_X264_THREADS"))
         threads = std::atoi(env);
+    // Round 4: 0 meant "FFmpeg decides", which opened 6 x264 threads on a
+    // 4-core box. Cap at the hardware thread count.
+    if (threads <= 0)
+        threads = int(std::max(1u, std::thread::hardware_concurrency()));
     if (o.video) {
         const AVCodec *codec = avcodec_find_encoder_by_name(o.video_codec.c_str());
         if (!codec)

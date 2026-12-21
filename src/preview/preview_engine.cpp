@@ -14,6 +14,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 namespace lve {
 
@@ -29,8 +32,16 @@ std::int64_t now_us() {
 
 PreviewEngine::PreviewEngine(Project &project, std::mutex &project_mutex)
     : project_(project), project_mutex_(project_mutex) {
-    thread_ = std::thread([this] { run(); });
+    thread_ = std::thread([this] {
+#ifdef __linux__
+        prctl(PR_SET_NAME, "lve-preview", 0, 0, 0);
+#endif
+        run();
+    });
     warm_thread_ = std::thread([this] {
+#ifdef __linux__
+        prctl(PR_SET_NAME, "lve-audio-warm", 0, 0, 0);
+#endif
         std::string err;
         if (!out_.open(&err)) {
             out_failed_ = true;
@@ -105,6 +116,7 @@ void PreviewEngine::set_compare(bool on) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         compare_ = on;
+        rebuild_ = true;
         dirty_ = true;
     }
     cv_.notify_all();
@@ -355,8 +367,16 @@ void PreviewEngine::run() {
         std::uint64_t cur_session;
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            cv_.wait_for(lock, std::chrono::milliseconds(playing_ ? 2 : refine ? 30 : 200),
-                         [&] { return quit_ || seek_pending_ || dirty_ || playing_; });
+            // Paused: sleep until a seek or a project change. A 200 ms poll
+            // woke the worker (and the GL thread) while the window sat idle.
+            if (playing_)
+                cv_.wait_for(lock, std::chrono::milliseconds(2),
+                             [&] { return quit_ || seek_pending_ || dirty_ || playing_; });
+            else if (refine)
+                cv_.wait_for(lock, std::chrono::milliseconds(30),
+                             [&] { return quit_ || seek_pending_ || dirty_ || playing_; });
+            else
+                cv_.wait(lock, [&] { return quit_ || seek_pending_ || dirty_ || playing_ || rebuild_; });
             if (quit_)
                 return;
             rebuild = rebuild_;
@@ -395,8 +415,12 @@ void PreviewEngine::run() {
             co.scale = scale;
             co.depth = depth;
             co.output_lut = snapshot_.output_lut;
-            co.out_format = AV_PIX_FMT_RGBA;
+            // Round 4: preview keeps YUV and lets GtkGLArea convert, unless
+            // Before/After needs two RGBA pictures for the split shader.
+            co.out_format = (!compare && std::getenv("LVE_PREVIEW_RGBA") == nullptr) ? AV_PIX_FMT_YUV420P
+                                                                                    : AV_PIX_FMT_RGBA;
             co.fast_scaling = true;
+            co.slice_threads = true;
             co.draft_decode = scale < 0.99;  // item 12: Half and Quarter
             co.shared_cache = true;
             co.frame_cache_mb = 0;
@@ -492,7 +516,7 @@ void PreviewEngine::run() {
         } else if (do_dirty) {
             t = position_;
             refine = false;
-        } else if (refine && !playing_ && Clock::now() - refine_since >= std::chrono::milliseconds(120)) {
+        } else if (refine && !playing_ && Clock::now() - refine_since >= std::chrono::milliseconds(80)) {
             // The playhead rests: the exact frame for the last seek.
             t = refine_t;
             out.seek_id = refine_sid;

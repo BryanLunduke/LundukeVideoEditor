@@ -1,7 +1,7 @@
 project(
   'lunduke-video-editor',
   'cpp',
-  version: '0.6.0~perf-3',
+  version: '0.6.0~perf-4',
   license: 'GPL-3.0-or-later',
   meson_version: '>=0.56.0',
   default_options: [
@@ -520,6 +520,15 @@ test_perf_round3 = executable(
   install: false,
 )
 test('perf_round3', test_perf_round3, timeout: 180)
+
+# Perf round 4: GOP cache, Half fast path, smart-copy export.
+test_perf_round4 = executable(
+  'test_perf_round4',
+  files('tests/test_perf_round4.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('perf_round4', test_perf_round4, timeout: 180)
 
 # Perf round 2: off-thread autosave and import probing.
 test_offthread = executable(

@@ -277,9 +277,10 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
     quality_.append("-6", "Best");
     grid_.attach(*label("Quality"), 0, r);
     grid_.attach(quality_, 1, r++);
+    speed_.append("ultrafast", "Draft");
     speed_.append("veryfast", "Fast");
     speed_.append("medium", "Balanced");
-    speed_.append("slow", "Smallest (slow)");
+    speed_.append("slow", "High Quality");
     grid_.attach(*label("Encoding"), 0, r);
     grid_.attach(speed_, 1, r++);
     for (int k : {96, 128, 160, 192, 256, 320})

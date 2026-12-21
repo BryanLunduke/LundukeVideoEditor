@@ -273,6 +273,7 @@ Compositor::Opener Compositor::opener() const {
     if (const char *env = std::getenv("LVE_DECODER_THREADS"))
         op.threads = std::atoi(env);
     op.draft = opt_.draft_decode;
+    op.slice = opt_.slice_threads;
     if (const char *env = std::getenv("LVE_DRAFT_DECODE"); env && *env)
         op.draft = op.draft && *env != '0';
     return op;
@@ -293,7 +294,7 @@ Compositor::Opened Compositor::open_source(const Clip &clip, double project_fps,
     std::unique_ptr<VideoSource> original;
     auto open_original = [&] {
         if (!original)
-            original = std::make_unique<VideoSource>(clip.path, threads);
+            original = std::make_unique<VideoSource>(clip.path, threads, op.slice);
     };
     int field_order = 0;
     double fps = 0;
@@ -309,7 +310,7 @@ Compositor::Opened Compositor::open_source(const Clip &clip, double project_fps,
         const std::string proxy = op.proxy_for ? op.proxy_for(clip.path) : std::string();
         if (proxy.empty())
             throw;
-        auto v = std::make_unique<VideoSource>(proxy, threads);
+        auto v = std::make_unique<VideoSource>(proxy, threads, op.slice);
         {
             if (op.shared) {
                 v->set_shared_cache(&SharedFrameCache::preview());
@@ -318,6 +319,7 @@ Compositor::Opened Compositor::open_source(const Clip &clip, double project_fps,
                 v->set_frame_cache_bytes(op.cache_bytes);
             }
             v->set_draft(op.draft);
+            v->set_keep_gop(op.shared || op.cache_bytes > 0);
         }
         out.src = std::move(v);
         out.key = clip.path + "|offline";
@@ -331,7 +333,7 @@ Compositor::Opened Compositor::open_source(const Clip &clip, double project_fps,
         const std::string px = op.conform_proxy_for(clip.path, plan);
         if (!px.empty()) {
             try {
-                src = std::make_unique<VideoSource>(px, threads);
+                src = std::make_unique<VideoSource>(px, threads, op.slice);
                 info.cache_used = !plan.cache.empty() && g_file_test(plan.cache.c_str(), G_FILE_TEST_EXISTS);
             } catch (const std::exception &) {
             }
@@ -339,7 +341,7 @@ Compositor::Opened Compositor::open_source(const Clip &clip, double project_fps,
     }
     if (!src && !plan.cache.empty() && g_file_test(plan.cache.c_str(), G_FILE_TEST_EXISTS)) {
         try {
-            src = std::make_unique<VideoSource>(plan.cache, threads);
+            src = std::make_unique<VideoSource>(plan.cache, threads, op.slice);
             info.cache_used = true;
         } catch (const std::exception &) {
         }
@@ -361,7 +363,7 @@ Compositor::Opened Compositor::open_source(const Clip &clip, double project_fps,
             src = std::move(original);
         } else {
             try {
-                src = std::make_unique<VideoSource>(path, threads);
+                src = std::make_unique<VideoSource>(path, threads, op.slice);
             } catch (const std::exception &) {
                 open_original();
                 src = std::move(original);  // broken proxy: use the original
@@ -376,6 +378,7 @@ Compositor::Opened Compositor::open_source(const Clip &clip, double project_fps,
             v->set_frame_cache_bytes(op.cache_bytes);
         }
         v->set_draft(op.draft);
+        v->set_keep_gop(op.shared || op.cache_bytes > 0);
     }
     out.src = std::move(src);
     out.key = plan_key(plan);
@@ -574,12 +577,38 @@ FramePtr Compositor::try_fast(const std::vector<Layer> &layers, Micros t) {
     // output with an 8-bit working space must still flatten (test_10bit).
     if (opt_.out_format != work_ && opt_.out_format != AV_PIX_FMT_RGBA && opt_.out_format != AV_PIX_FMT_NV12)
         return {};
-    if (layers.size() != 1)
+    const Clip *title = nullptr;
+    const Clip *media = nullptr;
+    if (layers.size() == 1) {
+        media = layers.front().clip;
+    } else if (layers.size() == 2 && layers[1].clip->kind == ClipKind::Text && layers[0].clip->kind == ClipKind::Media &&
+               opt_.out_format == AV_PIX_FMT_RGBA) {
+        // Static title over a straight cut: stamp the cached raster, no graph.
+        media = layers[0].clip;
+        title = layers[1].clip;
+        if (title->moves())
+            return {};
+        const LayerState ts = project_.layer_state(layers[1], t);
+        if (ts.alpha < 0.999 || std::fabs(ts.dx) > 0.5 || std::fabs(ts.dy) > 0.5)
+            return {};
+    } else {
         return {};
-    const Clip &c = *layers.front().clip;
+    }
+    const Clip &c = *media;
     if (c.kind != ClipKind::Media || !c.fit || rotated(c) || c.moves() || layers.front().outgoing)
         return {};
-    if (project_.needs_alpha(c) || c.transition > 0)
+    auto fade_on = [&] {
+        const Effect *f = c.effect("fade");
+        if (!f)
+            return false;
+        auto pv = [&](const char *k, double d) {
+            auto it = f->params.find(k);
+            return it == f->params.end() ? d : it->second;
+        };
+        return pv("in", 1.0) > 0 || pv("out", 1.0) > 0;
+    };
+    const bool const_opacity = c.xf.opacity < 0.999 && !c.has_keys("opacity") && c.transition == 0 && !fade_on();
+    if ((project_.needs_alpha(c) && !const_opacity) || c.transition > 0)
         return {};
     if (opt_.effects) {
         if (clip_crop(c).any() || clip_chroma(c) || clip_blurfill(c) || !c.grade.identity())
@@ -602,10 +631,6 @@ FramePtr Compositor::try_fast(const std::vector<Layer> &layers, Micros t) {
     const Placement pl = place_picture(project_, c, src->width(), src->height(), sar, opt_.scale, true);
     if (pl.w != cw_ || pl.h != ch_ || pl.x != 0 || pl.y != 0)
         return {};
-    // Same-size pictures only: a scale belongs in the graph (Half / Quarter
-    // preview), where the existing swscale flags already match.
-    if (src->width() != cw_ || src->height() != ch_)
-        return {};
     const ColourTags tags = layer_colour(c, *src);
     if (!to_working(tags, work_).empty() || is_full_range(tags))
         return {};
@@ -627,7 +652,8 @@ FramePtr Compositor::try_fast(const std::vector<Layer> &layers, Micros t) {
 
     const auto t1 = Clock::now();
     FramePtr out;
-    if (f->width == cw_ && f->height == ch_ && f->format == opt_.out_format) {
+    const bool same = f->width == cw_ && f->height == ch_ && f->format == opt_.out_format && !const_opacity && !title;
+    if (same) {
         out = ref_frame(f);
     } else {
         out = make_frame();
@@ -645,6 +671,81 @@ FramePtr Compositor::try_fast(const std::vector<Layer> &layers, Micros t) {
         const int dst_full = od && (od->flags & AV_PIX_FMT_FLAG_RGB) ? 1 : 0;
         sws_setColorspaceDetails(fast_sws_, coeff, 0, coeff, dst_full, 0, 1 << 16, 1 << 16);
         sws_scale(fast_sws_, f->data, f->linesize, 0, f->height, out->data, out->linesize);
+        if (const_opacity) {
+            const int a = std::clamp(int(std::lround(c.xf.opacity * 255.0)), 0, 255);
+            if (opt_.out_format == AV_PIX_FMT_RGBA) {
+                for (int y = 0; y < ch_; ++y) {
+                    std::uint8_t *row = out->data[0] + std::ptrdiff_t(y) * out->linesize[0];
+                    for (int x = 0; x < cw_; ++x) {
+                        row[4 * x + 0] = std::uint8_t(row[4 * x + 0] * a / 255);
+                        row[4 * x + 1] = std::uint8_t(row[4 * x + 1] * a / 255);
+                        row[4 * x + 2] = std::uint8_t(row[4 * x + 2] * a / 255);
+                    }
+                }
+            } else if (opt_.out_format == AV_PIX_FMT_YUV420P || opt_.out_format == AV_PIX_FMT_NV12) {
+                for (int y = 0; y < ch_; ++y) {
+                    std::uint8_t *row = out->data[0] + std::ptrdiff_t(y) * out->linesize[0];
+                    for (int x = 0; x < cw_; ++x)
+                        row[x] = std::uint8_t(16 + (int(row[x]) - 16) * a / 255);
+                }
+                const int cw2 = (cw_ + 1) / 2, ch2 = (ch_ + 1) / 2;
+                if (opt_.out_format == AV_PIX_FMT_YUV420P) {
+                    for (int p = 1; p <= 2; ++p)
+                        for (int y = 0; y < ch2; ++y) {
+                            std::uint8_t *row = out->data[p] + std::ptrdiff_t(y) * out->linesize[p];
+                            for (int x = 0; x < cw2; ++x)
+                                row[x] = std::uint8_t(128 + (int(row[x]) - 128) * a / 255);
+                        }
+                } else {
+                    for (int y = 0; y < ch2; ++y) {
+                        std::uint8_t *row = out->data[1] + std::ptrdiff_t(y) * out->linesize[1];
+                        for (int x = 0; x < cw2; ++x) {
+                            row[2 * x] = std::uint8_t(128 + (int(row[2 * x]) - 128) * a / 255);
+                            row[2 * x + 1] = std::uint8_t(128 + (int(row[2 * x + 1]) - 128) * a / 255);
+                        }
+                    }
+                }
+            }
+        }
+        if (title) {
+            const AVFrame *tf = nullptr;
+            try {
+                tf = still(*title);
+            } catch (const std::exception &) {
+                tf = nullptr;
+            }
+            if (tf && tf->format == AV_PIX_FMT_BGRA) {
+                const int ox = int(std::lround(title->xf.x * opt_.scale));
+                const int oy = int(std::lround(title->xf.y * opt_.scale));
+                for (int y = 0; y < tf->height; ++y) {
+                    const int dy = oy + y;
+                    if (dy < 0 || dy >= ch_)
+                        continue;
+                    const std::uint8_t *srcp = tf->data[0] + std::ptrdiff_t(y) * tf->linesize[0];
+                    std::uint8_t *dst = out->data[0] + std::ptrdiff_t(dy) * out->linesize[0];
+                    for (int x = 0; x < tf->width; ++x) {
+                        const int dx = ox + x;
+                        if (dx < 0 || dx >= cw_)
+                            continue;
+                        const unsigned a = srcp[4 * x + 3];
+                        if (!a)
+                            continue;
+                        std::uint8_t *p = dst + 4 * dx;
+                        if (a == 255) {
+                            p[0] = srcp[4 * x + 2];
+                            p[1] = srcp[4 * x + 1];
+                            p[2] = srcp[4 * x + 0];
+                            p[3] = 255;
+                        } else {
+                            p[0] = std::uint8_t((srcp[4 * x + 2] * a + p[0] * (255 - a) + 127) / 255);
+                            p[1] = std::uint8_t((srcp[4 * x + 1] * a + p[1] * (255 - a) + 127) / 255);
+                            p[2] = std::uint8_t((srcp[4 * x + 0] * a + p[2] * (255 - a) + 127) / 255);
+                            p[3] = 255;
+                        }
+                    }
+                }
+            }
+        }
     }
     times_.graph_ms = ms_since(t1);
     out->pts = t;

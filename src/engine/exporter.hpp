@@ -96,6 +96,7 @@ struct ExportResult {
     double realtime_factor = 0;  // seconds_of_video / wall_seconds
     int graphs_built = 0;
     std::string video_codec;  // the encoder used (item 15: after any fallback)
+    bool smart_copy = false;  // round 4: video packets were stream-copied
     int width = 0, height = 0;
     // PW4: the mix as measured before (when normalising) and as written.
     Loudness loudness_before, loudness_after;

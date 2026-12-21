@@ -151,6 +151,8 @@ private:
     };
     LayerKey layer_key_;
     Cairo::RefPtr<Cairo::Surface> layer_;
+    Glib::RefPtr<Pango::Layout> playhead_layout_;
+    std::string playhead_tc_;
     bool layer_dirty_ = true;
     bool shimmer_pending_ = false;
     void draw_ruler(const Cairo::RefPtr<Cairo::Context> &cr, int w);

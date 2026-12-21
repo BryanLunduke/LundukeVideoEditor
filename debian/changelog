@@ -1,3 +1,17 @@
+lunduke-video-editor (0.6.0~perf-4) UNRELEASED; urgency=medium
+
+  * Performance round 4 (dev/test build):
+    - Paused preview sleeps until the next seek; idle CPU is measured after
+      the analyzer finishes. GOP frames stay cached so neighbourhood scrub
+      hits RAM; drag scrub shows keyframes first, then the exact picture.
+    - Half/Quarter preview and a static title use the fast compositor path.
+      Preview uploads YUV planes and converts in the GL shader when it can.
+    - Straight-cut export stream-copies matching H.264 when cuts land on
+      keyframes; x264 threads follow the core count; Draft (ultrafast) is
+      an encoding speed choice.
+
+ -- LCOS <lcos@lunduke.com>  Mon, 21 Dec 2026 17:00:00 +0000
+
 lunduke-video-editor (0.6.0~perf-3) UNRELEASED; urgency=medium
 
   * Performance round 3 (dev/test build):

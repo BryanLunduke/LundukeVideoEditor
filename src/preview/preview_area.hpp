@@ -38,7 +38,11 @@ protected:
 
 private:
     void upload(unsigned tex, int &tw, int &th, const AVFrame *f, int pbo_index);
-    unsigned program_ = 0, vao_ = 0, vbo_ = 0, tex_ = 0, tex_before_ = 0;
+    void upload_yuv(const AVFrame *f);
+    unsigned program_ = 0, yuv_program_ = 0, vao_ = 0, vbo_ = 0, tex_ = 0, tex_before_ = 0;
+    unsigned tex_y_ = 0, tex_u_ = 0, tex_v_ = 0;
+    bool yuv_ = false;
+    int yuv_w_ = 0, yuv_h_ = 0;
     unsigned pbo_[2] = {0, 0};
     int pbo_i_ = 0;
     int tex_w_ = 0, tex_h_ = 0;
