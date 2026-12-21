@@ -96,7 +96,9 @@ struct ExportResult {
     double realtime_factor = 0;  // seconds_of_video / wall_seconds
     int graphs_built = 0;
     std::string video_codec;  // the encoder used (item 15: after any fallback)
-    bool smart_copy = false;  // round 4: video packets were stream-copied
+    bool smart_copy = false;     // round 4: video packets were stream-copied
+    bool partial_smart = false;  // round 5C: boundary GOPs re-encoded, middle copied
+    bool audio_copy = false;     // round 5C: AAC packets were stream-copied
     int width = 0, height = 0;
     // PW4: the mix as measured before (when normalising) and as written.
     Loudness loudness_before, loudness_after;
@@ -112,6 +114,11 @@ std::vector<std::pair<std::int64_t, std::int64_t>> export_ranges(const Project &
 
 // Never throws; failures are in the result.
 ExportResult export_project(const Project &project, const ExportSettings &settings);
+
+// Round 5C: cached keyframe probe (path + mtime + size). Same answer as the
+// eligibility check used by smart-copy.
+bool cached_keyframe_at(const std::string &path, Micros t);
+void clear_source_probe_cache();
 
 // The spike's options, kept for lve-spike and the engine test.
 struct ExportOptions {

@@ -104,4 +104,64 @@ private:
     bool header_ = false;
 };
 
+// Round 5C: mux stream-copied (and boundary re-encoded) packets, optional
+// AAC encode or AAC packet copy, soft subtitles and chapters.
+struct CopyMuxOptions {
+    const AVCodecParameters *video = nullptr;
+    AVRational video_tb{1, 30};
+    AVRational fps{30, 1};
+    const AVCodecParameters *audio_copy = nullptr;  // AAC passthrough
+    AVRational audio_copy_tb{1, 48000};
+    bool encode_audio = false;
+    std::string audio_codec = "aac";
+    int audio_bitrate = 192000;
+    std::string subtitle_codec;
+    std::vector<Cue> subtitles;
+    std::vector<Marker> chapters;
+    Micros chapter_origin = 0;
+    Micros chapter_end = -1;
+};
+
+class CopyMuxer {
+public:
+    CopyMuxer(const std::string &path, const CopyMuxOptions &options);
+    ~CopyMuxer();
+    CopyMuxer(const CopyMuxer &) = delete;
+    CopyMuxer &operator=(const CopyMuxer &) = delete;
+
+    void video_packet(AVPacket *pkt);
+    void audio_packet(AVPacket *pkt);
+    void audio_frame(AVFrame *frame);
+    int audio_frame_size() const;
+    AVSampleFormat audio_format() const;
+    AVRational video_time_base() const { return vst_ ? vst_->time_base : AVRational{1, 30}; }
+    AVRational audio_time_base() const { return ast_ ? ast_->time_base : AVRational{1, 48000}; }
+    bool copying_audio() const { return ast_ && !aenc_; }
+    bool encoding_audio() const { return aenc_ != nullptr; }
+    void finish();
+
+private:
+    void open(const std::string &path, const CopyMuxOptions &o);
+    void release();
+    void write_chapters(const CopyMuxOptions &o);
+    void write_subtitles();
+    void drain_audio();
+
+    AVFormatContext *fmt_ = nullptr;
+    AVStream *vst_ = nullptr;
+    AVStream *ast_ = nullptr;
+    AVStream *sst_ = nullptr;
+    AVCodecContext *aenc_ = nullptr;
+    AVCodecContext *senc_ = nullptr;
+    std::vector<Cue> pending_subs_;
+    AVPacket *pkt_ = nullptr;
+    bool finished_ = false;
+    bool header_ = false;
+};
+
+// Prepend H.264 / HEVC parameter sets from extradata onto an AVCC packet.
+bool prepend_codec_params(AVPacket *pkt, const AVCodecParameters *par);
+// Convert an Annex-B packet to length-prefixed NALs (no-op if already AVCC).
+bool packet_to_avcc(AVPacket *pkt);
+
 }  // namespace lve

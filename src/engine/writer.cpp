@@ -10,6 +10,7 @@ extern "C" {
 }
 
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include <glib.h>
@@ -570,6 +571,489 @@ void Writer::finish() {
     if (aenc_) {
         avcodec_send_frame(aenc_, nullptr);
         drain(aenc_, ast_);
+    }
+    write_subtitles();
+    check(av_write_trailer(fmt_), "trailer");
+}
+
+namespace {
+
+bool looks_annexb(const AVPacket *pkt) {
+    if (!pkt || pkt->size < 4)
+        return false;
+    const uint8_t *d = pkt->data;
+    return d[0] == 0 && d[1] == 0 && (d[2] == 1 || (d[2] == 0 && d[3] == 1));
+}
+
+void append_avcc_nal(std::vector<uint8_t> &out, const uint8_t *nal, int n) {
+    if (n <= 0)
+        return;
+    out.push_back(uint8_t((n >> 24) & 0xff));
+    out.push_back(uint8_t((n >> 16) & 0xff));
+    out.push_back(uint8_t((n >> 8) & 0xff));
+    out.push_back(uint8_t(n & 0xff));
+    out.insert(out.end(), nal, nal + n);
+}
+
+void annexb_param_nals(const uint8_t *d, int sz, AVCodecID id, std::vector<std::pair<const uint8_t *, int>> &nals) {
+    int i = 0;
+    auto start_at = [&](int p) {
+        if (p + 3 <= sz && d[p] == 0 && d[p + 1] == 0 && d[p + 2] == 1)
+            return 3;
+        if (p + 4 <= sz && d[p] == 0 && d[p + 1] == 0 && d[p + 2] == 0 && d[p + 3] == 1)
+            return 4;
+        return 0;
+    };
+    while (i < sz) {
+        const int sc = start_at(i);
+        if (!sc) {
+            ++i;
+            continue;
+        }
+        const int nal0 = i + sc;
+        int j = nal0;
+        while (j < sz && !start_at(j))
+            ++j;
+        if (j > nal0) {
+            const int nal = id == AV_CODEC_ID_HEVC ? ((d[nal0] >> 1) & 0x3f) : (d[nal0] & 0x1f);
+            const bool want = id == AV_CODEC_ID_HEVC ? (nal == 32 || nal == 33 || nal == 34) : (nal == 7 || nal == 8);
+            if (want)
+                nals.push_back({d + nal0, j - nal0});
+        }
+        i = j;
+    }
+}
+
+bool h264_param_nals(const AVCodecParameters *par, std::vector<std::pair<const uint8_t *, int>> &nals) {
+    if (!par || !par->extradata || par->extradata_size < 4)
+        return false;
+    const uint8_t *d = par->extradata;
+    const int sz = par->extradata_size;
+    if (d[0] != 1) {
+        annexb_param_nals(d, sz, AV_CODEC_ID_H264, nals);
+        return !nals.empty();
+    }
+    int i = 5;
+    const int nsps = d[i++] & 0x1f;
+    for (int s = 0; s < nsps; ++s) {
+        if (i + 2 > sz)
+            return false;
+        const int n = (d[i] << 8) | d[i + 1];
+        i += 2;
+        if (n <= 0 || i + n > sz)
+            return false;
+        nals.push_back({d + i, n});
+        i += n;
+    }
+    if (i >= sz)
+        return false;
+    const int npps = d[i++];
+    for (int s = 0; s < npps; ++s) {
+        if (i + 2 > sz)
+            return false;
+        const int n = (d[i] << 8) | d[i + 1];
+        i += 2;
+        if (n <= 0 || i + n > sz)
+            return false;
+        nals.push_back({d + i, n});
+        i += n;
+    }
+    return !nals.empty();
+}
+
+bool hevc_param_nals(const AVCodecParameters *par, std::vector<std::pair<const uint8_t *, int>> &nals) {
+    if (!par || !par->extradata || par->extradata_size < 23)
+        return false;
+    const uint8_t *d = par->extradata;
+    const int sz = par->extradata_size;
+    if (d[0] != 1) {
+        annexb_param_nals(d, sz, AV_CODEC_ID_HEVC, nals);
+        return !nals.empty();
+    }
+    int i = 22;
+    if (i >= sz)
+        return false;
+    const int narr = d[i++];
+    for (int a = 0; a < narr; ++a) {
+        if (i + 3 > sz)
+            return false;
+        i += 1;  // completeness + nal type
+        const int nn = (d[i] << 8) | d[i + 1];
+        i += 2;
+        for (int s = 0; s < nn; ++s) {
+            if (i + 2 > sz)
+                return false;
+            const int n = (d[i] << 8) | d[i + 1];
+            i += 2;
+            if (n <= 0 || i + n > sz)
+                return false;
+            nals.push_back({d + i, n});
+            i += n;
+        }
+    }
+    return !nals.empty();
+}
+
+bool packet_has_param_nal(const AVPacket *pkt, AVCodecID id) {
+    if (!pkt || pkt->size < 5)
+        return false;
+    const uint8_t *d = pkt->data;
+    int i = 0;
+    while (i + 4 <= pkt->size) {
+        const int n = (d[i] << 24) | (d[i + 1] << 16) | (d[i + 2] << 8) | d[i + 3];
+        i += 4;
+        if (n <= 0 || i + n > pkt->size)
+            break;
+        const int nal = id == AV_CODEC_ID_HEVC ? ((d[i] >> 1) & 0x3f) : (d[i] & 0x1f);
+        if (id == AV_CODEC_ID_H264 && (nal == 7 || nal == 8))
+            return true;
+        if (id == AV_CODEC_ID_HEVC && (nal == 32 || nal == 33 || nal == 34))
+            return true;
+        i += n;
+    }
+    return false;
+}
+
+}  // namespace
+
+bool packet_to_avcc(AVPacket *pkt) {
+    if (!pkt || pkt->size <= 0)
+        return false;
+    if (!looks_annexb(pkt))
+        return true;
+    std::vector<uint8_t> out;
+    const uint8_t *d = pkt->data;
+    const int sz = pkt->size;
+    int i = 0;
+    auto start_at = [&](int p) {
+        if (p + 3 <= sz && d[p] == 0 && d[p + 1] == 0 && d[p + 2] == 1)
+            return 3;
+        if (p + 4 <= sz && d[p] == 0 && d[p + 1] == 0 && d[p + 2] == 0 && d[p + 3] == 1)
+            return 4;
+        return 0;
+    };
+    while (i < sz) {
+        int sc = start_at(i);
+        if (!sc) {
+            ++i;
+            continue;
+        }
+        const int nal0 = i + sc;
+        int j = nal0;
+        while (j < sz && !start_at(j))
+            ++j;
+        append_avcc_nal(out, d + nal0, j - nal0);
+        i = j;
+    }
+    if (out.empty())
+        return false;
+    if (av_grow_packet(pkt, int(out.size()) - pkt->size) < 0 && int(out.size()) > pkt->size)
+        return false;
+    if (int(out.size()) < pkt->size)
+        av_shrink_packet(pkt, int(out.size()));
+    std::memcpy(pkt->data, out.data(), out.size());
+    return true;
+}
+
+bool prepend_codec_params(AVPacket *pkt, const AVCodecParameters *par) {
+    if (!pkt || !par)
+        return false;
+    if (!packet_to_avcc(pkt))
+        return false;
+    if (packet_has_param_nal(pkt, par->codec_id))
+        return true;
+    std::vector<std::pair<const uint8_t *, int>> nals;
+    if (par->codec_id == AV_CODEC_ID_H264) {
+        if (!h264_param_nals(par, nals))
+            return par->extradata_size <= 0;
+    } else if (par->codec_id == AV_CODEC_ID_HEVC) {
+        if (!hevc_param_nals(par, nals))
+            return par->extradata_size <= 0;
+    } else {
+        return true;
+    }
+    std::vector<uint8_t> out;
+    for (const auto &n : nals)
+        append_avcc_nal(out, n.first, n.second);
+    out.insert(out.end(), pkt->data, pkt->data + pkt->size);
+    if (av_grow_packet(pkt, int(out.size()) - pkt->size) < 0)
+        return false;
+    std::memcpy(pkt->data, out.data(), out.size());
+    return true;
+}
+
+CopyMuxer::CopyMuxer(const std::string &path, const CopyMuxOptions &o) {
+    try {
+        open(path, o);
+    } catch (...) {
+        release();
+        throw;
+    }
+}
+
+CopyMuxer::~CopyMuxer() {
+    if (!finished_ && header_) {
+        try {
+            finish();
+        } catch (...) {
+        }
+    }
+    release();
+}
+
+void CopyMuxer::release() {
+    avcodec_free_context(&aenc_);
+    avcodec_free_context(&senc_);
+    if (fmt_) {
+        for (unsigned i = 0; i < fmt_->nb_chapters; ++i) {
+            if (fmt_->chapters[i])
+                av_dict_free(&fmt_->chapters[i]->metadata);
+            av_free(fmt_->chapters[i]);
+        }
+        av_freep(&fmt_->chapters);
+        fmt_->nb_chapters = 0;
+    }
+    if (fmt_ && !(fmt_->oformat->flags & AVFMT_NOFILE))
+        avio_closep(&fmt_->pb);
+    avformat_free_context(fmt_);
+    fmt_ = nullptr;
+    av_packet_free(&pkt_);
+}
+
+void CopyMuxer::open(const std::string &path, const CopyMuxOptions &o) {
+    if (!o.video)
+        throw AvError("smart copy: no video parameters");
+    check(avformat_alloc_output_context2(&fmt_, nullptr, nullptr, path.c_str()), "output " + path);
+    pkt_ = av_packet_alloc();
+    vst_ = avformat_new_stream(fmt_, nullptr);
+    check(avcodec_parameters_copy(vst_->codecpar, o.video), "smart copy video params");
+    vst_->codecpar->codec_tag = 0;
+    if (o.video->codec_id == AV_CODEC_ID_HEVC)
+        vst_->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1');
+    vst_->time_base = o.video_tb.num > 0 ? o.video_tb : AVRational{1, 90000};
+    vst_->avg_frame_rate = o.fps;
+    if (o.audio_copy) {
+        ast_ = avformat_new_stream(fmt_, nullptr);
+        check(avcodec_parameters_copy(ast_->codecpar, o.audio_copy), "smart copy audio params");
+        ast_->codecpar->codec_tag = 0;
+        ast_->time_base = o.audio_copy_tb.num > 0 ? o.audio_copy_tb : AVRational{1, o.audio_copy->sample_rate};
+    } else if (o.encode_audio) {
+        const AVCodec *codec = avcodec_find_encoder_by_name(o.audio_codec.c_str());
+        if (!codec)
+            throw AvError("the " + o.audio_codec + " encoder is not available");
+        aenc_ = avcodec_alloc_context3(codec);
+        aenc_->sample_rate = 48000;
+        aenc_->sample_fmt = pick_sample_format(aenc_, codec);
+        AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
+        av_channel_layout_copy(&aenc_->ch_layout, &stereo);
+        if (o.audio_codec != "flac" && o.audio_codec.rfind("pcm_", 0) != 0)
+            aenc_->bit_rate = o.audio_bitrate;
+        aenc_->time_base = AVRational{1, 48000};
+        if (fmt_->oformat->flags & AVFMT_GLOBALHEADER)
+            aenc_->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        check(avcodec_open2(aenc_, codec, nullptr), "open " + o.audio_codec);
+        ast_ = avformat_new_stream(fmt_, nullptr);
+        avcodec_parameters_from_context(ast_->codecpar, aenc_);
+        ast_->time_base = aenc_->time_base;
+    }
+    pending_subs_ = o.subtitles;
+    if (!o.subtitle_codec.empty() && !o.subtitles.empty()) {
+        const AVCodec *codec = avcodec_find_encoder_by_name(o.subtitle_codec.c_str());
+        if (!codec && o.subtitle_codec == "srt")
+            codec = avcodec_find_encoder(AV_CODEC_ID_SUBRIP);
+        if (!codec && o.subtitle_codec == "webvtt")
+            codec = avcodec_find_encoder(AV_CODEC_ID_WEBVTT);
+        if (!codec && o.subtitle_codec == "mov_text")
+            codec = avcodec_find_encoder(AV_CODEC_ID_MOV_TEXT);
+        if (codec) {
+            senc_ = avcodec_alloc_context3(codec);
+            senc_->time_base = AVRational{1, 1000};
+            senc_->width = o.video->width;
+            senc_->height = o.video->height;
+            static const char kAss[] =
+                "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\n"
+                "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+                "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+                "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+                "Style: Default,Sans,16,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n\n"
+                "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+            senc_->subtitle_header = static_cast<uint8_t *>(av_malloc(sizeof kAss));
+            if (senc_->subtitle_header) {
+                std::memcpy(senc_->subtitle_header, kAss, sizeof kAss);
+                senc_->subtitle_header_size = int(sizeof kAss - 1);
+            }
+            if (fmt_->oformat->flags & AVFMT_GLOBALHEADER)
+                senc_->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+            if (avcodec_open2(senc_, codec, nullptr) >= 0) {
+                sst_ = avformat_new_stream(fmt_, nullptr);
+                avcodec_parameters_from_context(sst_->codecpar, senc_);
+                sst_->time_base = senc_->time_base;
+            } else {
+                avcodec_free_context(&senc_);
+            }
+        }
+    }
+    write_chapters(o);
+    if (!(fmt_->oformat->flags & AVFMT_NOFILE))
+        check(avio_open(&fmt_->pb, path.c_str(), AVIO_FLAG_WRITE), "write " + path);
+    AVDictionary *opts = nullptr;
+    const std::string mux = fmt_->oformat->name;
+    if (mux == "mp4" || mux == "mov" || mux == "ipod")
+        av_dict_set(&opts, "movflags", "+faststart", 0);
+    const int ret = avformat_write_header(fmt_, &opts);
+    av_dict_free(&opts);
+    check(ret, "write header");
+    header_ = true;
+}
+
+void CopyMuxer::write_chapters(const CopyMuxOptions &o) {
+    if (!fmt_ || o.chapters.empty())
+        return;
+    const Micros origin = o.chapter_origin;
+    const Micros end = o.chapter_end >= 0 ? o.chapter_end : (o.chapters.back().time + kSecond);
+    std::vector<Marker> marks;
+    for (const Marker &m : o.chapters) {
+        if (m.time + 1000 < origin)
+            continue;
+        if (end >= 0 && m.time >= end)
+            continue;
+        marks.push_back(m);
+    }
+    std::sort(marks.begin(), marks.end(), [](const Marker &a, const Marker &b) { return a.time < b.time; });
+    marks.erase(std::unique(marks.begin(), marks.end(), [](const Marker &a, const Marker &b) { return a.time == b.time; }),
+                marks.end());
+    if (marks.empty())
+        return;
+    fmt_->nb_chapters = unsigned(marks.size());
+    fmt_->chapters = static_cast<AVChapter **>(av_mallocz(sizeof(AVChapter *) * marks.size()));
+    if (!fmt_->chapters) {
+        fmt_->nb_chapters = 0;
+        return;
+    }
+    for (std::size_t i = 0; i < marks.size(); ++i) {
+        AVChapter *ch = static_cast<AVChapter *>(av_mallocz(sizeof(AVChapter)));
+        fmt_->chapters[i] = ch;
+        if (!ch)
+            continue;
+        ch->id = int(i);
+        ch->time_base = AVRational{1, 1000000};
+        ch->start = std::max<Micros>(0, marks[i].time - origin);
+        const Micros next = i + 1 < marks.size() ? marks[i + 1].time : end;
+        ch->end = std::max(ch->start + 1, next - origin);
+        const std::string title = marks[i].name.empty() ? "Chapter " + std::to_string(i + 1) : marks[i].name;
+        av_dict_set(&ch->metadata, "title", title.c_str(), 0);
+    }
+}
+
+void CopyMuxer::write_subtitles() {
+    if (!senc_ || !sst_ || pending_subs_.empty())
+        return;
+    std::vector<std::uint8_t> buf(1 << 16);
+    for (const Cue &c : pending_subs_) {
+        const Micros start = c.start;
+        const Micros end = std::max(c.end, start + 1);
+        std::string ass = "0,0,Default,,0,0,0,,";
+        for (std::size_t i = 0; i < c.text.size(); ++i) {
+            const char ch = c.text[i];
+            if (ch == '\n')
+                ass += "\\N";
+            else if (ch == '{')
+                ass += "\\{";
+            else if (ch == '}')
+                ass += "\\}";
+            else if (ch == '\\') {
+                ass += '\\';
+                const unsigned char n1 = i + 1 < c.text.size() ? static_cast<unsigned char>(c.text[i + 1]) : 0;
+                const unsigned char n2 = i + 2 < c.text.size() ? static_cast<unsigned char>(c.text[i + 2]) : 0;
+                const unsigned char n3 = i + 3 < c.text.size() ? static_cast<unsigned char>(c.text[i + 3]) : 0;
+                const bool already = n1 == 0xe2 && n2 == 0x81 && n3 == 0xa0;
+                if (!already)
+                    ass += "\xe2\x81\xa0";
+            } else {
+                ass += ch;
+            }
+        }
+        AVSubtitleRect rect{};
+        rect.type = SUBTITLE_ASS;
+        rect.ass = av_strdup(ass.c_str());
+        AVSubtitleRect *rects[1] = {&rect};
+        AVSubtitle sub{};
+        sub.format = 0;
+        sub.start_display_time = 0;
+        sub.end_display_time = unsigned(std::max<Micros>(1, (end - start) / 1000));
+        sub.pts = start / 1000;
+        sub.num_rects = 1;
+        sub.rects = rects;
+        int n = avcodec_encode_subtitle(senc_, buf.data(), int(buf.size()), &sub);
+        av_free(rect.ass);
+        rect.ass = nullptr;
+        if (n <= 0)
+            continue;
+        AVPacket *pkt = av_packet_alloc();
+        av_new_packet(pkt, n);
+        std::memcpy(pkt->data, buf.data(), std::size_t(n));
+        pkt->pts = start / 1000;
+        pkt->dts = pkt->pts;
+        pkt->duration = std::max<std::int64_t>(1, (end - start) / 1000);
+        pkt->stream_index = sst_->index;
+        av_packet_rescale_ts(pkt, AVRational{1, 1000}, sst_->time_base);
+        av_interleaved_write_frame(fmt_, pkt);
+        av_packet_free(&pkt);
+    }
+}
+
+int CopyMuxer::audio_frame_size() const {
+    if (!aenc_ || aenc_->frame_size <= 0)
+        return 1024;
+    return aenc_->frame_size;
+}
+
+AVSampleFormat CopyMuxer::audio_format() const { return aenc_ ? aenc_->sample_fmt : AV_SAMPLE_FMT_FLTP; }
+
+void CopyMuxer::drain_audio() {
+    if (!aenc_ || !ast_)
+        return;
+    for (;;) {
+        int ret = avcodec_receive_packet(aenc_, pkt_);
+        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+            return;
+        check(ret, "encode audio");
+        av_packet_rescale_ts(pkt_, aenc_->time_base, ast_->time_base);
+        pkt_->stream_index = ast_->index;
+        check(av_interleaved_write_frame(fmt_, pkt_), "mux audio");
+    }
+}
+
+void CopyMuxer::video_packet(AVPacket *pkt) {
+    if (!pkt || !vst_)
+        return;
+    pkt->stream_index = vst_->index;
+    pkt->pos = -1;
+    check(av_interleaved_write_frame(fmt_, pkt), "mux video");
+}
+
+void CopyMuxer::audio_packet(AVPacket *pkt) {
+    if (!pkt || !ast_ || aenc_)
+        return;
+    pkt->stream_index = ast_->index;
+    pkt->pos = -1;
+    check(av_interleaved_write_frame(fmt_, pkt), "mux copied audio");
+}
+
+void CopyMuxer::audio_frame(AVFrame *frame) {
+    if (!aenc_)
+        return;
+    check(avcodec_send_frame(aenc_, frame), "send audio");
+    drain_audio();
+}
+
+void CopyMuxer::finish() {
+    if (finished_)
+        return;
+    finished_ = true;
+    if (aenc_) {
+        avcodec_send_frame(aenc_, nullptr);
+        drain_audio();
     }
     write_subtitles();
     check(av_write_trailer(fmt_), "trailer");
