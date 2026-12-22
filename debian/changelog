@@ -1,3 +1,18 @@
+lunduke-video-editor (0.6.0~perf-6c) UNRELEASED; urgency=medium
+
+  * Performance round 6C (dev/test build):
+    - Mixed timelines smart-render by span: plain matching clips are
+      stream-copied, titles, grades and GOP edges are re-encoded, and
+      the packets stitch with monotonic timestamps.
+    - Export grades apply the 33-point LUT in RAM. No .cube file and no
+      lut3d graph on the 8-bit path.
+    - Motion tracking reuses one scaler, searches coarse-to-fine, and
+      splits SAD rows across threads.
+    - Optical Flow conform starts in the background when a clip asks
+      for it. Export reports real progress and honours cancel.
+
+ -- LCOS <lcos@lunduke.com>  Tue, 22 Dec 2026 06:00:00 +0000
+
 lunduke-video-editor (0.6.0~perf-6b) UNRELEASED; urgency=medium
 
   * Performance round 6B (dev/test build):

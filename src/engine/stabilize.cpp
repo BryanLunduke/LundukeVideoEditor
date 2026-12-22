@@ -4,6 +4,7 @@
 
 #include "analyzer.hpp"
 #include "av.hpp"
+#include "conform.hpp"
 #include "effects.hpp"
 #include "media.hpp"
 
@@ -12,6 +13,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
@@ -458,25 +460,19 @@ HeavyCache clip_heavy_cache(const Clip &c) {
         return stabilize_ready(c) ? HeavyCache::Ready : HeavyCache::Missing;
     }
     if (clip_wants_flow(c)) {
-        // Optical-flow cache path is derived without opening the file when
-        // we already noted it; otherwise one disk check, then memory.
-        std::string file;
-        {
-            std::lock_guard<std::mutex> lock(h.mu);
-            // The conform cache name lives on the plan; callers that already
-            // know the file use note_conform_ready. Here we key on clip path
-            // + in/out so the bar can show Missing until export/preview notes it.
-            file = c.path + "|flow|" + std::to_string(c.in) + "|" + std::to_string(c.out);
-            auto it = h.conform_ready.find(file);
-            if (it != h.conform_ready.end())
-                return it->second ? HeavyCache::Ready : HeavyCache::Missing;
-        }
-        return HeavyCache::Missing;
+        if (flow_ready(c, 0))
+            return HeavyCache::Ready;
+        return flow_running(c) ? HeavyCache::Running : HeavyCache::Missing;
     }
     return HeavyCache::None;
 }
 
 double clip_heavy_progress(const Clip &c) {
+    if (clip_wants_flow(c)) {
+        if (flow_ready(c, 0))
+            return 1;
+        return flow_status().progress;
+    }
     if (!clip_wants_stabilize(c))
         return 0;
     const std::string key = stabilize_key(c);
@@ -519,6 +515,289 @@ bool stabilize_wait_idle(int timeout_ms) {
     std::unique_lock<std::mutex> lock(h.mu);
     return h.cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
                          [&] { return h.queue.empty() && h.running_keys.empty(); });
+}
+
+namespace {
+
+struct FlowJob {
+    std::string key;
+    std::string path;
+    std::string name;
+    ConformPlan plan;
+};
+
+struct FlowHub {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<FlowJob> queue;
+    std::map<std::string, bool> ready;
+    std::map<std::string, std::string> clip_key;  // path|in|out -> cache file
+    std::set<std::string> running;
+    std::set<std::string> cancel;
+    std::string current;
+    std::string current_key;
+    std::string current_path;
+    double progress_ = 0;
+    std::function<void(const std::string &)> notify;
+    bool quit = false;
+    std::atomic<bool> stop_current{false};
+    std::thread worker;
+    double last_fps = 30;
+
+    FlowHub() { worker = std::thread([this] { run(); }); }
+    ~FlowHub() {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            quit = true;
+            stop_current = true;
+        }
+        cv.notify_all();
+        if (worker.joinable())
+            worker.join();
+    }
+    void run();
+};
+
+FlowHub &flow_hub() {
+    static FlowHub h;
+    return h;
+}
+
+std::string flow_clip_id(const Clip &c) {
+    return c.path + "|flow|" + std::to_string(c.in) + "|" + std::to_string(c.out) + "|" +
+           std::to_string(c.interp.motion) + "|" + std::to_string(c.speed);
+}
+
+bool plan_for_clip(const Clip &c, double project_fps, ConformPlan &plan) {
+    int order = 0;
+    double fps = 0;
+    try {
+        VideoSource probe(c.path);
+        order = probe.field_order();
+        const AVRational fr = probe.frame_rate();
+        fps = fr.num > 0 ? av_q2d(fr) : 0;
+    } catch (const std::exception &) {
+        return false;
+    }
+    const double pf = project_fps > 1 ? project_fps : flow_hub().last_fps;
+    plan = conform_plan(c, order, fps, pf);
+    return !plan.cache.empty();
+}
+
+void FlowHub::run() {
+    for (;;) {
+        FlowJob job;
+        {
+            std::unique_lock<std::mutex> lock(mu);
+            cv.wait(lock, [&] { return quit || !queue.empty(); });
+            if (quit)
+                return;
+            job = queue.front();
+            queue.pop_front();
+            running.insert(job.key);
+            current = job.name;
+            current_key = job.key;
+            current_path = job.path;
+            progress_ = 0;
+            stop_current = false;
+        }
+        std::string err;
+        const bool ok = render_conform_cache(job.path, job.plan, [this](double f) { progress_ = f; }, &stop_current, &err);
+        std::function<void(const std::string &)> note;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            running.erase(job.key);
+            current.clear();
+            current_key.clear();
+            current_path.clear();
+            if (ok) {
+                ready[job.key] = true;
+                note_conform_ready(job.key, true);
+            }
+            note = notify;
+        }
+        cv.notify_all();
+        if (note)
+            note(job.path);
+        (void)err;
+    }
+}
+
+}  // namespace
+
+void flow_request(const Clip &c, double project_fps) {
+    if (!clip_wants_flow(c))
+        return;
+    ConformPlan plan;
+    if (!plan_for_clip(c, project_fps, plan))
+        return;
+    if (g_file_test(plan.cache.c_str(), G_FILE_TEST_EXISTS)) {
+        FlowHub &h = flow_hub();
+        std::lock_guard<std::mutex> lock(h.mu);
+        h.ready[plan.cache] = true;
+        h.clip_key[flow_clip_id(c)] = plan.cache;
+        if (project_fps > 1)
+            h.last_fps = project_fps;
+        note_conform_ready(plan.cache, true);
+        return;
+    }
+    FlowHub &h = flow_hub();
+    std::lock_guard<std::mutex> lock(h.mu);
+    if (project_fps > 1)
+        h.last_fps = project_fps;
+    h.clip_key[flow_clip_id(c)] = plan.cache;
+    if (h.ready[plan.cache] || h.running.count(plan.cache))
+        return;
+    for (const auto &q : h.queue)
+        if (q.key == plan.cache)
+            return;
+    FlowJob job;
+    job.key = plan.cache;
+    job.path = c.path;
+    job.name = c.name.empty() ? c.path : c.name;
+    job.plan = plan;
+    h.queue.push_back(job);
+    h.cv.notify_all();
+}
+
+bool flow_ready(const Clip &c, double project_fps) {
+    if (!clip_wants_flow(c))
+        return true;
+    FlowHub &h = flow_hub();
+    {
+        std::lock_guard<std::mutex> lock(h.mu);
+        auto it = h.clip_key.find(flow_clip_id(c));
+        if (it != h.clip_key.end()) {
+            if (h.ready[it->second])
+                return true;
+            if (g_file_test(it->second.c_str(), G_FILE_TEST_EXISTS)) {
+                h.ready[it->second] = true;
+                return true;
+            }
+            return false;
+        }
+    }
+    ConformPlan plan;
+    if (!plan_for_clip(c, project_fps, plan))
+        return false;
+    const bool exists = g_file_test(plan.cache.c_str(), G_FILE_TEST_EXISTS);
+    std::lock_guard<std::mutex> lock(h.mu);
+    h.clip_key[flow_clip_id(c)] = plan.cache;
+    if (exists)
+        h.ready[plan.cache] = true;
+    return exists;
+}
+
+bool flow_ensure(const Clip &c, double project_fps, const std::function<bool(double)> &progress,
+                 const std::atomic<bool> *stop) {
+    if (!clip_wants_flow(c))
+        return true;
+    if (flow_ready(c, project_fps))
+        return true;
+    flow_request(c, project_fps);
+    ConformPlan plan;
+    if (!plan_for_clip(c, project_fps, plan))
+        return false;
+    FlowHub &h = flow_hub();
+    for (;;) {
+        if ((stop && stop->load()) || (progress && !progress(flow_status().progress)))
+            return false;
+        if (g_file_test(plan.cache.c_str(), G_FILE_TEST_EXISTS) || flow_ready(c, project_fps))
+            return true;
+        std::unique_lock<std::mutex> lock(h.mu);
+        const bool queued = h.running.count(plan.cache) ||
+                            std::any_of(h.queue.begin(), h.queue.end(), [&](const FlowJob &j) { return j.key == plan.cache; });
+        if (!queued)
+            break;
+        h.cv.wait_for(lock, std::chrono::milliseconds(50));
+    }
+    std::string err;
+    std::atomic<bool> local_stop{false};
+    const bool ok = render_conform_cache(
+        c.path, plan,
+        [&](double f) {
+            if (progress && !progress(f))
+                local_stop = true;
+        },
+        stop ? stop : &local_stop, &err);
+    if (ok) {
+        std::lock_guard<std::mutex> lock(h.mu);
+        h.ready[plan.cache] = true;
+        note_conform_ready(plan.cache, true);
+    }
+    return ok;
+}
+
+void flow_cancel_path(const std::string &path) {
+    FlowHub &h = flow_hub();
+    std::lock_guard<std::mutex> lock(h.mu);
+    h.queue.erase(std::remove_if(h.queue.begin(), h.queue.end(), [&](const FlowJob &j) { return j.path == path; }),
+                  h.queue.end());
+    if (!h.current_path.empty() && h.current_path == path)
+        h.stop_current = true;
+}
+
+void flow_cancel_all() {
+    FlowHub &h = flow_hub();
+    std::lock_guard<std::mutex> lock(h.mu);
+    h.queue.clear();
+    h.stop_current = true;
+}
+
+void flow_sync_project(const Project &p) {
+    std::set<std::string> keep;
+    for (const auto &tr : p.tracks)
+        for (const auto &c : tr.clips)
+            if (clip_wants_flow(c)) {
+                keep.insert(c.path);
+                flow_request(c, p.fps());
+            }
+    FlowHub &h = flow_hub();
+    std::lock_guard<std::mutex> lock(h.mu);
+    h.queue.erase(std::remove_if(h.queue.begin(), h.queue.end(), [&](const FlowJob &j) { return !keep.count(j.path); }),
+                  h.queue.end());
+    if (!h.current_path.empty() && !keep.count(h.current_path))
+        h.stop_current = true;
+}
+
+void flow_set_notify(std::function<void(const std::string &path)> fn) {
+    FlowHub &h = flow_hub();
+    std::lock_guard<std::mutex> lock(h.mu);
+    h.notify = std::move(fn);
+}
+
+bool flow_running(const Clip &c) {
+    if (!clip_wants_flow(c))
+        return false;
+    FlowHub &h = flow_hub();
+    std::lock_guard<std::mutex> lock(h.mu);
+    auto it = h.clip_key.find(flow_clip_id(c));
+    if (it == h.clip_key.end())
+        return !h.current_key.empty() || !h.queue.empty();
+    if (h.running.count(it->second))
+        return true;
+    for (const auto &q : h.queue)
+        if (q.key == it->second)
+            return true;
+    return false;
+}
+
+StabilizeStatus flow_status() {
+    FlowHub &h = flow_hub();
+    std::lock_guard<std::mutex> lock(h.mu);
+    StabilizeStatus s;
+    s.queued = int(h.queue.size()) + (h.current_key.empty() ? 0 : 1);
+    s.current = h.current;
+    s.progress = h.progress_;
+    s.running = !h.current_key.empty() || !h.queue.empty();
+    return s;
+}
+
+bool flow_wait_idle(int timeout_ms) {
+    FlowHub &h = flow_hub();
+    std::unique_lock<std::mutex> lock(h.mu);
+    return h.cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                         [&] { return h.queue.empty() && h.running.empty(); });
 }
 
 }  // namespace lve

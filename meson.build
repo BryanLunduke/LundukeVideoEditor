@@ -1,7 +1,7 @@
 project(
   'lunduke-video-editor',
   'cpp',
-  version: '0.6.0~perf-6b',
+  version: '0.6.0~perf-6c',
   license: 'GPL-3.0-or-later',
   meson_version: '>=0.56.0',
   default_options: [
@@ -623,6 +623,33 @@ test_perf_round6b = executable(
 test('perf_round6b', find_program('xvfb-run'),
   args: ['-a', '-s', '-screen 0 1600x1000x24', test_perf_round6b.full_path()],
   depends: test_perf_round6b, timeout: 180)
+
+# Perf round 6C: segment smart render, in-memory export LUT, pyramid tracker,
+# optical-flow background conform.
+test_perf_round6c = executable(
+  'test_perf_round6c',
+  files(
+    'tests/test_perf_round6c.cpp',
+    'src/editor.cpp',
+    'src/preview/audio_output.cpp',
+    'src/preview/preview_engine.cpp',
+    'src/preview/preview_area.cpp',
+    'src/ui/timeline_view.cpp',
+    'src/ui/media_bin.cpp',
+    'src/ui/inspector.cpp',
+    'src/ui/colour_panel.cpp',
+    'src/ui/preview_panel.cpp',
+    'src/ui/widgets.cpp',
+    'src/ui/glyphs.cpp',
+    'src/ui/theme.cpp',
+    'src/ui/render_util.cpp',
+  ),
+  dependencies: [gtkmm_dep, gdk_x11_dep, engine_dep, avdevice_dep, epoxy_dep, thread_dep],
+  install: false,
+)
+test('perf_round6c', find_program('xvfb-run'),
+  args: ['-a', '-s', '-screen 0 1600x1000x24', test_perf_round6c.full_path()],
+  depends: test_perf_round6c, timeout: 240)
 
 bench_perf_round5c = executable(
   'bench_perf_round5c',

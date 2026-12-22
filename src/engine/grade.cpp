@@ -4,6 +4,7 @@
 
 #include "analyzer.hpp"
 #include "colour.hpp"
+#include "media.hpp"
 
 #include <glib.h>
 #include <glib/gstdio.h>
@@ -22,6 +23,9 @@
 #include <mutex>
 #include <set>
 #include <sstream>
+#include <functional>
+#include <thread>
+#include <vector>
 
 namespace lve {
 
@@ -91,44 +95,70 @@ void Lut3D::apply_tetra(const double in[3], double out[3]) const {
         apply(in, out);
         return;
     }
-    double p[3];
-    for (int c = 0; c < 3; ++c) {
-        const double span = dmax[c] - dmin[c];
-        p[c] = span > 0 ? std::clamp((in[c] - dmin[c]) / span, 0.0, 1.0) : in[c];
-    }
     const int n = size;
-    int i0[3];
-    double t[3];
-    for (int c = 0; c < 3; ++c) {
-        const double f = p[c] * (n - 1);
-        i0[c] = std::min(n - 2, int(f));
-        t[c] = f - i0[c];
-    }
-    auto at = [&](int r, int g, int b, int c) { return double(rgb[(std::size_t(b) * n * n + std::size_t(g) * n + r) * 3 + c]); };
-    const double dr = t[0], dg = t[1], db = t[2];
-    const int r0 = i0[0], g0 = i0[1], b0 = i0[2];
-    auto mix4 = [&](int r1, int g1, int b1, int r2, int g2, int b2, double w1, double w2, double w3) {
-        for (int c = 0; c < 3; ++c) {
-            const double c000 = at(r0, g0, b0, c);
-            out[c] = c000 + w1 * (at(r1, g1, b1, c) - c000) + w2 * (at(r2, g2, b2, c) - at(r1, g1, b1, c)) +
-                     w3 * (at(r0 + 1, g0 + 1, b0 + 1, c) - at(r2, g2, b2, c));
-        }
-    };
-    if (dr >= dg) {
-        if (dg >= db)
-            mix4(r0 + 1, g0, b0, r0 + 1, g0 + 1, b0, dr, dg, db);
-        else if (dr >= db)
-            mix4(r0 + 1, g0, b0, r0 + 1, g0, b0 + 1, dr, db, dg);
-        else
-            mix4(r0, g0, b0 + 1, r0 + 1, g0, b0 + 1, db, dr, dg);
+    const float *tab = rgb.data();
+    const int n2 = n * n;
+    auto at = [&](int r, int g, int b) { return tab + (b * n2 + g * n + r) * 3; };
+    float p0 = float(in[0]), p1 = float(in[1]), p2 = float(in[2]);
+    if (dmin[0] != 0 || dmax[0] != 1 || dmin[1] != 0 || dmax[1] != 1 || dmin[2] != 0 || dmax[2] != 1) {
+        p0 = dmax[0] > dmin[0] ? float(std::clamp((in[0] - dmin[0]) / (dmax[0] - dmin[0]), 0.0, 1.0)) : p0;
+        p1 = dmax[1] > dmin[1] ? float(std::clamp((in[1] - dmin[1]) / (dmax[1] - dmin[1]), 0.0, 1.0)) : p1;
+        p2 = dmax[2] > dmin[2] ? float(std::clamp((in[2] - dmin[2]) / (dmax[2] - dmin[2]), 0.0, 1.0)) : p2;
     } else {
-        if (dr >= db)
-            mix4(r0, g0 + 1, b0, r0 + 1, g0 + 1, b0, dg, dr, db);
-        else if (dg >= db)
-            mix4(r0, g0 + 1, b0, r0, g0 + 1, b0 + 1, dg, db, dr);
-        else
-            mix4(r0, g0, b0 + 1, r0, g0 + 1, b0 + 1, db, dg, dr);
+        p0 = std::clamp(p0, 0.f, 1.f);
+        p1 = std::clamp(p1, 0.f, 1.f);
+        p2 = std::clamp(p2, 0.f, 1.f);
     }
+    const float f0 = p0 * (n - 1), f1 = p1 * (n - 1), f2 = p2 * (n - 1);
+    const int r0 = std::min(n - 2, int(f0)), g0 = std::min(n - 2, int(f1)), b0 = std::min(n - 2, int(f2));
+    const float dr = f0 - r0, dg = f1 - g0, db = f2 - b0;
+    const float *c000 = at(r0, g0, b0);
+    const float *c111 = at(r0 + 1, g0 + 1, b0 + 1);
+    const float *a = nullptr, *b = nullptr;
+    float w1 = 0, w2 = 0, w3 = 0;
+    if (dr >= dg) {
+        if (dg >= db) {
+            a = at(r0 + 1, g0, b0);
+            b = at(r0 + 1, g0 + 1, b0);
+            w1 = dr;
+            w2 = dg;
+            w3 = db;
+        } else if (dr >= db) {
+            a = at(r0 + 1, g0, b0);
+            b = at(r0 + 1, g0, b0 + 1);
+            w1 = dr;
+            w2 = db;
+            w3 = dg;
+        } else {
+            a = at(r0, g0, b0 + 1);
+            b = at(r0 + 1, g0, b0 + 1);
+            w1 = db;
+            w2 = dr;
+            w3 = dg;
+        }
+    } else {
+        if (dr >= db) {
+            a = at(r0, g0 + 1, b0);
+            b = at(r0 + 1, g0 + 1, b0);
+            w1 = dg;
+            w2 = dr;
+            w3 = db;
+        } else if (dg >= db) {
+            a = at(r0, g0 + 1, b0);
+            b = at(r0, g0 + 1, b0 + 1);
+            w1 = dg;
+            w2 = db;
+            w3 = dr;
+        } else {
+            a = at(r0, g0, b0 + 1);
+            b = at(r0, g0 + 1, b0 + 1);
+            w1 = db;
+            w2 = dg;
+            w3 = dr;
+        }
+    }
+    for (int c = 0; c < 3; ++c)
+        out[c] = c000[c] + w1 * (a[c] - c000[c]) + w2 * (b[c] - a[c]) + w3 * (c111[c] - b[c]);
 }
 
 bool load_cube(const std::string &path, Lut3D &out, std::string *error) {
@@ -509,24 +539,6 @@ std::shared_ptr<Lut3D> resample_lut(const Lut3D &src, int n) {
 std::mutex g_ram_mutex;
 std::map<std::string, std::shared_ptr<const Lut3D>> g_ram_luts;
 
-void yuv709_to_rgb(int Y, int U, int V, double rgb[3]) {
-    const double y = 1.1643 * (Y / 255.0 - 0.062745);
-    const double u = U / 255.0 - 0.5;
-    const double v = V / 255.0 - 0.5;
-    rgb[0] = std::clamp(y + 1.7927 * v, 0.0, 1.0);
-    rgb[1] = std::clamp(y - 0.2132 * u - 0.5329 * v, 0.0, 1.0);
-    rgb[2] = std::clamp(y + 2.1124 * u, 0.0, 1.0);
-}
-
-void rgb_to_yuv709(const double rgb[3], int &Y, int &U, int &V) {
-    const double y = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-    const double u = (rgb[2] - y) / 1.8556;
-    const double v = (rgb[0] - y) / 1.5748;
-    Y = std::clamp(int(std::lround((y * 219.0 / 255.0 + 16.0 / 255.0) * 255.0)), 0, 255);
-    U = std::clamp(int(std::lround((u + 0.5) * 255.0)), 0, 255);
-    V = std::clamp(int(std::lround((v + 0.5) * 255.0)), 0, 255);
-}
-
 }  // namespace
 
 std::shared_ptr<const Lut3D> bake_lut_ram(const Grade &g, std::string *error) {
@@ -565,6 +577,24 @@ std::shared_ptr<const Lut3D> bake_lut_ram(const Grade &g, std::string *error) {
         g_ram_luts.clear();
     g_ram_luts[key] = baked;
     return baked;
+}
+
+void yuv709_to_rgb(int Y, int U, int V, double rgb[3]) {
+    const double y = 1.1643 * (Y / 255.0 - 0.062745);
+    const double u = U / 255.0 - 0.5;
+    const double v = V / 255.0 - 0.5;
+    rgb[0] = std::clamp(y + 1.7927 * v, 0.0, 1.0);
+    rgb[1] = std::clamp(y - 0.2132 * u - 0.5329 * v, 0.0, 1.0);
+    rgb[2] = std::clamp(y + 2.1124 * u, 0.0, 1.0);
+}
+
+void rgb_to_yuv709(const double rgb[3], int &Y, int &U, int &V) {
+    const double y = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+    const double u = (rgb[2] - y) / 1.8556;
+    const double v = (rgb[0] - y) / 1.5748;
+    Y = std::clamp(int(std::lround((y * 219.0 / 255.0 + 16.0 / 255.0) * 255.0)), 0, 255);
+    U = std::clamp(int(std::lround((u + 0.5) * 255.0)), 0, 255);
+    V = std::clamp(int(std::lround((v + 0.5) * 255.0)), 0, 255);
 }
 
 std::shared_ptr<const Lut3D> cube_lut_ram(const std::string &path, std::string *error) {
@@ -611,76 +641,215 @@ std::shared_ptr<const Lut3D> fold_lut(const Lut3D *first, const Lut3D *second) {
     return out;
 }
 
+namespace {
+
+void grade_rgb8_rows(AVFrame *f, const Lut3D &lut, int y0, int y1, int stride_px) {
+    const int n = lut.size;
+    const bool unit = lut.size1 < 2 && n >= 2 && lut.dmin[0] == 0 && lut.dmax[0] == 1 && lut.dmin[1] == 0 &&
+                      lut.dmax[1] == 1 && lut.dmin[2] == 0 && lut.dmax[2] == 1;
+    const float *tab = lut.rgb.data();
+    const int n2 = n * n;
+    const int scale = n > 1 ? n - 1 : 1;
+    for (int y = y0; y < y1; ++y) {
+        std::uint8_t *row = f->data[0] + std::ptrdiff_t(y) * f->linesize[0];
+        for (int x = 0; x < f->width; ++x) {
+            std::uint8_t *px = row + stride_px * x;
+            if (!unit) {
+                double rgb[3] = {px[0] / 255.0, px[1] / 255.0, px[2] / 255.0};
+                double o[3];
+                lut.apply_tetra(rgb, o);
+                px[0] = std::uint8_t(std::clamp(int(o[0] * 255.0 + 0.5), 0, 255));
+                px[1] = std::uint8_t(std::clamp(int(o[1] * 255.0 + 0.5), 0, 255));
+                px[2] = std::uint8_t(std::clamp(int(o[2] * 255.0 + 0.5), 0, 255));
+                continue;
+            }
+            const int r = px[0] * scale, g = px[1] * scale, b = px[2] * scale;
+            const int r0 = std::min(n - 2, r / 255), g0 = std::min(n - 2, g / 255), b0 = std::min(n - 2, b / 255);
+            const float dr = (r - r0 * 255) / 255.f, dg = (g - g0 * 255) / 255.f, db = (b - b0 * 255) / 255.f;
+            auto at = [&](int rr, int gg, int bb) { return tab + (bb * n2 + gg * n + rr) * 3; };
+            const float *c000 = at(r0, g0, b0);
+            const float *c111 = at(r0 + 1, g0 + 1, b0 + 1);
+            const float *a, *bb;
+            float w1, w2, w3;
+            if (dr >= dg) {
+                if (dg >= db) {
+                    a = at(r0 + 1, g0, b0);
+                    bb = at(r0 + 1, g0 + 1, b0);
+                    w1 = dr;
+                    w2 = dg;
+                    w3 = db;
+                } else if (dr >= db) {
+                    a = at(r0 + 1, g0, b0);
+                    bb = at(r0 + 1, g0, b0 + 1);
+                    w1 = dr;
+                    w2 = db;
+                    w3 = dg;
+                } else {
+                    a = at(r0, g0, b0 + 1);
+                    bb = at(r0 + 1, g0, b0 + 1);
+                    w1 = db;
+                    w2 = dr;
+                    w3 = dg;
+                }
+            } else if (dr >= db) {
+                a = at(r0, g0 + 1, b0);
+                bb = at(r0 + 1, g0 + 1, b0);
+                w1 = dg;
+                w2 = dr;
+                w3 = db;
+            } else if (dg >= db) {
+                a = at(r0, g0 + 1, b0);
+                bb = at(r0, g0 + 1, b0 + 1);
+                w1 = dg;
+                w2 = db;
+                w3 = dr;
+            } else {
+                a = at(r0, g0, b0 + 1);
+                bb = at(r0, g0 + 1, b0 + 1);
+                w1 = db;
+                w2 = dg;
+                w3 = dr;
+            }
+            for (int c = 0; c < 3; ++c) {
+                const float v = c000[c] + w1 * (a[c] - c000[c]) + w2 * (bb[c] - a[c]) + w3 * (c111[c] - bb[c]);
+                px[c] = std::uint8_t(std::clamp(int(v * 255.f + 0.5f), 0, 255));
+            }
+        }
+    }
+}
+
+void grade_rgb16_rows(AVFrame *f, const Lut3D &lut, int y0, int y1) {
+    for (int y = y0; y < y1; ++y) {
+        auto *row = reinterpret_cast<std::uint16_t *>(f->data[0] + std::ptrdiff_t(y) * f->linesize[0]);
+        for (int x = 0; x < f->width; ++x) {
+            double rgb[3] = {row[3 * x] / 65535.0, row[3 * x + 1] / 65535.0, row[3 * x + 2] / 65535.0};
+            double o[3];
+            lut.apply_tetra(rgb, o);
+            row[3 * x] = std::uint16_t(std::clamp(int(std::lround(o[0] * 65535.0)), 0, 65535));
+            row[3 * x + 1] = std::uint16_t(std::clamp(int(std::lround(o[1] * 65535.0)), 0, 65535));
+            row[3 * x + 2] = std::uint16_t(std::clamp(int(std::lround(o[2] * 65535.0)), 0, 65535));
+        }
+    }
+}
+
+void parallel_rows(int height, const std::function<void(int, int)> &fn) {
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const int workers = height >= 240 ? int(std::clamp(hw, 1u, 8u)) : 1;
+    if (workers <= 1) {
+        fn(0, height);
+        return;
+    }
+    std::vector<std::thread> pool;
+    pool.reserve(std::size_t(workers));
+    for (int w = 0; w < workers; ++w) {
+        const int y0 = height * w / workers;
+        const int y1 = height * (w + 1) / workers;
+        pool.emplace_back([=, &fn] { fn(y0, y1); });
+    }
+    for (auto &th : pool)
+        th.join();
+}
+
+struct LutSws {
+    SwsContext *to_rgb = nullptr;
+    SwsContext *to_src = nullptr;
+    FramePtr rgb;
+    int w = 0, h = 0;
+    AVPixelFormat src = AV_PIX_FMT_NONE;
+    AVPixelFormat rgb_fmt = AV_PIX_FMT_NONE;
+    ~LutSws() {
+        sws_freeContext(to_rgb);
+        sws_freeContext(to_src);
+    }
+};
+
+thread_local LutSws g_lut_sws;
+
+bool apply_lut_via_rgb(AVFrame *f, const Lut3D &lut, AVPixelFormat rgb_fmt) {
+    LutSws &c = g_lut_sws;
+    if (c.w != f->width || c.h != f->height || c.src != AVPixelFormat(f->format) || c.rgb_fmt != rgb_fmt) {
+        sws_freeContext(c.to_rgb);
+        sws_freeContext(c.to_src);
+        c.to_rgb = c.to_src = nullptr;
+        c.rgb.reset();
+        c.w = f->width;
+        c.h = f->height;
+        c.src = AVPixelFormat(f->format);
+        c.rgb_fmt = rgb_fmt;
+    }
+    c.to_rgb = sws_getCachedContext(c.to_rgb, f->width, f->height, AVPixelFormat(f->format), f->width, f->height, rgb_fmt,
+                                    SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+    c.to_src = sws_getCachedContext(c.to_src, f->width, f->height, rgb_fmt, f->width, f->height, AVPixelFormat(f->format),
+                                    SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+    if (!c.to_rgb || !c.to_src)
+        return false;
+    const int *coeff = sws_getCoefficients(SWS_CS_ITU709);
+    sws_setColorspaceDetails(c.to_rgb, coeff, 0, coeff, 1, 0, 1 << 16, 1 << 16);
+    sws_setColorspaceDetails(c.to_src, coeff, 1, coeff, 0, 0, 1 << 16, 1 << 16);
+    if (!c.rgb || c.rgb->width != f->width || c.rgb->height != f->height || c.rgb->format != rgb_fmt) {
+        c.rgb = make_frame();
+        c.rgb->width = f->width;
+        c.rgb->height = f->height;
+        c.rgb->format = rgb_fmt;
+        if (av_frame_get_buffer(c.rgb.get(), 32) < 0)
+            return false;
+    } else if (av_frame_make_writable(c.rgb.get()) < 0) {
+        return false;
+    }
+    sws_scale(c.to_rgb, f->data, f->linesize, 0, f->height, c.rgb->data, c.rgb->linesize);
+    if (rgb_fmt == AV_PIX_FMT_RGB48LE)
+        parallel_rows(c.rgb->height, [&](int y0, int y1) { grade_rgb16_rows(c.rgb.get(), lut, y0, y1); });
+    else
+        parallel_rows(c.rgb->height, [&](int y0, int y1) { grade_rgb8_rows(c.rgb.get(), lut, y0, y1, 3); });
+    sws_scale(c.to_src, c.rgb->data, c.rgb->linesize, 0, c.rgb->height, f->data, f->linesize);
+    return true;
+}
+
+}  // namespace
+
 bool apply_lut_frame(AVFrame *f, const Lut3D &lut) {
     if (!f || (lut.size < 2 && lut.size1 < 2))
         return false;
     if (av_frame_make_writable(f) < 0)
         return false;
-    auto grade_px = [&](double rgb[3]) {
-        double o[3];
-        lut.apply_tetra(rgb, o);
-        rgb[0] = o[0];
-        rgb[1] = o[1];
-        rgb[2] = o[2];
-    };
     if (f->format == AV_PIX_FMT_RGBA) {
-        for (int y = 0; y < f->height; ++y) {
-            std::uint8_t *row = f->data[0] + std::ptrdiff_t(y) * f->linesize[0];
-            for (int x = 0; x < f->width; ++x) {
-                double rgb[3] = {row[4 * x] / 255.0, row[4 * x + 1] / 255.0, row[4 * x + 2] / 255.0};
-                grade_px(rgb);
-                row[4 * x] = std::uint8_t(std::clamp(int(std::lround(rgb[0] * 255.0)), 0, 255));
-                row[4 * x + 1] = std::uint8_t(std::clamp(int(std::lround(rgb[1] * 255.0)), 0, 255));
-                row[4 * x + 2] = std::uint8_t(std::clamp(int(std::lround(rgb[2] * 255.0)), 0, 255));
-            }
-        }
+        parallel_rows(f->height, [&](int y0, int y1) { grade_rgb8_rows(f, lut, y0, y1, 4); });
         return true;
     }
-    if (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P || f->format == AV_PIX_FMT_NV12) {
-        const int cw = (f->width + 1) / 2, ch = (f->height + 1) / 2;
-        const bool nv12 = f->format == AV_PIX_FMT_NV12;
-        for (int cy = 0; cy < ch; ++cy) {
-            for (int cx = 0; cx < cw; ++cx) {
-                int U, V;
-                if (nv12) {
-                    U = f->data[1][cy * f->linesize[1] + 2 * cx];
-                    V = f->data[1][cy * f->linesize[1] + 2 * cx + 1];
-                } else {
-                    U = f->data[1][cy * f->linesize[1] + cx];
-                    V = f->data[2][cy * f->linesize[2] + cx];
-                }
-                double acc_u = 0, acc_v = 0;
-                int n = 0;
-                for (int dy = 0; dy < 2; ++dy)
-                    for (int dx = 0; dx < 2; ++dx) {
-                        const int x = cx * 2 + dx, y = cy * 2 + dy;
-                        if (x >= f->width || y >= f->height)
-                            continue;
-                        double rgb[3];
-                        yuv709_to_rgb(f->data[0][y * f->linesize[0] + x], U, V, rgb);
-                        grade_px(rgb);
-                        int Yo, Uo, Vo;
-                        rgb_to_yuv709(rgb, Yo, Uo, Vo);
-                        f->data[0][y * f->linesize[0] + x] = std::uint8_t(Yo);
-                        acc_u += Uo;
-                        acc_v += Vo;
-                        ++n;
-                    }
-                if (n) {
-                    const int Uo = int(std::lround(acc_u / n)), Vo = int(std::lround(acc_v / n));
-                    if (nv12) {
-                        f->data[1][cy * f->linesize[1] + 2 * cx] = std::uint8_t(Uo);
-                        f->data[1][cy * f->linesize[1] + 2 * cx + 1] = std::uint8_t(Vo);
-                    } else {
-                        f->data[1][cy * f->linesize[1] + cx] = std::uint8_t(Uo);
-                        f->data[2][cy * f->linesize[2] + cx] = std::uint8_t(Vo);
-                    }
+    if (f->format == AV_PIX_FMT_BGRA) {
+        parallel_rows(f->height, [&](int y0, int y1) {
+            for (int y = y0; y < y1; ++y) {
+                std::uint8_t *row = f->data[0] + std::ptrdiff_t(y) * f->linesize[0];
+                for (int x = 0; x < f->width; ++x) {
+                    double rgb[3] = {row[4 * x + 2] / 255.0, row[4 * x + 1] / 255.0, row[4 * x] / 255.0};
+                    double o[3];
+                    lut.apply_tetra(rgb, o);
+                    row[4 * x + 2] = std::uint8_t(std::clamp(int(std::lround(o[0] * 255.0)), 0, 255));
+                    row[4 * x + 1] = std::uint8_t(std::clamp(int(std::lround(o[1] * 255.0)), 0, 255));
+                    row[4 * x] = std::uint8_t(std::clamp(int(std::lround(o[2] * 255.0)), 0, 255));
                 }
             }
-        }
+        });
         return true;
     }
+    if (f->format == AV_PIX_FMT_RGB24) {
+        parallel_rows(f->height, [&](int y0, int y1) { grade_rgb8_rows(f, lut, y0, y1, 3); });
+        return true;
+    }
+    if (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P || f->format == AV_PIX_FMT_NV12)
+        return apply_lut_via_rgb(f, lut, AV_PIX_FMT_RGB24);
+    if (f->format == AV_PIX_FMT_YUV420P10LE || f->format == AV_PIX_FMT_YUV422P10LE || f->format == AV_PIX_FMT_YUV444P10LE)
+        return apply_lut_via_rgb(f, lut, AV_PIX_FMT_RGB48LE);
     return false;
+}
+
+std::shared_ptr<const Lut3D> clip_look_lut(const Clip &c, const Track *tr) {
+    std::shared_ptr<const Lut3D> lut;
+    if (!c.grade.identity())
+        lut = bake_lut_ram(c.grade);
+    if (tr && !tr->lut.empty())
+        lut = fold_lut(lut.get(), cube_lut_ram(tr->lut).get());
+    return lut;
 }
 
 std::shared_ptr<const Lut3D> preview_composite_lut(const Project &p, Micros t, const std::string &output_lut) {

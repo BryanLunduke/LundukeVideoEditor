@@ -418,6 +418,21 @@ bool keyframe_at(const std::string &path, Micros t) {
     return false;
 }
 
+bool keyframe_exact(const std::string &path, Micros t) {
+    const SourceProbe *p = probe_source(path);
+    if (!p)
+        return false;
+    if (t <= 2000)
+        return true;
+    for (Micros k : p->keys) {
+        if (std::llabs(k - t) <= 2000)
+            return true;
+        if (k > t + 2000)
+            break;
+    }
+    return false;
+}
+
 Micros next_keyframe_after(const SourceProbe *p, Micros t) {
     if (!p)
         return -1;
@@ -1134,6 +1149,409 @@ bool try_smart_copy(const Project &project, const ExportSettings &s, Micros star
     return frames > 0;
 }
 
+struct MixSpan {
+    Micros start = 0, end = 0;
+    bool copy = false;
+    Clip clip;
+    Micros src_in = 0, src_out = 0;
+};
+
+bool time_copyable(const Project &project, const ExportSettings &s, Micros t, int fps_num, int fps_den, Clip &out) {
+    const auto layers = project.layers_at(t);
+    const Clip *media = nullptr;
+    int media_n = 0;
+    for (const Layer &l : layers) {
+        if (!l.clip)
+            continue;
+        if (l.outgoing)
+            return false;
+        if (l.clip->kind == ClipKind::Text || l.clip->kind == ClipKind::Image || l.clip->kind == ClipKind::Adjust)
+            return false;
+        if (l.clip->kind == ClipKind::Media) {
+            ++media_n;
+            media = l.clip;
+        } else {
+            return false;
+        }
+    }
+    if (media_n != 1 || !media)
+        return false;
+    if (!clip_plain(project, *media))
+        return false;
+    if (const Track *tr = project.track_of(media->id); tr && !tr->lut.empty())
+        return false;
+    const SourceProbe *p = probe_source(media->path);
+    if (!source_matches_export(p, project, s, fps_num, fps_den))
+        return false;
+    out = *media;
+    return true;
+}
+
+bool encode_composited_range(CopyMuxer &mux, const Project &project, const ExportSettings &s, Micros from, Micros to,
+                             Micros timeline, int fps_num, int fps_den, const AVCodecParameters *src_par,
+                             std::int64_t &last_dts, std::int64_t &frames) {
+    if (to <= from)
+        return true;
+    const AVCodecID id = src_par ? src_par->codec_id : AV_CODEC_ID_H264;
+    const char *enc_name = id == AV_CODEC_ID_HEVC ? "libx265" : id == AV_CODEC_ID_PRORES ? "prores_ks" : "libx264";
+    const AVCodec *codec = avcodec_find_encoder_by_name(enc_name);
+    if (!codec)
+        throw AvError(std::string("segment smart: no encoder ") + enc_name);
+    AVCodecContext *enc = avcodec_alloc_context3(codec);
+    enc->width = src_par->width;
+    enc->height = src_par->height;
+    enc->pix_fmt = AVPixelFormat(src_par->format);
+    if (enc->pix_fmt == AV_PIX_FMT_NONE)
+        enc->pix_fmt = AV_PIX_FMT_YUV420P;
+    enc->time_base = AVRational{fps_den, fps_num};
+    enc->framerate = AVRational{fps_num, fps_den};
+    enc->gop_size = std::max(1, int(std::lround(2.0 * fps_num / fps_den)));
+    enc->max_b_frames = 0;
+    enc->sample_aspect_ratio = AVRational{1, 1};
+    enc->color_range = AVColorRange(src_par->color_range);
+    enc->colorspace = AVColorSpace(src_par->color_space);
+    enc->color_primaries = AVColorPrimaries(src_par->color_primaries);
+    enc->color_trc = AVColorTransferCharacteristic(src_par->color_trc);
+    enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    enc->thread_count = int(std::max(1u, std::thread::hardware_concurrency()));
+    if (id == AV_CODEC_ID_H264) {
+        av_opt_set(enc->priv_data, "preset", s.speed.c_str(), 0);
+        av_opt_set_int(enc->priv_data, "crf", s.crf, 0);
+        av_opt_set(enc->priv_data, "x264-params", "bframes=0:open-gop=0", 0);
+    } else if (id == AV_CODEC_ID_HEVC) {
+        av_opt_set(enc->priv_data, "preset", s.speed.c_str(), 0);
+        av_opt_set_int(enc->priv_data, "crf", s.crf, 0);
+        av_opt_set(enc->priv_data, "x265-params", "log-level=error:bframes=0:open-gop=0", 0);
+    }
+    if (avcodec_open2(enc, codec, nullptr) < 0) {
+        avcodec_free_context(&enc);
+        throw AvError("segment smart: encoder");
+    }
+    AVCodecParameters *enc_par = avcodec_parameters_alloc();
+    avcodec_parameters_from_context(enc_par, enc);
+
+    CompositorOptions co;
+    co.out_format = enc->pix_fmt;
+    co.keep_window = kSecond / 2;
+    co.frame_cache_mb = 0;
+    export_working_space(project, s, co.depth, co.chroma);
+    co.ram_grade = co.depth <= 8;
+    co.output_lut = !s.lut.empty() ? s.lut : s.lut_from_project ? project.output_lut : std::string();
+    Compositor comp(project, co);
+
+    AVPacket *pkt = av_packet_alloc();
+    const AVRational out_tb = mux.video_time_base();
+    const std::int64_t first = std::llround(double(from) * fps_num / (double(kSecond) * fps_den));
+    const std::int64_t last = std::llround(double(to) * fps_num / (double(kSecond) * fps_den));
+    bool first_pkt = true;
+    auto drain = [&](bool flush) {
+        if (flush)
+            check(avcodec_send_frame(enc, nullptr), "segment smart flush");
+        for (;;) {
+            const int ret = avcodec_receive_packet(enc, pkt);
+            if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+                break;
+            check(ret, "segment smart packet");
+            packet_to_avcc(pkt);
+            if (first_pkt && !prepend_codec_params(pkt, enc_par))
+                throw AvError("segment smart: parameter sets");
+            first_pkt = false;
+            const Micros rel_pts = timeline + av_rescale(pkt->pts, kSecond * fps_den, fps_num);
+            const Micros rel_dts =
+                timeline + av_rescale(pkt->dts == AV_NOPTS_VALUE ? pkt->pts : pkt->dts, kSecond * fps_den, fps_num);
+            pkt->pts = av_rescale_q(rel_pts, AVRational{1, 1000000}, out_tb);
+            pkt->dts = av_rescale_q(rel_dts, AVRational{1, 1000000}, out_tb);
+            pkt->duration = av_rescale_q(1, AVRational{fps_den, fps_num}, out_tb);
+            force_monotonic(pkt, last_dts);
+            mux.video_packet(pkt);
+            av_packet_unref(pkt);
+            ++frames;
+        }
+    };
+    SwsContext *sws = nullptr;
+    for (std::int64_t k = first; k < last; ++k) {
+        const Micros t = from + av_rescale(k - first, kSecond * fps_den, fps_num);
+        FramePtr raw = comp.render(std::min(t, to - 1));
+        if (!raw)
+            throw AvError("segment smart: missing composite");
+        FramePtr f = make_frame();
+        f->width = enc->width;
+        f->height = enc->height;
+        f->format = enc->pix_fmt;
+        check(av_frame_get_buffer(f.get(), 0), "segment smart buffer");
+        if (raw->format == enc->pix_fmt && raw->width == enc->width && raw->height == enc->height) {
+            av_frame_copy(f.get(), raw.get());
+        } else {
+            sws = sws_getCachedContext(sws, raw->width, raw->height, AVPixelFormat(raw->format), enc->width, enc->height,
+                                       enc->pix_fmt, SWS_BILINEAR, nullptr, nullptr, nullptr);
+            if (!sws)
+                throw AvError("segment smart: swscale");
+            sws_scale(sws, raw->data, raw->linesize, 0, raw->height, f->data, f->linesize);
+        }
+        f->pts = k - first;
+        f->pict_type = (k == first) ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+        check(avcodec_send_frame(enc, f.get()), "segment smart frame");
+        drain(false);
+    }
+    drain(true);
+    sws_freeContext(sws);
+    av_packet_free(&pkt);
+    avcodec_parameters_free(&enc_par);
+    avcodec_free_context(&enc);
+    return true;
+}
+
+// Round 6C: copy plain spans and re-encode only the stretches that need the
+// compositor (titles, grades, extra tracks, GOP edges).
+bool try_segment_smart(const Project &project, const ExportSettings &s, Micros start, Micros end, int fps_num,
+                       int fps_den, const std::string &tmp, ExportResult &r) {
+    if (const char *off = std::getenv("LVE_NO_SMART_COPY"); off && *off == '1')
+        return false;
+    if (!s.video)
+        return false;
+    const AVCodecID want = codec_id_for_export(s.video_codec);
+    if (want != AV_CODEC_ID_H264 && want != AV_CODEC_ID_HEVC && want != AV_CODEC_ID_PRORES)
+        return false;
+    if (s.loudnorm || s.loudness_target != 0)
+        return false;
+    if (!s.lut.empty() || (s.lut_from_project && !project.output_lut.empty()))
+        return false;
+    if (project.precision > 8 && want == AV_CODEC_ID_H264)
+        return false;
+    const bool burn = (s.captions == CaptionExport::Burn || s.captions == CaptionExport::Both) && !caption_cues(project).empty();
+    if (burn)
+        return false;
+    const std::string ext = lower_ext(s.path);
+    if (want == AV_CODEC_ID_PRORES) {
+        if (ext != "mov")
+            return false;
+    } else if (ext != "mp4" && ext != "mov" && ext != "m4v") {
+        return false;
+    }
+    if (s.width > 0 && s.width != project.width)
+        return false;
+    if (s.height > 0 && s.height != project.height)
+        return false;
+    if (s.fps_num > 0 && (s.fps_num != project.fps_num || s.fps_den != project.fps_den))
+        return false;
+
+    std::vector<Micros> cuts;
+    cuts.push_back(start);
+    cuts.push_back(end);
+    for (const Track &tr : project.tracks) {
+        if (tr.hidden || !tr.picture())
+            continue;
+        for (const Clip &c : tr.clips) {
+            if (c.end() <= start || c.start >= end)
+                continue;
+            cuts.push_back(std::clamp(c.start, start, end));
+            cuts.push_back(std::clamp(c.end(), start, end));
+            if (c.transition > 0) {
+                cuts.push_back(std::clamp(c.start + c.transition, start, end));
+                const Micros lead = project.transition_lead(c);
+                if (lead > 0)
+                    cuts.push_back(std::clamp(c.start - lead, start, end));
+            }
+        }
+    }
+    std::sort(cuts.begin(), cuts.end());
+    cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+
+    std::vector<MixSpan> spans;
+    for (std::size_t i = 0; i + 1 < cuts.size(); ++i) {
+        if (cuts[i + 1] <= cuts[i])
+            continue;
+        MixSpan sp;
+        sp.start = cuts[i];
+        sp.end = cuts[i + 1];
+        const Micros mid = sp.start + (sp.end - sp.start) / 2;
+        Clip media;
+        sp.copy = time_copyable(project, s, mid, fps_num, fps_den, media);
+        if (sp.copy) {
+            sp.clip = media;
+            sp.src_in = media.source_time(sp.start);
+            sp.src_out = media.source_time(sp.end);
+        }
+        if (!spans.empty() && spans.back().copy == sp.copy && (!sp.copy || spans.back().clip.id == sp.clip.id) &&
+            std::llabs(spans.back().end - sp.start) <= 1) {
+            spans.back().end = sp.end;
+            if (sp.copy)
+                spans.back().src_out = sp.src_out;
+        } else {
+            spans.push_back(sp);
+        }
+    }
+
+    // GOP-align copy spans: incomplete GOPs at the edges become render spans.
+    std::vector<MixSpan> aligned;
+    for (MixSpan sp : spans) {
+        if (!sp.copy) {
+            aligned.push_back(sp);
+            continue;
+        }
+        const SourceProbe *p = probe_source(sp.clip.path);
+        Micros copy_from = sp.src_in;
+        Micros copy_to = sp.src_out;
+        Micros tl = sp.start;
+        if (!keyframe_exact(sp.clip.path, sp.src_in)) {
+            const Micros next = next_keyframe_after(p, sp.src_in);
+            if (next < 0 || next >= sp.src_out) {
+                sp.copy = false;
+                aligned.push_back(sp);
+                continue;
+            }
+            MixSpan head = sp;
+            head.copy = false;
+            head.end = sp.start + (next - sp.src_in);
+            aligned.push_back(head);
+            tl = head.end;
+            copy_from = next;
+        }
+        Micros trail_from = copy_to;
+        if (!keyframe_exact(sp.clip.path, sp.src_out) &&
+            sp.src_out + 2000 < (p->duration > 0 ? p->duration : sp.src_out + 1)) {
+            const Micros last_kf = keyframe_at_or_before(p, sp.src_out - 1);
+            if (last_kf > copy_from + 2000)
+                trail_from = last_kf;
+            else if (last_kf >= copy_from)
+                trail_from = copy_from;
+        }
+        if (trail_from > copy_from + 1000) {
+            MixSpan mid = sp;
+            mid.start = tl;
+            mid.end = tl + (trail_from - copy_from);
+            mid.src_in = copy_from;
+            mid.src_out = trail_from;
+            aligned.push_back(mid);
+            tl = mid.end;
+        }
+        if (trail_from + 1000 < copy_to) {
+            MixSpan tail = sp;
+            tail.copy = false;
+            tail.start = tl;
+            tail.end = sp.end;
+            aligned.push_back(tail);
+        }
+    }
+    spans.swap(aligned);
+    std::vector<MixSpan> merged;
+    for (const MixSpan &sp : spans) {
+        if (!merged.empty() && !merged.back().copy && !sp.copy && std::llabs(merged.back().end - sp.start) <= 1) {
+            merged.back().end = sp.end;
+        } else {
+            merged.push_back(sp);
+        }
+    }
+    spans.swap(merged);
+
+    bool any_copy = false, any_render = false;
+    const SourceProbe *mux_probe = nullptr;
+    for (const MixSpan &sp : spans) {
+        if (sp.copy) {
+            any_copy = true;
+            if (!mux_probe)
+                mux_probe = probe_source(sp.clip.path);
+        } else {
+            any_render = true;
+        }
+    }
+    if (!any_copy) {
+        if (std::getenv("LVE_EXPORT_DEBUG"))
+            std::fprintf(stderr, "segment smart: no copyable span (%zu spans)\n", spans.size());
+        return false;
+    }
+    if (!mux_probe || !mux_probe->video)
+        return false;
+    if (!any_render) {
+        // Fully copyable: the dedicated smart-copy path already ran.
+        return false;
+    }
+
+    AudioCopyPlan audio = plan_audio_copy(project, s, start, end);
+    CopyMuxOptions mo;
+    mo.video = mux_probe->video;
+    mo.video_tb = mux_probe->video_tb;
+    mo.fps = AVRational{fps_num, fps_den};
+    if (s.audio) {
+        if (audio.copy) {
+            mo.audio_copy = audio.par;
+            mo.audio_copy_tb = audio.tb;
+        } else {
+            mo.encode_audio = true;
+            mo.audio_codec = s.audio_codec;
+            mo.audio_bitrate = s.audio_bitrate;
+        }
+    }
+    if (s.captions == CaptionExport::Soft) {
+        auto cues = caption_cues(project);
+        std::vector<Cue> clipped;
+        for (Cue c : cues) {
+            if (c.end <= start || c.start >= end)
+                continue;
+            c.start = std::max(c.start, start) - start;
+            c.end = std::min(c.end, end) - start;
+            if (c.end > c.start)
+                clipped.push_back(c);
+        }
+        if (!clipped.empty()) {
+            mo.subtitle_codec = subtitle_codec_for_path(s.path);
+            mo.subtitles = std::move(clipped);
+        }
+    }
+    if (s.chapters && !project.markers.empty()) {
+        mo.chapters = project.markers;
+        mo.chapter_origin = start;
+        mo.chapter_end = end;
+    }
+
+    std::int64_t frames = 0;
+    try {
+        CopyMuxer mux(tmp, mo);
+        Micros timeline = 0;
+        std::int64_t last_dts = INT64_MIN;
+        bool inject = true;
+        for (const MixSpan &sp : spans) {
+            if (sp.copy) {
+                const SourceProbe *p = probe_source(sp.clip.path);
+                copy_video_range(mux, sp.clip.path, sp.src_in, sp.src_out, sp.src_in, timeline, p->video, inject, last_dts,
+                                 frames);
+                inject = false;
+            } else {
+                encode_composited_range(mux, project, s, sp.start, sp.end, timeline, fps_num, fps_den, mux_probe->video,
+                                        last_dts, frames);
+                inject = true;
+            }
+            timeline += sp.end - sp.start;
+        }
+        if (s.audio) {
+            if (audio.copy) {
+                std::int64_t adts = INT64_MIN;
+                if (!copy_aac_range(mux, audio, start, end, adts))
+                    throw AvError("segment smart: AAC packet boundary");
+            } else if (mux.encoding_audio()) {
+                encode_mixed_audio(mux, project, start, end);
+            }
+        }
+        mux.finish();
+    } catch (const std::exception &e) {
+        if (std::getenv("LVE_EXPORT_DEBUG"))
+            std::fprintf(stderr, "segment smart: %s\n", e.what());
+        g_unlink(tmp.c_str());
+        return false;
+    }
+    r.frames = long(frames);
+    r.smart_copy = true;
+    r.partial_smart = true;
+    r.audio_copy = audio.copy;
+    r.video_codec = want == AV_CODEC_ID_HEVC ? "segment-hevc" : want == AV_CODEC_ID_PRORES ? "segment-prores" : "segment-h264";
+    r.width = project.width;
+    r.height = project.height;
+    r.seconds_of_video = double(end - start) / kSecond;
+    if (s.progress)
+        s.progress(1);
+    return frames > 0;
+}
+
 }  // namespace
 
 bool cached_keyframe_at(const std::string &path, Micros t) { return keyframe_at(path, t); }
@@ -1204,7 +1622,8 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
         if (end - start <= 0)
             throw AvError("the timeline is empty");
 
-        if (try_smart_copy(project, s, start, end, fps_num, fps_den, tmp, r)) {
+        if (try_smart_copy(project, s, start, end, fps_num, fps_den, tmp, r) ||
+            try_segment_smart(project, s, start, end, fps_num, fps_den, tmp, r)) {
             if (g_rename(tmp.c_str(), s.path.c_str()) != 0)
                 throw AvError("cannot write " + s.path);
             r.ok = true;
@@ -1226,6 +1645,7 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
             if (co.out_format == AV_PIX_FMT_NONE)
                 throw AvError("unknown pixel format " + s.pix_fmt);
             export_working_space(picture, s, co.depth, co.chroma);
+            co.ram_grade = co.depth <= 8 && !(std::getenv("LVE_LUT3D_EXPORT") && std::getenv("LVE_LUT3D_EXPORT")[0] == '1');
             co.output_lut = !s.lut.empty() ? s.lut : s.lut_from_project ? picture.output_lut : std::string();
             co.keep_window = kSecond / 2;  // export only goes forward
             co.frame_cache_mb = 0;
@@ -1371,18 +1791,19 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
                     const ConformPlan plan = conform_plan(c, order, fps, project.fps());
                     if (plan.cache.empty() || g_file_test(plan.cache.c_str(), G_FILE_TEST_EXISTS))
                         continue;
-                    std::string err;
-                    const bool ok = render_conform_cache(c.path, plan, [&](double) {
-                        if (s.progress && !s.progress(0))
+                    flow_request(c, project.fps());
+                    const bool ok = flow_ensure(c, project.fps(), [&](double f) {
+                        if (s.progress && !s.progress(std::clamp(f, 0.0, 0.20)))
                             stop = true;
-                    }, &stop, &err);
+                        return !stop;
+                    }, &stop);
                     if (stop) {
                         r.cancelled = true;
                         throw AvError("cancelled");
                     }
                     if (!ok)
-                        std::fprintf(stderr, "lunduke-video-editor: optical flow for %s: %s (blending instead)\n",
-                                     c.path.c_str(), err.c_str());
+                        std::fprintf(stderr, "lunduke-video-editor: optical flow for %s: blending instead\n",
+                                     c.path.c_str());
                 }
             }
         }

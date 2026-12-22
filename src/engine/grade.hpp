@@ -54,8 +54,10 @@ std::shared_ptr<const Lut3D> bake_lut_ram(const Grade &g, std::string *error = n
 std::shared_ptr<const Lut3D> cube_lut_ram(const std::string &path, std::string *error = nullptr);
 // Apply `first`, then `second`. Either may be null (identity).
 std::shared_ptr<const Lut3D> fold_lut(const Lut3D *first, const Lut3D *second);
-// In-place tetrahedral grade of an RGBA, YUV420P or NV12 frame (full-range RGB).
+// In-place tetrahedral grade of an RGBA, RGB, YUV420P, NV12 or 10-bit YUV frame.
 bool apply_lut_frame(AVFrame *f, const Lut3D &lut);
+// Combined clip grade + track LUT. Null when the clip has no look.
+std::shared_ptr<const Lut3D> clip_look_lut(const Clip &c, const Track *tr);
 // Combined look for a live preview composite: clip grade, track LUT,
 // adjustment layers, then the output LUT. Null when two visible picture
 // clips carry different grades (those stay on the CPU/export path).

@@ -61,6 +61,13 @@ Editor::Editor() {
         }
         analyzed_.emit();
     });
+    flow_set_notify([this](const std::string &path) {
+        {
+            std::lock_guard<std::mutex> lock(analyzed_mutex_);
+            analyzed_pending_[path] |= AnalyzeConform;
+        }
+        analyzed_.emit();
+    });
     analyzed_.connect(sigc::mem_fun(*this, &Editor::on_analyzed));
     imported_.connect(sigc::mem_fun(*this, &Editor::on_imported));
     autosaved_.connect(sigc::mem_fun(*this, &Editor::on_autosaved));
@@ -71,7 +78,9 @@ Editor::Editor() {
 Editor::~Editor() {
     analyzer.set_notify(nullptr);
     stabilize_set_notify(nullptr);
+    flow_set_notify(nullptr);
     stabilize_cancel_all();
+    flow_cancel_all();
     media_flush_.disconnect();
     import_flush_.disconnect();
     placeholder_flush_.disconnect();
@@ -142,6 +151,7 @@ void Editor::notify_changed() {
     {
         std::lock_guard<std::mutex> lock(mutex);
         stabilize_sync_project(project);
+        flow_sync_project(project);
     }
     signal_changed.emit();
     signal_file.emit();
@@ -419,6 +429,7 @@ std::string Editor::display_name() const {
 
 void Editor::reset() {
     stabilize_cancel_all();
+    flow_cancel_all();
     remove_autosave();
     {
         std::lock_guard<std::mutex> lock(mutex);
@@ -448,6 +459,7 @@ bool Editor::load(const std::string &path, std::string *error, std::vector<std::
     if (!load_project(path, p, error, missing))
         return false;
     stabilize_cancel_all();
+    flow_cancel_all();
     remove_autosave();
     {
         std::lock_guard<std::mutex> lock(mutex);
