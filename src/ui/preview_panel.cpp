@@ -535,7 +535,7 @@ void PreviewPanel::on_frame() {
     area_.set_overlay(overlay_mode_, zebra_ire_, phase);
     area_.set_lut(area_.shaders_ok() && !f.mixed_grade ? f.lut : nullptr);
     if (f.mixed_grade && area_.shaders_ok() && f.layer_a && f.layer_b) {
-        area_.show_mixed(std::move(f.layer_a), std::move(f.layer_b), f.lut, f.lut_b, f.mix);
+        area_.show_mixed(std::move(f.layer_a), std::move(f.layer_b), f.lut, f.lut_b, f.mix, f.lut_post);
     } else if (!area_.shaders_ok() || (f.frame && f.frame->format != AV_PIX_FMT_RGBA && !area_.shaders_ok())) {
         grade_copy(f.frame);
         if (f.frame && f.frame->format != AV_PIX_FMT_RGBA) {

@@ -1,3 +1,19 @@
+lunduke-video-editor (0.6.0~fix-3) UNRELEASED; urgency=medium
+
+  * Round 3 audit fixes:
+    - Mixed-grade GPU preview places and composites layers with the same
+      geometry as the CPU compositor, including wipe, slide, overlays and
+      adjustment layers.
+    - Reloading a project with pending media updates the bin in place
+      without dirtying the project or creating an undo step.
+    - The 800×600 layout keeps Export, the inspector and timeline tracks
+      reachable.
+    - Relink, media_used, save/load, nested clip length, ProRes segment
+      profile, shuttle audio, optical-flow readiness, smart-copy progress,
+      stored-sequence volume fold and MP4 chapter times.
+
+ -- LCOS <lcos@lunduke.com>  Tue, 22 Dec 2026 19:00:00 +0000
+
 lunduke-video-editor (0.6.0~perf-6c) UNRELEASED; urgency=medium
 
   * Performance round 6C (dev/test build):

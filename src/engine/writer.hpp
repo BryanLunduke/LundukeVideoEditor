@@ -162,6 +162,6 @@ private:
 // Prepend H.264 / HEVC parameter sets from extradata onto an AVCC packet.
 bool prepend_codec_params(AVPacket *pkt, const AVCodecParameters *par);
 // Convert an Annex-B packet to length-prefixed NALs (no-op if already AVCC).
-bool packet_to_avcc(AVPacket *pkt);
+bool packet_to_avcc(AVPacket *pkt, AVCodecID id = AV_CODEC_ID_NONE);
 
 }  // namespace lve

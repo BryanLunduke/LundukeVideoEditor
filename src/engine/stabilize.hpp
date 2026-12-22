@@ -58,8 +58,8 @@ bool flow_wait_idle(int timeout_ms);
 enum class HeavyCache { None, Missing, Running, Ready };
 // Timeline render bar: stabilize .trf and optical-flow conform cache.
 // After the first lookup of a key, later paints do not touch the disk.
-HeavyCache clip_heavy_cache(const Clip &c);
-double clip_heavy_progress(const Clip &c);
+HeavyCache clip_heavy_cache(const Clip &c, double project_fps = 0);
+double clip_heavy_progress(const Clip &c, double project_fps = 0);
 void note_conform_ready(const std::string &file, bool ready);
 
 // Tests.

@@ -140,7 +140,44 @@ Micros Clip::next_key_time(Micros now) const {
     return best;
 }
 
-void Project::touch() { revision_ = ++g_revision; }
+void Project::sync_nested_lengths() {
+    auto sync_tracks = [&](std::vector<Track> &trs) {
+        for (Track &t : trs) {
+            for (Clip &c : t.clips) {
+                const int n = sequence_of(c.path);
+                if (!n)
+                    continue;
+                const Micros d = sequence_duration(n);
+                if (d <= 0)
+                    continue;
+                // Untrimmed nest: in at the start, and out still matches the
+                // length we last followed. Legacy nests used source_length 0;
+                // those follow only while out still equals the inner duration.
+                const bool follow = c.in == 0 && ((c.source_length == 0 && c.out == d) ||
+                                                 (c.source_length > 0 && c.out == c.source_length));
+                if (follow) {
+                    c.out = d;
+                    c.source_length = d;
+                } else if (c.source_length == 0) {
+                    // Remember the inner length so a later growth is not
+                    // mistaken for an untrimmed nest.
+                    c.source_length = d;
+                }
+            }
+        }
+    };
+    // Nested sequences can nest further; a few passes settle the lengths.
+    for (int pass = 0; pass < 8; ++pass) {
+        sync_tracks(tracks);
+        for (Sequence &s : sequences)
+            sync_tracks(s.tracks);
+    }
+}
+
+void Project::touch() {
+    sync_nested_lengths();
+    revision_ = ++g_revision;
+}
 
 void Project::copy_meta_from(const Project &src) {
     if (this == &src)
@@ -1046,7 +1083,8 @@ bool Project::trim_valid(const std::set<int> &track_ids) const {
                 return false;
             if (c.hold == 0 && c.in >= c.out)
                 return false;
-            if (c.kind == ClipKind::Media && (c.in < 0 || (c.source_length > 0 && c.out > c.source_length)))
+            if (c.kind == ClipKind::Media && !is_sequence_path(c.path) &&
+                (c.in < 0 || (c.source_length > 0 && c.out > c.source_length)))
                 return false;
             if (i + 1 < t->clips.size() && c.end() > t->clips[i + 1].start + 1)
                 return false;
@@ -1356,23 +1394,36 @@ void Project::add_media(const MediaItem &item) {
 }
 
 bool Project::media_used(const std::string &path) const {
-    for (const auto &t : tracks)
-        for (const auto &c : t.clips)
-            if (c.path == path)
-                return true;
+    auto used_in = [&](const std::vector<Track> &trs) {
+        for (const auto &t : trs)
+            for (const auto &c : t.clips)
+                if (c.path == path)
+                    return true;
+        return false;
+    };
+    if (used_in(tracks))
+        return true;
+    for (const auto &sq : sequences)
+        if (used_in(sq.tracks))
+            return true;
     return false;
 }
 
 int Project::relink(const std::string &from, const MediaItem &item) {
     int n = 0;
-    for (auto &t : tracks)
-        for (auto &c : t.clips)
-            if (c.path == from) {
-                c.path = item.path;
-                if (c.kind == ClipKind::Media && item.duration > 0)
-                    c.source_length = std::max(item.duration, c.out);
-                ++n;
-            }
+    auto relink_tracks = [&](std::vector<Track> &trs) {
+        for (auto &t : trs)
+            for (auto &c : t.clips)
+                if (c.path == from) {
+                    c.path = item.path;
+                    if (c.kind == ClipKind::Media && item.duration > 0)
+                        c.source_length = std::max(item.duration, c.out);
+                    ++n;
+                }
+    };
+    relink_tracks(tracks);
+    for (auto &sq : sequences)
+        relink_tracks(sq.tracks);
     bool had = false;
     for (auto it = media.begin(); it != media.end();) {
         if (it->path == from || it->path == item.path) {
@@ -2315,7 +2366,9 @@ int Project::nest_sequence(int id, int vtrack, int atrack, Micros at) {
     c.name = sequence_title(id);
     c.in = 0;
     c.out = len;
-    c.source_length = 0;  // follows the sequence; past its end is black and silent
+    // source_length starts at the inner duration so an untrimmed nest can
+    // keep following later edits; a user trim makes out != source_length.
+    c.source_length = len;
     return three_point(c, vtrack, atrack, at, false);
 }
 
@@ -2377,6 +2430,7 @@ int Project::nest_clips(const std::vector<int> &sel, const std::string &name) {
     c.name = s.name;
     c.in = 0;
     c.out = to - from;
+    c.source_length = to - from;
     c.start = from;
     int vid = 0, aid = 0;
     if (vt && !(vid = t.add_clip(vt, c)))

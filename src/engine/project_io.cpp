@@ -131,24 +131,29 @@ std::string relative_path(const std::string &path, const std::string &base_dir) 
 
 int fold_volume_effects(Project &p) {
     int n = 0;
-    for (auto &t : p.tracks)
-        for (auto &c : t.clips) {
-            auto it = std::find_if(c.effects.begin(), c.effects.end(), [](const Effect &e) { return e.type == "volume"; });
-            if (it == c.effects.end())
-                continue;
-            if (it->enabled) {
-                const auto g = it->params.find("gain");
-                const double db = g != it->params.end() && std::isfinite(g->second) ? g->second : 0.0;
-                const double f = std::pow(10.0, std::clamp(db, -60.0, 24.0) / 20.0);
-                c.volume = std::clamp(c.volume * f, 0.0, Project::kMaxClipVolume);
-                for (auto &kv : c.keys)
-                    if (kv.first == "volume")
-                        for (Key &k : kv.second)
-                            k.v = std::clamp(k.v * f, 0.0, Project::kMaxClipVolume);
+    auto fold_tracks = [&](std::vector<Track> &tracks) {
+        for (auto &t : tracks)
+            for (auto &c : t.clips) {
+                auto it = std::find_if(c.effects.begin(), c.effects.end(), [](const Effect &e) { return e.type == "volume"; });
+                if (it == c.effects.end())
+                    continue;
+                if (it->enabled) {
+                    const auto g = it->params.find("gain");
+                    const double db = g != it->params.end() && std::isfinite(g->second) ? g->second : 0.0;
+                    const double f = std::pow(10.0, std::clamp(db, -60.0, 24.0) / 20.0);
+                    c.volume = std::clamp(c.volume * f, 0.0, Project::kMaxClipVolume);
+                    for (auto &kv : c.keys)
+                        if (kv.first == "volume")
+                            for (Key &k : kv.second)
+                                k.v = std::clamp(k.v * f, 0.0, Project::kMaxClipVolume);
+                }
+                c.effects.erase(it);
+                ++n;
             }
-            c.effects.erase(it);
-            ++n;
-        }
+    };
+    fold_tracks(p.tracks);
+    for (Sequence &s : p.sequences)
+        fold_tracks(s.tracks);
     return n;
 }
 
@@ -767,6 +772,14 @@ bool project_from_xml(const std::string &xml, const std::string &base_dir, Proje
 }
 
 bool save_project(const Project &project, const std::string &path, std::string *error) {
+    // Refuse to write a project that load_project would reject (overlaps in
+    // a stored sequence, nested cycles, …). Autosave uses this path too, so
+    // a damaged in-memory state cannot replace a loadable file.
+    if (const std::string problem = project.validate(); !problem.empty()) {
+        if (error)
+            *error = "cannot save: " + problem;
+        return false;
+    }
     const std::string xml = project_to_xml(project, dir_of(path));
     GError *err = nullptr;
     // g_file_set_contents writes a temporary file and renames it over the

@@ -573,8 +573,9 @@ public:
     bool remove_media(const std::string &path);  // only when unused
     bool media_used(const std::string &path) const;
     // Point every clip and bin item that uses `from` at `item.path` (a
-    // moved or renamed file). The bin entry takes the new file's details;
-    // clips keep their trims. Returns how many clips changed.
+    // moved or renamed file). Walks the open sequence and every stored
+    // sequence. The bin entry takes the new file's details; clips keep
+    // their trims. Returns how many clips changed.
     int relink(const std::string &from, const MediaItem &item);
     // Media paths (bin and clips) that are not on this computer.
     std::vector<std::string> missing_media() const;
@@ -634,6 +635,8 @@ public:
     void set_next_id(int id) { next_id_ = std::max(next_id_, id); }
     // Check the invariants (sorted, no overlaps, valid links). Empty = good.
     std::string validate() const;
+    // Nested clips that were never trimmed follow the inner sequence length.
+    void sync_nested_lengths();
 
 private:
     bool fits(const Track &track, const Clip &clip, int ignore_id, int ignore_id2) const;

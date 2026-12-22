@@ -1438,14 +1438,14 @@ void TimelineView::draw_render_bar(const Cairo::RefPtr<Cairo::Context> &cr, int 
         if (!tr.picture() || tr.hidden)
             continue;
         for (const auto &c : tr.clips) {
-            HeavyCache st = clip_heavy_cache(c);
+            HeavyCache st = clip_heavy_cache(c, editor_.project.fps());
             if (st == HeavyCache::None)
                 continue;
             if (st == HeavyCache::Missing) {
                 stabilize_request(c);
                 flow_request(c, editor_.project.fps());
             }
-            st = clip_heavy_cache(c);
+            st = clip_heavy_cache(c, editor_.project.fps());
             render_bar_[c.id] = int(st);
             const double x0 = x_of(c.start), x1 = x_of(c.end());
             if (x1 < 0 || x0 > w)

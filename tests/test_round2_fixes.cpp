@@ -179,7 +179,15 @@ int main() {
         CHECK(!p.validate().empty());
         const std::string lve = dir + "/cycle.lve";
         std::string err;
-        CHECK(save_project(p, lve, &err));
+        CHECK(!save_project(p, lve, &err));
+        CHECK(err.find("cycle") != std::string::npos || err.find("cannot save") != std::string::npos);
+        // A hand-written file with a cycle still fails load.
+        CHECK(save_project(p, lve, &err) == false);
+        {
+            // Write the XML without going through save_project's validate.
+            const std::string xml = project_to_xml(p, dir);
+            CHECK(g_file_set_contents(lve.c_str(), xml.data(), gssize(xml.size()), nullptr));
+        }
         Project loaded;
         CHECK(!load_project(lve, loaded, &err));
         CHECK(err.find("cycle") != std::string::npos || err.find("damaged") != std::string::npos);
@@ -235,7 +243,10 @@ int main() {
         CHECK(!p.validate().empty());
         const std::string lve = dir + "/overlap-nested.lve";
         std::string err;
-        CHECK(save_project(p, lve, &err));
+        CHECK(!save_project(p, lve, &err));
+        CHECK(err.find("overlap") != std::string::npos || err.find("cannot save") != std::string::npos);
+        const std::string xml = project_to_xml(p, dir);
+        CHECK(g_file_set_contents(lve.c_str(), xml.data(), gssize(xml.size()), nullptr));
         Project loaded;
         CHECK(!load_project(lve, loaded, &err));
         CHECK(err.find("overlap") != std::string::npos || err.find("damaged") != std::string::npos);

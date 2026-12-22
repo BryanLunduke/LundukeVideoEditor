@@ -473,10 +473,12 @@ bool Editor::load(const std::string &path, std::string *error, std::vector<std::
     saved_revision_ = project.revision();
     autosaved_revision_ = saved_revision_;
     autosave_time_.clear();
+    load_pending_.clear();
     for (const auto &m : project.media) {
-        if (m.pending)
+        if (m.pending) {
+            load_pending_.insert(m.path);
             import_async(m.path);
-        else if (g_file_test(m.path.c_str(), G_FILE_TEST_EXISTS))
+        } else if (g_file_test(m.path.c_str(), G_FILE_TEST_EXISTS))
             analyzer.add_async_cache(m);
     }
     if (remember)
@@ -736,6 +738,51 @@ void Editor::apply_imported(std::vector<ImportDone> done) {
     if (ok_items.empty())
         return;
     last_import_batch_ = int(ok_items.size());
+    bool load_refresh = !load_pending_.empty();
+    for (const auto &r : ok_items)
+        load_refresh &= load_pending_.count(r.path) > 0;
+    if (load_refresh) {
+        // Completing a probe for media that was already in the opened file
+        // updates the stub in place: no undo step, and a clean project stays
+        // clean.
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            const bool was_clean = !dirty();
+            for (auto &r : ok_items) {
+                MediaItem item = r.item;
+                item.pending = false;
+                for (auto &m : project.media) {
+                    if (m.path == r.path || m.path == item.path) {
+                        const int folder = m.folder, label = m.label;
+                        const bool favorite = m.favorite;
+                        const Micros added = m.added;
+                        m = item;
+                        m.folder = folder;
+                        m.label = label;
+                        m.favorite = favorite;
+                        m.added = added;
+                        break;
+                    }
+                }
+                load_pending_.erase(r.path);
+            }
+            project.touch();
+            if (was_clean) {
+                saved_revision_ = project.revision();
+                autosaved_revision_ = saved_revision_;
+            }
+        }
+        notify_changed();
+        for (auto &s : succeeded) {
+            MediaItem item = s.first.item;
+            item.pending = false;
+            analyzer.add(item);
+            for (auto &cb : s.second)
+                if (cb)
+                    cb(true, {});
+        }
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(mutex);
         for (const auto &r : ok_items)

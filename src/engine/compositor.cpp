@@ -1590,8 +1590,11 @@ std::vector<Layer> Compositor::with_views(std::vector<Layer> layers) {
 bool Compositor::gpu_grade_frame(const std::vector<Layer> &layers, Micros t) {
     preview_lut_.reset();
     preview_lut_b_.reset();
+    preview_lut_post_.reset();
     preview_layer_a_.reset();
     preview_layer_b_.reset();
+    preview_layers_.clear();
+    preview_layer_luts_.clear();
     preview_mix_ = 0;
     mixed_gpu_ = false;
     skip_grade_ = opt_.ram_grade && opt_.depth <= 8 && opt_.effects;
@@ -1632,20 +1635,26 @@ bool Compositor::gpu_grade_frame(const std::vector<Layer> &layers, Micros t) {
     }
     if (clip_a && clip_b) {
         // Per-layer GPU looks: keep grades off the graph (no CPU lut3d).
+        // Output LUT and adjustment layers apply after the composite.
         auto bake = [&](const Clip *c, const Track *tr) -> std::shared_ptr<const Lut3D> {
-            std::shared_ptr<const Lut3D> lut;
-            if (c && !c->grade.identity())
-                lut = bake_lut_ram(c->grade);
-            if (tr && !tr->lut.empty())
-                lut = fold_lut(lut.get(), cube_lut_ram(tr->lut).get());
-            if (!opt_.output_lut.empty())
-                lut = fold_lut(lut.get(), cube_lut_ram(opt_.output_lut).get());
-            return lut;
+            if (!c)
+                return {};
+            return clip_look_lut(*c, tr);
         };
         preview_lut_ = bake(clip_a, tr_a);
         preview_lut_b_ = bake(clip_b, tr_b);
+        for (const auto &l : layers) {
+            if (l.clip && l.clip->kind == ClipKind::Adjust && !l.clip->grade.identity())
+                preview_lut_post_ = fold_lut(preview_lut_post_.get(), bake_lut_ram(l.clip->grade).get());
+        }
+        if (!opt_.output_lut.empty())
+            preview_lut_post_ = fold_lut(preview_lut_post_.get(), cube_lut_ram(opt_.output_lut).get());
         skip_grade_ = true;
-        mixed_gpu_ = true;
+        int media_n = 0;
+        for (const auto &l : layers)
+            if (l.clip && (l.clip->kind == ClipKind::Media || l.clip->kind == ClipKind::Image))
+                ++media_n;
+        mixed_gpu_ = media_n == 2;
         preview_mix_ = 0.5;
         if (clip_b->transition > 0) {
             const double p = project_.transition_progress(*clip_b, t);
@@ -1668,11 +1677,15 @@ FramePtr Compositor::place_layer_rgba(const Layer &layer, Micros t) {
         return {};
     const Clip &c = *layer.clip;
     const AVFrame *f = nullptr;
+    AVRational sar{1, 1};
     try {
-        if (c.kind == ClipKind::Media)
-            f = source(c).frame_at(c.source_time(t));
-        else if (c.kind == ClipKind::Image)
+        if (c.kind == ClipKind::Media) {
+            FrameSource &src = source(c);
+            f = src.frame_at(c.source_time(t));
+            sar = src.sar();
+        } else if (c.kind == ClipKind::Image) {
             f = still(c);
+        }
     } catch (const std::exception &) {
         return {};
     }
@@ -1697,8 +1710,26 @@ FramePtr Compositor::place_layer_rgba(const Layer &layer, Micros t) {
     if (!fast_sws_)
         return {};
     sws_scale(fast_sws_, f->data, f->linesize, 0, f->height, rgba->data, rgba->linesize);
-    const int dw = std::min(cw_, rgba->width), dh = std::min(ch_, rgba->height);
-    const int dx = std::max(0, (cw_ - dw) / 2), dy = std::max(0, (ch_ - dh) / 2);
+
+    Placement pl = place_picture(project_, c, rgba->width, rgba->height, sar, opt_.scale, c.kind == ClipKind::Media);
+    if (c.kind == ClipKind::Image && !c.fit) {
+        pl.w = std::max(2, int(std::lround(rgba->width * c.xf.scale * opt_.scale)));
+        pl.h = std::max(2, int(std::lround(rgba->height * c.xf.scale * opt_.scale)));
+        pl.x = int(std::lround(c.xf.x * opt_.scale));
+        pl.y = int(std::lround(c.xf.y * opt_.scale));
+    }
+    const double zoom = layer.outgoing ? 1.0 : zoom_of(c);
+    if (zoom != 1.0) {
+        const int w = std::max(2, even(pl.w * zoom)), h = std::max(2, even(pl.h * zoom));
+        pl.x -= (w - pl.w) / 2;
+        pl.y -= (h - pl.h) / 2;
+        pl.w = w;
+        pl.h = h;
+    }
+    const LayerState st = project_.layer_state(layer, t);
+    pl.x += int(std::lround(st.dx * opt_.scale));
+    pl.y += int(std::lround(st.dy * opt_.scale));
+    const int dw = std::max(2, pl.w), dh = std::max(2, pl.h);
     FramePtr scaled = make_frame();
     scaled->width = dw;
     scaled->height = dh;
@@ -1711,62 +1742,109 @@ FramePtr Compositor::place_layer_rgba(const Layer &layer, Micros t) {
         sws_scale(sc, rgba->data, rgba->linesize, 0, rgba->height, scaled->data, scaled->linesize);
         sws_freeContext(sc);
     }
-    for (int y = 0; y < dh; ++y)
-        std::memcpy(out->data[0] + std::ptrdiff_t(y + dy) * out->linesize[0] + dx * 4,
-                    scaled->data[0] + std::ptrdiff_t(y) * scaled->linesize[0], std::size_t(dw) * 4);
-    (void)t;
+    const int alpha = std::clamp(int(std::lround(st.alpha * 255.0)), 0, 255);
+    std::vector<std::uint8_t> wipe;
+    wipe_row(wipe, dw, alpha, st.wipe);
+    for (int y = 0; y < dh; ++y) {
+        const int dy = pl.y + y;
+        if (dy < 0 || dy >= ch_)
+            continue;
+        const std::uint8_t *src = scaled->data[0] + std::ptrdiff_t(y) * scaled->linesize[0];
+        std::uint8_t *dst = out->data[0] + std::ptrdiff_t(dy) * out->linesize[0];
+        for (int x = 0; x < dw; ++x) {
+            const int dx = pl.x + x;
+            if (dx < 0 || dx >= cw_)
+                continue;
+            dst[4 * dx + 0] = src[4 * x + 0];
+            dst[4 * dx + 1] = src[4 * x + 1];
+            dst[4 * dx + 2] = src[4 * x + 2];
+            const int sa = (int(src[4 * x + 3]) * wipe[std::size_t(x)] + 127) / 255;
+            dst[4 * dx + 3] = std::uint8_t(sa);
+        }
+    }
     return out;
 }
 
 void Compositor::capture_mixed_layers(const std::vector<Layer> &layers, Micros t, const FramePtr &composite) {
     preview_layer_a_.reset();
     preview_layer_b_.reset();
-    if (!mixed_gpu_)
+    preview_layers_.clear();
+    preview_layer_luts_.clear();
+    if (!opt_.gpu_grade || !preview_lut_b_)
         return;
-    int n = 0;
     for (const auto &l : layers) {
         if (!l.clip || (l.clip->kind != ClipKind::Media && l.clip->kind != ClipKind::Image))
             continue;
         FramePtr pic = place_layer_rgba(l, t);
-        if (n == 0)
-            preview_layer_a_ = std::move(pic);
-        else if (n == 1)
-            preview_layer_b_ = std::move(pic);
-        ++n;
-        if (n >= 2)
-            break;
+        preview_layers_.push_back(std::move(pic));
+        preview_layer_luts_.push_back(clip_look_lut(*l.clip, l.track));
     }
+    if (!preview_layers_.empty() && preview_layers_.front())
+        preview_layer_a_ = ref_frame(preview_layers_.front().get());
+    if (preview_layers_.size() >= 2 && preview_layers_[1])
+        preview_layer_b_ = ref_frame(preview_layers_[1].get());
+    mixed_gpu_ = preview_layers_.size() == 2 && preview_layer_a_ && preview_layer_b_;
     (void)composite;
 }
 
-FramePtr mix_graded_layers(const FramePtr &la, const FramePtr &lb, const Lut3D *a_lut, const Lut3D *b_lut, double mix) {
-    if (!la || !lb)
-        return {};
-    FramePtr a = ref_frame(la.get());
-    FramePtr b = ref_frame(lb.get());
-    if (a_lut)
-        apply_lut_frame(a.get(), *a_lut);
-    if (b_lut)
-        apply_lut_frame(b.get(), *b_lut);
-    FramePtr out = make_frame();
-    out->width = a->width;
-    out->height = a->height;
-    out->format = AV_PIX_FMT_RGBA;
-    if (av_frame_get_buffer(out.get(), 32) < 0)
-        return {};
-    const double m = std::clamp(mix, 0.0, 1.0);
-    for (int y = 0; y < out->height; ++y) {
-        std::uint8_t *d = out->data[0] + std::ptrdiff_t(y) * out->linesize[0];
-        const std::uint8_t *pa = a->data[0] + std::ptrdiff_t(y) * a->linesize[0];
-        const std::uint8_t *pb = b->data[0] + std::ptrdiff_t(y) * b->linesize[0];
-        for (int x = 0; x < out->width; ++x) {
+static void over_rgba(AVFrame *dst, const AVFrame *src) {
+    if (!dst || !src || dst->width != src->width || dst->height != src->height)
+        return;
+    for (int y = 0; y < dst->height; ++y) {
+        std::uint8_t *d = dst->data[0] + std::ptrdiff_t(y) * dst->linesize[0];
+        const std::uint8_t *s = src->data[0] + std::ptrdiff_t(y) * src->linesize[0];
+        for (int x = 0; x < dst->width; ++x) {
+            const int sa = s[4 * x + 3];
+            if (sa <= 0)
+                continue;
+            if (sa >= 255) {
+                d[4 * x + 0] = s[4 * x + 0];
+                d[4 * x + 1] = s[4 * x + 1];
+                d[4 * x + 2] = s[4 * x + 2];
+                d[4 * x + 3] = 255;
+                continue;
+            }
+            const int ia = 255 - sa;
             for (int c = 0; c < 3; ++c)
-                d[4 * x + c] = std::uint8_t(std::lround(pa[4 * x + c] * (1.0 - m) + pb[4 * x + c] * m));
+                d[4 * x + c] = std::uint8_t((s[4 * x + c] * sa + d[4 * x + c] * ia + 127) / 255);
             d[4 * x + 3] = 255;
         }
     }
+}
+
+FramePtr composite_graded_layers(const std::vector<FramePtr> &layers,
+                                 const std::vector<std::shared_ptr<const Lut3D>> &luts, int w, int h,
+                                 const Lut3D *post) {
+    if (layers.empty() || w <= 0 || h <= 0)
+        return {};
+    FramePtr out = make_frame();
+    out->width = w;
+    out->height = h;
+    out->format = AV_PIX_FMT_RGBA;
+    if (av_frame_get_buffer(out.get(), 32) < 0)
+        return {};
+    for (int y = 0; y < h; ++y) {
+        std::uint8_t *d = out->data[0] + std::ptrdiff_t(y) * out->linesize[0];
+        for (int x = 0; x < w; ++x) {
+            d[4 * x + 0] = d[4 * x + 1] = d[4 * x + 2] = 0;
+            d[4 * x + 3] = 255;
+        }
+    }
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        if (!layers[i])
+            continue;
+        FramePtr pic = ref_frame(layers[i].get());
+        if (av_frame_make_writable(pic.get()) < 0)
+            continue;
+        if (i < luts.size() && luts[i])
+            apply_lut_frame(pic.get(), *luts[i]);
+        over_rgba(out.get(), pic.get());
+    }
+    if (post)
+        apply_lut_frame(out.get(), *post);
     return out;
 }
+
 
 static FramePtr grade_layer_frame(FramePtr f, const Lut3D *lut) {
     if (!f || !lut)
@@ -2032,9 +2110,9 @@ FramePtr Compositor::render(Micros t) {
     times_.graph_ms = ms_since(t0);
     out->pts = t;
     capture_mixed_layers(layers, t, out);
-    if (mixed_gpu_) {
-        if (FramePtr mixed = mix_graded_layers(preview_layer_a_, preview_layer_b_, preview_lut_.get(),
-                                               preview_lut_b_.get(), preview_mix_)) {
+    if (preview_layers_.size() >= 2) {
+        if (FramePtr mixed = composite_graded_layers(preview_layers_, preview_layer_luts_, cw_, ch_,
+                                                     preview_lut_post_.get())) {
             mixed->pts = t;
             out = std::move(mixed);
         }

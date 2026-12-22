@@ -129,6 +129,8 @@ public:
     // Mixed-grade transition: two layer looks for the GPU compositor.
     bool mixed_gpu_grade() const { return mixed_gpu_; }
     std::shared_ptr<const Lut3D> preview_lut_b() const { return preview_lut_b_; }
+    // Adjustment layers and the output LUT, applied after the mixed composite.
+    std::shared_ptr<const Lut3D> preview_lut_post() const { return preview_lut_post_; }
     FramePtr preview_layer_a() const { return preview_layer_a_ ? ref_frame(preview_layer_a_.get()) : FramePtr{}; }
     FramePtr preview_layer_b() const { return preview_layer_b_ ? ref_frame(preview_layer_b_.get()) : FramePtr{}; }
     double preview_mix() const { return preview_mix_; }
@@ -307,9 +309,12 @@ private:
     bool gpu_grade_frame(const std::vector<Layer> &layers, Micros t);
     std::shared_ptr<const Lut3D> preview_lut_;
     std::shared_ptr<const Lut3D> preview_lut_b_;
+    std::shared_ptr<const Lut3D> preview_lut_post_;
     bool skip_grade_ = false;
     bool mixed_gpu_ = false;
     FramePtr preview_layer_a_, preview_layer_b_;
+    std::vector<FramePtr> preview_layers_;
+    std::vector<std::shared_ptr<const Lut3D>> preview_layer_luts_;
     double preview_mix_ = 0;
     bool reverse_ = false;
     int layer_pool_jobs_ = 0;

@@ -120,7 +120,8 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     toolbar_scroll_.set_min_content_height(34);
     toolbar_scroll_.set_propagate_natural_height(true);
     toolbar_scroll_.add(toolbar_);
-    root_.pack_start(toolbar_scroll_, Gtk::PACK_SHRINK);
+    toolbar_row_.pack_start(toolbar_scroll_, Gtk::PACK_EXPAND_WIDGET);
+    root_.pack_start(toolbar_row_, Gtk::PACK_SHRINK);
     bin_->set_size_request(120, -1);
     bin_->set_compact(true);
     // FW6: the source monitor sits left of the timeline's viewer, hidden
@@ -158,12 +159,12 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     inspector_scroll_.set_min_content_width(120);
     inspector_scroll_.set_propagate_natural_width(false);
     inspector_scroll_.add(*inspector_);
-    top_right_.pack2(inspector_scroll_, false, false);
+    top_right_.pack2(inspector_scroll_, true, true);
     bin_scroll_.set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
     bin_scroll_.set_min_content_width(120);
     bin_scroll_.set_propagate_natural_width(false);
     bin_scroll_.add(*bin_);
-    top_left_.pack1(bin_scroll_, false, false);
+    top_left_.pack1(bin_scroll_, true, true);
     top_left_.pack2(top_right_, true, false);
     timeline_bar_scroll_.set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_NEVER);
     timeline_bar_scroll_.set_min_content_width(160);
@@ -335,6 +336,10 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
         last_layout_width_ = a.get_width();
         // Short windows: keep Titles + Video 1 + Audio 1 on screen.
         status_.set_visible(a.get_height() >= 620);
+        if (a.get_height() < 700)
+            timeline_box_.set_size_request(-1, 300);
+        else
+            timeline_box_.set_size_request(-1, 160);
         if (panes_set_ && a.get_height() < 700 && timeline_) {
             Glib::signal_idle().connect_once([this] {
                 if (get_allocated_height() >= 700 || !timeline_)
@@ -344,8 +349,8 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
                     return;
                 int bar_min = 0, bar_nat = 0;
                 timeline_bar_.get_preferred_height(bar_min, bar_nat);
-                const int need = bar_nat + timeline_->height_to_first_audio() + 6;
-                const int top = std::max(140, vh - std::max(need, 220));
+                const int need = bar_nat + timeline_->height_to_first_audio() + 12;
+                const int top = std::max(80, vh - std::max(need, 300));
                 vertical_.set_position(top);
             });
         }
@@ -935,7 +940,9 @@ void MainWindow::build_toolbar() {
     gtk_actionable_set_action_name(GTK_ACTIONABLE(exp->gobj()), "win.export");
     if (auto *icon = dynamic_cast<glyph::Icon *>(static_cast<Gtk::Box *>(exp->get_child())->get_children()[0]))
         icon->set_color(1, 1, 1);
-    toolbar_.pack_end(*exp, Gtk::PACK_SHRINK);
+    export_btn_ = exp;
+    // Keep Export outside the scrolling toolbar so it stays reachable at 800 px.
+    toolbar_row_.pack_end(*exp, Gtk::PACK_SHRINK, 4);
     auto *help = glyph::button("help", "Keyboard shortcuts (?)", "");
     gtk_actionable_set_action_name(GTK_ACTIONABLE(help->gobj()), "win.shortcuts");
     toolbar_.pack_end(*help, Gtk::PACK_SHRINK, 4);
@@ -4110,10 +4117,17 @@ void MainWindow::apply_compact_layout(int width) {
                 lab->set_visible(!compact);
     };
     if (search_btn_) {
+        search_btn_->set_visible(width >= 900);
         if (auto *box = dynamic_cast<Gtk::Box *>(search_btn_->get_child()))
             for (auto *ch : box->get_children())
                 if (auto *lab = dynamic_cast<Gtk::Label *>(ch))
                     lab->set_visible(width >= 980);
+    }
+    if (export_btn_) {
+        if (auto *box = dynamic_cast<Gtk::Box *>(export_btn_->get_child()))
+            for (auto *ch : box->get_children())
+                if (auto *lab = dynamic_cast<Gtk::Label *>(ch))
+                    lab->set_visible(width >= 720);
     }
     for (auto *w : toolbar_.get_children())
         hide_labels(w);
@@ -4157,7 +4171,7 @@ void MainWindow::clamp_panes() {
     if (bin != top_left_.get_position())
         top_left_.set_position(bin);
     const int right_w = std::max(1, top_right_.get_allocated_width());
-    const int preview = std::clamp(top_right_.get_position(), 120, std::max(120, right_w - 220));
+    const int preview = std::clamp(top_right_.get_position(), 120, std::max(120, right_w - 140));
     if (preview != top_right_.get_position())
         top_right_.set_position(preview);
     const int vh = std::max(1, vertical_.get_allocated_height());
@@ -4172,7 +4186,7 @@ void MainWindow::restore_layout() {
     top_left_.set_position(bin);
     const int preview_fallback = std::max(120, w - bin - 280);
     top_right_.set_position(std::clamp(app_settings::get_int("preview-width", preview_fallback), 120,
-                                       std::max(120, w - bin - 220)));
+                                       std::max(120, w - bin - 140)));
     const int saved_top = app_settings::get_int("top-height", -1);
     vertical_.set_position(std::clamp(saved_top >= 0 ? saved_top : (h < 700 ? default_top_height(std::max(h, 1)) : int(h * 0.52)),
                                      120, std::max(120, h - 160)));
@@ -4197,7 +4211,7 @@ int MainWindow::default_top_height(int h) {
     const int need = bar_nat + timeline_->height_to_first_audio() + 6;
     // Short windows (~800x600): keep Titles + Video 1 + Audio 1 on screen.
     if (h < 700)
-        return std::max(120, h - need);
+        return std::max(80, h - std::max(need, 300));
     return std::max(std::min(int(h * 0.52), h - need), std::min(220, int(h * 0.52)));
 }
 

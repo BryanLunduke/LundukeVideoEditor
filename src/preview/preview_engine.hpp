@@ -33,6 +33,7 @@ struct PreviewFrame {
     FramePtr before;  // Before/After: the picture without clip effects
     std::shared_ptr<const Lut3D> lut;  // live 3D look, applied in the preview shader
     std::shared_ptr<const Lut3D> lut_b;  // second layer look on a mixed-grade transition
+    std::shared_ptr<const Lut3D> lut_post;  // adjustment + output LUT after the mixed composite
     FramePtr layer_a, layer_b;           // ungraded placed layers for the GPU mix
     double mix = 0;                      // 0 = layer A, 1 = layer B
     bool mixed_grade = false;
