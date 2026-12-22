@@ -1,7 +1,7 @@
 project(
   'lunduke-video-editor',
   'cpp',
-  version: '0.6.0~perf-6a',
+  version: '0.6.0~perf-6b',
   license: 'GPL-3.0-or-later',
   meson_version: '>=0.56.0',
   default_options: [
@@ -61,6 +61,7 @@ engine_lib = static_library(
     'src/engine/loudness.cpp',
     'src/engine/scopes.cpp',
     'src/engine/shuttle_audio.cpp',
+    'src/engine/stabilize.cpp',
   ),
   dependencies: [av_deps, pangocairo_dep, glib_dep, thread_dep],
 )
@@ -596,6 +597,32 @@ test_perf_round6a = executable(
 test('perf_round6a', find_program('xvfb-run'),
   args: ['-a', '-s', '-screen 0 1600x1000x24', test_perf_round6a.full_path()],
   depends: test_perf_round6a, timeout: 120)
+
+# Perf round 6B: background stabilize, reverse GOP, shuttle audio, preroll graphs.
+test_perf_round6b = executable(
+  'test_perf_round6b',
+  files(
+    'tests/test_perf_round6b.cpp',
+    'src/editor.cpp',
+    'src/preview/audio_output.cpp',
+    'src/preview/preview_engine.cpp',
+    'src/preview/preview_area.cpp',
+    'src/ui/timeline_view.cpp',
+    'src/ui/media_bin.cpp',
+    'src/ui/inspector.cpp',
+    'src/ui/colour_panel.cpp',
+    'src/ui/preview_panel.cpp',
+    'src/ui/widgets.cpp',
+    'src/ui/glyphs.cpp',
+    'src/ui/theme.cpp',
+    'src/ui/render_util.cpp',
+  ),
+  dependencies: [gtkmm_dep, gdk_x11_dep, engine_dep, avdevice_dep, epoxy_dep, thread_dep],
+  install: false,
+)
+test('perf_round6b', find_program('xvfb-run'),
+  args: ['-a', '-s', '-screen 0 1600x1000x24', test_perf_round6b.full_path()],
+  depends: test_perf_round6b, timeout: 180)
 
 bench_perf_round5c = executable(
   'bench_perf_round5c',

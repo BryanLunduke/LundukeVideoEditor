@@ -1,3 +1,18 @@
+lunduke-video-editor (0.6.0~perf-6b) UNRELEASED; urgency=medium
+
+  * Performance round 6B (dev/test build):
+    - Stabilize analysis runs in the background on the clip range, with
+      progress and cancel. Preview never waits for the .trf; export does.
+    - Reverse playback decodes each GOP once into a ring. J/L shuttle
+      speeds play timeline sound through ShuttleAudio.
+    - Preroll warms the upcoming filter graph. Layered decode uses a
+      persistent thread pool. Mixed-grade transitions grade each layer
+      on the GPU.
+    - A slim red/amber/green bar on the timeline ruler shows whether a
+      heavy clip's cache is missing, running, or ready.
+
+ -- LCOS <lcos@lunduke.com>  Tue, 22 Dec 2026 04:00:00 +0000
+
 lunduke-video-editor (0.6.0~perf-6a) UNRELEASED; urgency=medium
 
   * Performance round 6A (dev/test build):

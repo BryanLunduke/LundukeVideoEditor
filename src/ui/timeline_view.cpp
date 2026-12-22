@@ -3,6 +3,7 @@
 #include "timeline_view.hpp"
 
 #include "../engine/effects.hpp"
+#include "../engine/stabilize.hpp"
 #include "glyphs.hpp"
 #include "theme.hpp"
 #include "bubble_place.hpp"
@@ -229,6 +230,13 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
             });
     });
     refresh();
+    render_tick_ = Glib::signal_timeout().connect(
+        [this] {
+            if (stabilize_status().running)
+                redraw();
+            return true;
+        },
+        200);
 }
 
 // Whether a clip's file is missing, checked once per path (not a stat per
@@ -256,6 +264,7 @@ TimelineView::~TimelineView() {
     selection_conn_.disconnect();
     playhead_conn_.disconnect();
     media_conn_.disconnect();
+    render_tick_.disconnect();
 }
 
 // Anything but the playhead changed: rebuild the cached clip layer on the
@@ -1173,6 +1182,7 @@ void TimelineView::draw_layer(const Cairo::RefPtr<Cairo::Context> &cr, int w, in
     }
 
     draw_ruler(cr, w);
+    draw_render_bar(cr, w);
 
     // Snap guide: neon line with a soft glow and a pill.
     if (snap_guide_ >= 0) {
@@ -1418,6 +1428,49 @@ void TimelineView::draw_ruler(const Cairo::RefPtr<Cairo::Context> &cr, int w) {
     cr->set_source_rgba(0, 0, 0, 0.6);
     cr->rectangle(0, kRuler - 1, w, 1);
     cr->fill();
+}
+
+void TimelineView::draw_render_bar(const Cairo::RefPtr<Cairo::Context> &cr, int w) {
+    const Project &p = editor_.project;
+    render_bar_.clear();
+    const double y = double(kRuler) - 3.0;
+    for (const auto &tr : p.tracks) {
+        if (!tr.picture() || tr.hidden)
+            continue;
+        for (const auto &c : tr.clips) {
+            HeavyCache st = clip_heavy_cache(c);
+            if (st == HeavyCache::None)
+                continue;
+            if (st == HeavyCache::Missing)
+                stabilize_request(c);
+            st = clip_heavy_cache(c);
+            render_bar_[c.id] = int(st);
+            const double x0 = x_of(c.start), x1 = x_of(c.end());
+            if (x1 < 0 || x0 > w)
+                continue;
+            const double x = std::max(0.0, x0);
+            const double ww = std::max(1.0, std::min(double(w), x1) - x);
+            if (st == HeavyCache::Ready)
+                cr->set_source_rgba(0.28, 0.78, 0.38, 0.95);
+            else if (st == HeavyCache::Running)
+                cr->set_source_rgba(0.95, 0.62, 0.18, 0.95);
+            else
+                cr->set_source_rgba(0.86, 0.22, 0.22, 0.95);
+            cr->rectangle(x, y, ww, 3.0);
+            cr->fill();
+            if (st == HeavyCache::Running) {
+                const double pr = std::clamp(clip_heavy_progress(c), 0.0, 1.0);
+                cr->set_source_rgba(0.98, 0.86, 0.35, 0.95);
+                cr->rectangle(x, y, ww * pr, 3.0);
+                cr->fill();
+            }
+        }
+    }
+}
+
+int TimelineView::render_bar_state(int clip_id) const {
+    auto it = render_bar_.find(clip_id);
+    return it == render_bar_.end() ? 0 : it->second;
 }
 
 void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Track &t, const Clip &c, const Row &r,

@@ -20,12 +20,14 @@
 #include <thread>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <future>
+#include <condition_variable>
+#include <functional>
 #include <vector>
 
 namespace lve {
@@ -43,7 +45,7 @@ int even(double v) {
     return std::max(2, i & ~1);
 }
 
-constexpr std::size_t kMaxGraphs = 4;
+constexpr std::size_t kMaxGraphs = 16;
 
 void rotated_box(int w, int h, double deg, int &rw, int &rh) {
     const double a = deg * M_PI / 180.0;
@@ -139,16 +141,85 @@ FramePtr solid_frame(int w, int h, AVPixelFormat fmt, std::uint32_t rgb) {
     return f;
 }
 
+void Compositor::LayerPool::start(int n) {
+    n = std::clamp(n, 2, 4);
+    for (int i = 0; i < n; ++i)
+        threads.emplace_back([this] {
+            int seen = 0;
+            for (;;) {
+                std::function<void()> fn;
+                {
+                    std::unique_lock<std::mutex> lock(mu);
+                    cv.wait(lock, [&] { return quit || gen != seen; });
+                    if (quit)
+                        return;
+                    seen = gen;
+                    fn = job;
+                }
+                if (fn)
+                    fn();
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    ++done;
+                }
+                cv.notify_all();
+            }
+        });
+}
+
+void Compositor::LayerPool::stop() {
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        quit = true;
+    }
+    cv.notify_all();
+    for (auto &t : threads)
+        if (t.joinable())
+            t.join();
+    threads.clear();
+}
+
+void Compositor::LayerPool::run_n(int n, const std::function<void(int)> &fn) {
+    if (n <= 0)
+        return;
+    if (threads.empty() || n == 1) {
+        for (int i = 0; i < n; ++i)
+            fn(i);
+        return;
+    }
+    std::atomic<int> next{0};
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        pending = int(threads.size());
+        done = 0;
+        job = [&] {
+            for (;;) {
+                const int i = next.fetch_add(1);
+                if (i >= n)
+                    return;
+                fn(i);
+            }
+        };
+        ++gen;
+    }
+    cv.notify_all();
+    std::unique_lock<std::mutex> lock(mu);
+    cv.wait(lock, [&] { return done >= pending; });
+    job = nullptr;
+}
+
 Compositor::Compositor(const Project &project, CompositorOptions options) : project_(project), opt_(std::move(options)) {
     cw_ = even(project_.width * opt_.scale);
     ch_ = even(project_.height * opt_.scale);
     work_ = working_format(opt_.depth, opt_.chroma);
     work_alpha_ = working_alpha_format(opt_.depth, opt_.chroma);
     black_ = solid_frame(cw_, ch_, work_, 0x000000);
+    pool_.start(3);
 }
 
 Compositor::~Compositor() {
     stop_preroll();
+    pool_.stop();
     graphs_.clear();
     sws_freeContext(conform_sws_);
     sws_freeContext(fast_sws_);
@@ -320,6 +391,7 @@ Compositor::Opened Compositor::open_source(const Clip &clip, double project_fps,
             }
             v->set_draft(op.draft);
             v->set_keep_gop(op.shared || op.cache_bytes > 0);
+            v->set_reverse(op.shared);
         }
         out.src = std::move(v);
         out.key = clip.path + "|offline";
@@ -379,6 +451,7 @@ Compositor::Opened Compositor::open_source(const Clip &clip, double project_fps,
         }
         v->set_draft(op.draft);
         v->set_keep_gop(op.shared || op.cache_bytes > 0);
+        v->set_reverse(op.shared);
     }
     out.src = std::move(src);
     out.key = plan_key(plan);
@@ -393,34 +466,63 @@ Compositor::Opened Compositor::open_source(const Clip &clip, double project_fps,
 // cut, and decode its first frame, so the render thread doesn't stall on
 // the open and the seek into a long-GOP original when the cut arrives.
 void Compositor::preroll(Micros t, Micros ahead) {
-    std::lock_guard<std::mutex> lock(prep_mutex_);
-    if (prep_job_)
-        return;  // one at a time
-    // Each prepared source holds a decoder (frame threads and buffers, tens
-    // of MB at 1080p), so never more than a couple ahead of the playhead,
-    // however dense the cuts are (review-1 P4, memory follow-up).
-    if (prepared_.size() >= max_prepared())
-        return;
     const Clip *next = nullptr;
-    for (const auto &tr : project_.tracks) {
-        if (!tr.picture() || tr.hidden)
-            continue;
-        for (const auto &c : tr.clips) {
-            if (c.start <= t || c.start > t + ahead)
+    {
+        std::lock_guard<std::mutex> lock(prep_mutex_);
+        for (const auto &tr : project_.tracks) {
+            if (!tr.picture() || tr.hidden)
                 continue;
-            if (c.kind != ClipKind::Media || c.path.empty() || sequence_of(c.path) || sources_.count(c.id) ||
-                prepared_.count(c.id) || offline_clips_.count(c.id))
-                continue;
-            if (!next || c.start < next->start)
-                next = &c;
+            for (const auto &c : tr.clips) {
+                if (reverse_) {
+                    if (c.end() >= t || c.end() < t - ahead)
+                        continue;
+                } else if (c.start <= t || c.start > t + ahead) {
+                    continue;
+                }
+                if (c.kind != ClipKind::Media || c.path.empty() || sequence_of(c.path) || offline_clips_.count(c.id))
+                    continue;
+                if (!next)
+                    next = &c;
+                else if (reverse_ ? c.end() > next->end() : c.start < next->start)
+                    next = &c;
+            }
+        }
+        // Each prepared source holds a decoder (frame threads and buffers, tens
+        // of MB at 1080p), so never more than a couple ahead of the playhead,
+        // however dense the cuts are (review-1 P4, memory follow-up).
+        if (next && !prep_job_ && prepared_.size() < max_prepared() && !sources_.count(next->id) &&
+            !prepared_.count(next->id)) {
+            prep_job_ = std::make_unique<PrepJob>(PrepJob{*next, project_.fps(), opener()});
+            if (!prep_thread_.joinable())
+                prep_thread_ = std::thread([this] { prep_run(); });
+            prep_cv_.notify_all();
         }
     }
     if (!next)
         return;
-    prep_job_ = std::make_unique<PrepJob>(PrepJob{*next, project_.fps(), opener()});
-    if (!prep_thread_.joinable())
-        prep_thread_ = std::thread([this] { prep_run(); });
-    prep_cv_.notify_all();
+    // Warm the upcoming segment's filter graph on this (render) thread so
+    // the first frame after the cut does not stall in avfilter_graph_config.
+    const Micros at = reverse_ ? std::max<Micros>(0, next->end() - project_.frame_time(1)) : next->start;
+    try {
+        now_ = at;
+        const auto layers = usable(with_views(project_.layers_at(at)));
+        gpu_grade_frame(layers, at);
+        if (!layers.empty())
+            graph_for(layers);
+    } catch (const std::exception &) {
+    }
+}
+
+bool Compositor::graph_cached_for(Micros t) {
+    now_ = t;
+    const auto layers = usable(with_views(project_.layers_at(t)));
+    std::string key = "L";
+    for (const auto &l : layers)
+        key += "|" + std::to_string(l.clip->id) + (l.outgoing ? "o" : "");
+    for (const auto &g : graphs_)
+        if (g->key == key)
+            return true;
+    return false;
 }
 
 void Compositor::prep_run() {
@@ -434,7 +536,7 @@ void Compositor::prep_run() {
         Opened o;
         try {
             o = open_source(job.clip, job.fps, job.op);
-            o.src->frame_at(job.clip.source_time(job.clip.start));
+            o.src->frame_at(job.clip.source_time(reverse_ ? std::max(job.clip.start, job.clip.end() - 1) : job.clip.start));
         } catch (const std::exception &) {
             o.src.reset();  // the render thread opens it (and reports why) itself
         }
@@ -1477,6 +1579,11 @@ std::vector<Layer> Compositor::with_views(std::vector<Layer> layers) {
 
 bool Compositor::gpu_grade_frame(const std::vector<Layer> &layers, Micros t) {
     preview_lut_.reset();
+    preview_lut_b_.reset();
+    preview_layer_a_.reset();
+    preview_layer_b_.reset();
+    preview_mix_ = 0;
+    mixed_gpu_ = false;
     skip_grade_ = false;
     if (!opt_.gpu_grade || !opt_.effects)
         return false;
@@ -1487,6 +1594,8 @@ bool Compositor::gpu_grade_frame(const std::vector<Layer> &layers, Micros t) {
     Grade first;
     bool have = false;
     std::string track;
+    const Clip *clip_a = nullptr, *clip_b = nullptr;
+    const Track *tr_a = nullptr, *tr_b = nullptr;
     for (const auto &l : layers) {
         if (!l.clip)
             continue;
@@ -1500,10 +1609,38 @@ bool Compositor::gpu_grade_frame(const std::vector<Layer> &layers, Micros t) {
             have = true;
             first = l.clip->grade;
             track = tl;
+            clip_a = l.clip;
+            tr_a = tr;
             any |= !first.identity() || !tl.empty();
         } else if (l.clip->grade != first || tl != track) {
-            return false;
+            clip_b = l.clip;
+            tr_b = tr;
+            any = true;
         }
+    }
+    if (clip_a && clip_b) {
+        // Per-layer GPU looks: keep grades off the graph (no CPU lut3d).
+        auto bake = [&](const Clip *c, const Track *tr) -> std::shared_ptr<const Lut3D> {
+            std::shared_ptr<const Lut3D> lut;
+            if (c && !c->grade.identity())
+                lut = bake_lut_ram(c->grade);
+            if (tr && !tr->lut.empty())
+                lut = fold_lut(lut.get(), cube_lut_ram(tr->lut).get());
+            if (!opt_.output_lut.empty())
+                lut = fold_lut(lut.get(), cube_lut_ram(opt_.output_lut).get());
+            return lut;
+        };
+        preview_lut_ = bake(clip_a, tr_a);
+        preview_lut_b_ = bake(clip_b, tr_b);
+        skip_grade_ = true;
+        mixed_gpu_ = true;
+        preview_mix_ = 0.5;
+        if (clip_b->transition > 0) {
+            const double p = project_.transition_progress(*clip_b, t);
+            if (p >= 0)
+                preview_mix_ = p;
+        }
+        return true;
     }
     if (!any)
         return true;  // nothing to grade; skip_grade stays false (no LUT)
@@ -1512,6 +1649,111 @@ bool Compositor::gpu_grade_frame(const std::vector<Layer> &layers, Micros t) {
     preview_lut_ = std::move(look);
     skip_grade_ = true;
     return true;
+}
+
+FramePtr Compositor::place_layer_rgba(const Layer &layer, Micros t) {
+    if (!layer.clip)
+        return {};
+    const Clip &c = *layer.clip;
+    const AVFrame *f = nullptr;
+    try {
+        if (c.kind == ClipKind::Media)
+            f = source(c).frame_at(c.source_time(t));
+        else if (c.kind == ClipKind::Image)
+            f = still(c);
+    } catch (const std::exception &) {
+        return {};
+    }
+    if (!f)
+        return {};
+    FramePtr out = make_frame();
+    out->width = cw_;
+    out->height = ch_;
+    out->format = AV_PIX_FMT_RGBA;
+    if (av_frame_get_buffer(out.get(), 32) < 0)
+        return {};
+    for (int y = 0; y < ch_; ++y)
+        std::memset(out->data[0] + std::ptrdiff_t(y) * out->linesize[0], 0, std::size_t(cw_) * 4);
+    FramePtr rgba = make_frame();
+    rgba->width = f->width;
+    rgba->height = f->height;
+    rgba->format = AV_PIX_FMT_RGBA;
+    if (av_frame_get_buffer(rgba.get(), 32) < 0)
+        return {};
+    fast_sws_ = sws_getCachedContext(fast_sws_, f->width, f->height, AVPixelFormat(f->format), f->width, f->height,
+                                     AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+    if (!fast_sws_)
+        return {};
+    sws_scale(fast_sws_, f->data, f->linesize, 0, f->height, rgba->data, rgba->linesize);
+    const int dw = std::min(cw_, rgba->width), dh = std::min(ch_, rgba->height);
+    const int dx = std::max(0, (cw_ - dw) / 2), dy = std::max(0, (ch_ - dh) / 2);
+    FramePtr scaled = make_frame();
+    scaled->width = dw;
+    scaled->height = dh;
+    scaled->format = AV_PIX_FMT_RGBA;
+    if (av_frame_get_buffer(scaled.get(), 32) < 0)
+        return {};
+    SwsContext *sc = sws_getContext(rgba->width, rgba->height, AV_PIX_FMT_RGBA, dw, dh, AV_PIX_FMT_RGBA, SWS_BILINEAR,
+                                    nullptr, nullptr, nullptr);
+    if (sc) {
+        sws_scale(sc, rgba->data, rgba->linesize, 0, rgba->height, scaled->data, scaled->linesize);
+        sws_freeContext(sc);
+    }
+    for (int y = 0; y < dh; ++y)
+        std::memcpy(out->data[0] + std::ptrdiff_t(y + dy) * out->linesize[0] + dx * 4,
+                    scaled->data[0] + std::ptrdiff_t(y) * scaled->linesize[0], std::size_t(dw) * 4);
+    (void)t;
+    return out;
+}
+
+void Compositor::capture_mixed_layers(const std::vector<Layer> &layers, Micros t, const FramePtr &composite) {
+    preview_layer_a_.reset();
+    preview_layer_b_.reset();
+    if (!mixed_gpu_)
+        return;
+    int n = 0;
+    for (const auto &l : layers) {
+        if (!l.clip || (l.clip->kind != ClipKind::Media && l.clip->kind != ClipKind::Image))
+            continue;
+        FramePtr pic = place_layer_rgba(l, t);
+        if (n == 0)
+            preview_layer_a_ = std::move(pic);
+        else if (n == 1)
+            preview_layer_b_ = std::move(pic);
+        ++n;
+        if (n >= 2)
+            break;
+    }
+    (void)composite;
+}
+
+FramePtr mix_graded_layers(const FramePtr &la, const FramePtr &lb, const Lut3D *a_lut, const Lut3D *b_lut, double mix) {
+    if (!la || !lb)
+        return {};
+    FramePtr a = ref_frame(la.get());
+    FramePtr b = ref_frame(lb.get());
+    if (a_lut)
+        apply_lut_frame(a.get(), *a_lut);
+    if (b_lut)
+        apply_lut_frame(b.get(), *b_lut);
+    FramePtr out = make_frame();
+    out->width = a->width;
+    out->height = a->height;
+    out->format = AV_PIX_FMT_RGBA;
+    if (av_frame_get_buffer(out.get(), 32) < 0)
+        return {};
+    const double m = std::clamp(mix, 0.0, 1.0);
+    for (int y = 0; y < out->height; ++y) {
+        std::uint8_t *d = out->data[0] + std::ptrdiff_t(y) * out->linesize[0];
+        const std::uint8_t *pa = a->data[0] + std::ptrdiff_t(y) * a->linesize[0];
+        const std::uint8_t *pb = b->data[0] + std::ptrdiff_t(y) * b->linesize[0];
+        for (int x = 0; x < out->width; ++x) {
+            for (int c = 0; c < 3; ++c)
+                d[4 * x + c] = std::uint8_t(std::lround(pa[4 * x + c] * (1.0 - m) + pb[4 * x + c] * m));
+            d[4 * x + 3] = 255;
+        }
+    }
+    return out;
 }
 
 FramePtr Compositor::render(Micros t) {
@@ -1563,12 +1805,11 @@ FramePtr Compositor::render(Micros t) {
             }
         };
         if (jobs.size() >= 2) {
-            std::vector<std::future<const AVFrame *>> futs;
-            futs.reserve(jobs.size());
-            for (const Job &job : jobs)
-                futs.push_back(std::async(std::launch::async, run, job));
+            std::vector<const AVFrame *> got(jobs.size(), nullptr);
+            pool_.run_n(int(jobs.size()), [&](int k) { got[std::size_t(k)] = run(jobs[std::size_t(k)]); });
             for (std::size_t k = 0; k < jobs.size(); ++k)
-                predecoded[jobs[k].i] = futs[k].get();
+                predecoded[jobs[k].i] = got[k];
+            ++layer_pool_jobs_;
         } else if (jobs.size() == 1) {
             predecoded[jobs[0].i] = run(jobs[0]);
         }
@@ -1757,6 +1998,14 @@ FramePtr Compositor::render(Micros t) {
     }
     times_.graph_ms = ms_since(t0);
     out->pts = t;
+    capture_mixed_layers(layers, t, out);
+    if (mixed_gpu_) {
+        if (FramePtr mixed = mix_graded_layers(preview_layer_a_, preview_layer_b_, preview_lut_.get(),
+                                               preview_lut_b_.get(), preview_mix_)) {
+            mixed->pts = t;
+            out = std::move(mixed);
+        }
+    }
     evict(t);
     return out;
 }

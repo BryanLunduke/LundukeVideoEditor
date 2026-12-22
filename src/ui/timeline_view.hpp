@@ -57,6 +57,8 @@ public:
     bool clip_body_cached(int clip_id) const;
     int clip_body_builds() const { return clip_body_builds_; }
     int snap_rebuilds() const { return snap_rebuilds_; }
+    // Tests: last painted heavy-cache colour for a clip (0 none, 1 missing, 2 running, 3 ready).
+    int render_bar_state(int clip_id) const;
     void reset_perf_counters() {
         clip_body_builds_ = 0;
         snap_rebuilds_ = 0;
@@ -177,6 +179,7 @@ private:
     bool layer_dirty_ = true;
     bool shimmer_pending_ = false;
     void draw_ruler(const Cairo::RefPtr<Cairo::Context> &cr, int w);
+    void draw_render_bar(const Cairo::RefPtr<Cairo::Context> &cr, int w);
     void draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const lve::Track &t, const lve::Clip &c, const Row &r,
                    int track_index);
     bool on_press(GdkEventButton *e);
@@ -283,6 +286,7 @@ private:
     Gtk::Entry marker_entry_;
     int marker_index_ = -1;
     std::vector<std::pair<double, double>> marker_flags_;  // x, width of each drawn flag
+    std::map<int, int> render_bar_;  // clip id -> last painted HeavyCache
 
     Glib::RefPtr<Gtk::GestureZoom> pinch_;  // touchpad pinch zooms like Ctrl+scroll
     double pinch_base_ = 0;
@@ -301,7 +305,7 @@ private:
     std::map<std::string, std::uint64_t> media_gen_;
     bool zoom_preview_ = false;
     std::map<std::string, std::shared_ptr<const std::vector<std::uint8_t>>> peaks_;
-    sigc::connection playhead_conn_, changed_conn_, media_conn_, selection_conn_;
+    sigc::connection playhead_conn_, changed_conn_, media_conn_, selection_conn_, render_tick_;
     sigc::connection focus_conn_;
     mutable std::map<std::string, bool> offline_;  // path -> missing
     bool is_offline(const std::string &path) const;

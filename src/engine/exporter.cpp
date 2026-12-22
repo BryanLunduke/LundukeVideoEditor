@@ -8,6 +8,7 @@
 #include "captions.hpp"
 #include "compositor.hpp"
 #include "effects.hpp"
+#include "stabilize.hpp"
 #include "export_queue.hpp"
 #include "media.hpp"
 
@@ -1318,6 +1319,34 @@ ExportResult export_project(const Project &project, const ExportSettings &s) {
             wav = std::make_unique<Writer>(wav_tmp, ao);
         }
         Writer *audio_out = wav ? wav.get() : writer.get();
+
+        // Stabilize: wait for vidstabdetect so the export is fully stabilized.
+        if (s.video) {
+            std::atomic<bool> stop{false};
+            for (const Track &t : project.tracks) {
+                if (!t.picture() || t.hidden)
+                    continue;
+                for (const Clip &c : t.clips) {
+                    if (c.kind != ClipKind::Media || c.end() <= start || c.start >= end)
+                        continue;
+                    const Effect *st = c.effect("stabilize");
+                    if (!st || !st->enabled)
+                        continue;
+                    const bool ok = stabilize_ensure(c, [&](double f) {
+                        if (s.progress && !s.progress(std::clamp(f, 0.0, 0.05)))
+                            stop = true;
+                        return !stop;
+                    }, &stop);
+                    if (stop) {
+                        r.cancelled = true;
+                        throw AvError("cancelled");
+                    }
+                    if (!ok)
+                        std::fprintf(stderr, "lunduke-video-editor: stabilize for %s failed (deshake instead)\n",
+                                     c.path.c_str());
+                }
+            }
+        }
 
         // FW11: clips set to optical flow need their render; make any that
         // are missing first (the preview blends until then; export does not).

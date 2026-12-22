@@ -22,7 +22,7 @@
 
 namespace lve {
 
-class AudioMixer {
+class AudioMixer : public SampleSource {
 public:
     // frame_size: samples per output frame (1024 for AAC). `post` is extra
     // filter text after the mix (export loudness normalisation).
@@ -51,6 +51,8 @@ public:
     // Perf round 5B: opened clip decoders still held (bounded by eviction).
     std::size_t open_sources() const { return sources_.size(); }
     bool direct_mix() const { return direct_; }
+    // ShuttleAudio: timeline mix by sample number (seeks when not sequential).
+    void read_samples(std::int64_t sample, int n, float *out) override;
 
 private:
     struct Biquad {

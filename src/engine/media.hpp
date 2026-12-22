@@ -69,6 +69,8 @@ public:
     Micros duration() const;
     int seeks() const { return seeks_; }
     int decoded() const { return decoded_; }
+    // Perf round 6B: GOPs decoded once into the reverse ring.
+    int gop_fills() const { return gop_fills_; }
     // Perf round 1 (item 8): frames served from the recent-frame cache.
     int cache_hits() const { return cache_hits_; }
     // Keep up to this many bytes of recently decoded frames, so stepping
@@ -88,6 +90,9 @@ public:
     // nearby scrub hits RAM. Export leaves this off and still skips
     // non-reference pictures on a forward seek.
     void set_keep_gop(bool on) { keep_gop_ = on; }
+    // Reverse playback: decode the GOP that holds t once, then serve later
+    // backward steps from the ring.
+    void set_reverse(bool on) { reverse_ = on; }
     // Sequential reading (FW11 conform): the frame after the one last
     // returned, or null at the end; pts() is the source time of the frame
     // last returned by frame_at() or next_frame().
@@ -101,6 +106,8 @@ private:
     const AVFrame *decoded_at(Micros t);
     void remember(const FramePtr &f, Micros pts);
     const AVFrame *cached_at(Micros t) const;
+    const AVFrame *ring_at(Micros t) const;
+    void fill_reverse_gop(Micros t);
     const AVFrame *upright(const AVFrame *f);
     bool quarter_turn() const { return rotation_ == 90 || rotation_ == 270; }
     bool open_hardware();
@@ -151,6 +158,11 @@ private:
     Micros skip_until_ = INT64_MIN;
     Micros frame_dur_ = 33333;
     bool keep_gop_ = false;
+    bool reverse_ = false;
+    bool decoder_stale_ = false;
+    int gop_fills_ = 0;
+    std::deque<Cached> reverse_ring_;
+    static constexpr std::size_t kReverseRing = 64;
 };
 
 // Stereo float samples at 48 kHz by sample number (a file, or a nested

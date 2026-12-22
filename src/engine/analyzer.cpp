@@ -5,6 +5,7 @@
 #include <ctime>
 
 #include "media.hpp"
+#include "stabilize.hpp"
 #include "writer.hpp"
 
 #include <cairo.h>
@@ -112,7 +113,7 @@ std::size_t prune_cache(int days) {
     const std::time_t now = std::time(nullptr);
     const std::time_t limit = std::time_t(days) * 24 * 3600;
     std::size_t removed = 0;
-    for (const char *sub : {"proxies", "thumbs", "peaks", "conform", "grades"}) {
+    for (const char *sub : {"proxies", "thumbs", "peaks", "conform", "grades", "stab"}) {
         const std::string dir = cache_dir(sub);
         GDir *d = g_dir_open(dir.c_str(), 0, nullptr);
         if (!d)
@@ -463,6 +464,17 @@ AnalyzerStatus Analyzer::status() const {
         s.current = "waveforms";
     s.current = current_;
     s.progress = progress_;
+    const StabilizeStatus st = stabilize_status();
+    s.stabilize = st.running;
+    s.stabilize_current = st.current;
+    s.stabilize_progress = st.progress;
+    if (st.running) {
+        s.queued += st.queued;
+        if (s.current.empty()) {
+            s.current = st.current.empty() ? "stabilize" : st.current + " (stabilize)";
+            s.progress = st.progress;
+        }
+    }
     for (const auto &kv : results_) {
         if (kv.second.want_proxy) {
             ++s.proxies_wanted;
