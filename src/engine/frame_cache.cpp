@@ -75,6 +75,8 @@ void SharedFrameCache::set_preview_size(int w, int h) {
 FramePtr SharedFrameCache::maybe_scale(const AVFrame *f) {
     if (!f)
         return {};
+    // Layer-pool workers store frames at the same time; the scaler is shared.
+    std::lock_guard<std::mutex> lock(mu_);
     if (preview_w_ <= 0 || preview_h_ <= 0 || (f->width <= preview_w_ && f->height <= preview_h_))
         return ref_frame(f);
     const int dw = std::max(2, preview_w_ & ~1);

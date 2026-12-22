@@ -1203,7 +1203,12 @@ void MainWindow::update_status() {
     editor_.analyzer.set_paused(preview_->engine().playing() || preview_->engine().scrubbing());
     const AnalyzerStatus a = editor_.analyzer.status();
     std::string right;
-    if (a.queued > 0) {
+    if (a.stabilize) {
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "Stabilizing %s (%.0f%%)",
+                      a.stabilize_current.empty() ? "clip" : a.stabilize_current.c_str(), a.stabilize_progress * 100);
+        right = buf;
+    } else if (a.queued > 0) {
         char buf[160];
         std::snprintf(buf, sizeof buf, "Preparing %s (%.0f%%)%s", a.current.c_str(), a.progress * 100,
                       a.queued > 1 ? (" + " + std::to_string(a.queued - 1) + " more").c_str() : "");

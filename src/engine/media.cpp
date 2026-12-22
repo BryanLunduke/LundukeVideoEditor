@@ -247,7 +247,84 @@ void VideoSource::remember(const FramePtr &f, Micros pts) {
     set_frame_cache_bytes(cache_budget_);
 }
 
+const AVFrame *VideoSource::ring_at(Micros t) const {
+    if (reverse_ring_.empty())
+        return nullptr;
+    const Cached *best = nullptr;
+    for (const auto &c : reverse_ring_) {
+        if (c.pts <= t && (!best || c.pts > best->pts))
+            best = &c;
+    }
+    if (!best)
+        return nullptr;
+    if (best->next_pts != INT64_MIN && t >= best->next_pts)
+        return nullptr;
+    return best->frame.get();
+}
+
+void VideoSource::fill_reverse_gop(Micros t) {
+    ++gop_fills_;
+    seek(t, true);
+    reverse_ring_.clear();
+    Micros last = INT64_MIN;
+    FramePtr prev;
+    int n = 0;
+    for (;;) {
+        FramePtr f = make_frame();
+        if (!decode_next(f.get()))
+            break;
+        const Micros pts = pts_of(f.get());
+        if (prev) {
+            Cached c;
+            c.pts = last;
+            c.next_pts = pts;
+            c.frame = std::move(prev);
+            reverse_ring_.push_back(std::move(c));
+            remember(reverse_ring_.back().frame, last);
+        }
+        last = pts;
+        prev = std::move(f);
+        ++n;
+        const bool past = pts > t + std::max<Micros>(frame_dur_, 1000);
+        const bool key = prev->pict_type == AV_PICTURE_TYPE_I && pts > t;
+        if ((past && (key || n >= int(kReverseRing))) || n >= int(kReverseRing) + 8)
+            break;
+        if (pts > t + 2 * kSecond)
+            break;
+    }
+    if (prev) {
+        Cached c;
+        c.pts = last;
+        c.next_pts = last + frame_dur_;
+        c.frame = std::move(prev);
+        reverse_ring_.push_back(std::move(c));
+        remember(reverse_ring_.back().frame, last);
+    }
+    // B-frames arrive out of display order: next_pts must follow PTS, not decode order.
+    std::sort(reverse_ring_.begin(), reverse_ring_.end(),
+              [](const Cached &a, const Cached &b) { return a.pts < b.pts; });
+    for (std::size_t i = 0; i + 1 < reverse_ring_.size(); ++i)
+        reverse_ring_[i].next_pts = reverse_ring_[i + 1].pts;
+    while (reverse_ring_.size() > kReverseRing)
+        reverse_ring_.pop_front();
+    if (const AVFrame *hit = ring_at(t)) {
+        cur_ = ref_frame(hit);
+        cur_pts_ = pts_of(hit);
+        for (const auto &c : reverse_ring_) {
+            if (c.pts <= t && (c.next_pts == INT64_MIN || t < c.next_pts)) {
+                cur_pts_ = c.pts;
+                break;
+            }
+        }
+    }
+    next_.reset();
+    next_pts_ = INT64_MIN;
+    decoder_stale_ = true;
+}
+
 const AVFrame *VideoSource::cached_at(Micros t) const {
+    if (const AVFrame *r = ring_at(t))
+        return r;
     if (shared_)
         return shared_->lookup(this, t);
     if (cache_.empty())
@@ -575,6 +652,7 @@ void VideoSource::seek(Micros t, bool backward) {
     av_seek_frame(fmt_, stream_, ts, AVSEEK_FLAG_BACKWARD);
     avcodec_flush_buffers(dec_);
     eof_ = false;
+    decoder_stale_ = false;
     cur_.reset();
     next_.reset();
     cur_pts_ = next_pts_ = INT64_MIN;
@@ -585,7 +663,7 @@ const AVFrame *VideoSource::decoded_at(Micros t) {
     // due within a millisecond of t is the one on screen.
     t += 1000;
     // Already showing it.
-    if (cur_ && t >= cur_pts_ && (!next_ || t < next_pts_))
+    if (cur_ && !decoder_stale_ && t >= cur_pts_ && (!next_ || t < next_pts_))
         return cur_.get();
     // Item 8 / round 2: a cached frame at this time, including after a seek.
     if (const AVFrame *f = cached_at(t)) {
@@ -595,8 +673,17 @@ const AVFrame *VideoSource::decoded_at(Micros t) {
     // Far away, or backwards: seek. Close ahead: decode forward, which is
     // much cheaper than a seek on long-GOP files.
     const Micros ahead_limit = 2 * kSecond;
-    if (!cur_ || t < cur_pts_ || t > cur_pts_ + ahead_limit)
+    const bool backward = cur_ && t < cur_pts_;
+    if (backward && (reverse_ || keep_gop_ || cache_budget_ || shared_)) {
+        fill_reverse_gop(t);
+        if (const AVFrame *f = cached_at(t)) {
+            ++cache_hits_;
+            return f;
+        }
+    } else if (decoder_stale_ || !cur_ || t < cur_pts_ || t > cur_pts_ + ahead_limit) {
         seek(t, cur_ && t < cur_pts_ && t >= cur_pts_ - 10 * kSecond);
+        decoder_stale_ = false;
+    }
 
     for (;;) {
         if (!next_) {

@@ -837,6 +837,33 @@ FramePtr AudioMixer::next_graph() {
 
 FramePtr AudioMixer::next() { return direct_ ? next_direct() : next_graph(); }
 
+void AudioMixer::read_samples(std::int64_t sample, int n, float *out) {
+    if (n <= 0 || !out)
+        return;
+    std::memset(out, 0, sizeof(float) * std::size_t(n) * 2);
+    if (sample != pos_)
+        seek(av_rescale(sample, kSecond, kRate));
+    int got = 0;
+    std::vector<float> hold;
+    while (got < n) {
+        FramePtr f = next();
+        if (!f || f->nb_samples <= 0)
+            break;
+        const int take = std::min(n - got, f->nb_samples);
+        if (f->format == AV_SAMPLE_FMT_FLT) {
+            std::memcpy(out + got * 2, f->data[0], sizeof(float) * std::size_t(take) * 2);
+        } else if (f->format == AV_SAMPLE_FMT_FLTP) {
+            const float *l = reinterpret_cast<const float *>(f->extended_data[0]);
+            const float *r = reinterpret_cast<const float *>(f->extended_data[1]);
+            for (int i = 0; i < take; ++i) {
+                out[2 * (got + i)] = l[i];
+                out[2 * (got + i) + 1] = r[i];
+            }
+        }
+        got += take;
+    }
+}
+
 bool AudioMixer::set_track_volume(int track_id, double volume) {
     if (direct_)
         return project_.track(track_id) != nullptr;

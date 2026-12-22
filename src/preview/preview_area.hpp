@@ -27,9 +27,13 @@ public:
     // Takes the frame; it is uploaded at the next draw.
     void show_frame(lve::FramePtr frame);
     void show_compare(lve::FramePtr after, lve::FramePtr before, double split);
+    // Mixed-grade transition: grade each layer on the GPU, then mix.
+    void show_mixed(lve::FramePtr layer_a, lve::FramePtr layer_b, std::shared_ptr<const lve::Lut3D> lut_a,
+                    std::shared_ptr<const lve::Lut3D> lut_b, double mix);
     void set_overlay(const std::string &mode, double zebra_ire, int zebra_phase);
     // Live colour grade / LUT. Null turns the 3D LUT off.
     void set_lut(std::shared_ptr<const lve::Lut3D> lut);
+    bool mixed_gpu() const { return mixed_; }
     bool shaders_ok() const { return shaders_ok_; }
     double displayed_fps() const;
     long displayed() const { return displayed_; }
@@ -46,9 +50,11 @@ private:
     void upload(unsigned tex, int &tw, int &th, const AVFrame *f, int pbo_index);
     void upload_yuv(const AVFrame *f);
     void upload_lut();
+    void upload_lut_b();
     void bind_lut(unsigned prog);
-    unsigned program_ = 0, yuv_program_ = 0, nv12_program_ = 0, vao_ = 0, vbo_ = 0, tex_ = 0, tex_before_ = 0;
-    unsigned tex_y_ = 0, tex_u_ = 0, tex_v_ = 0, tex_uv_ = 0, tex_lut_ = 0;
+    unsigned program_ = 0, yuv_program_ = 0, nv12_program_ = 0, mixed_program_ = 0, vao_ = 0, vbo_ = 0, tex_ = 0,
+             tex_before_ = 0;
+    unsigned tex_y_ = 0, tex_u_ = 0, tex_v_ = 0, tex_uv_ = 0, tex_lut_ = 0, tex_lut_b_ = 0, tex_b_ = 0;
     bool yuv_ = false;
     bool nv12_ = false;
     int yuv_w_ = 0, yuv_h_ = 0;
@@ -59,8 +65,11 @@ private:
     int before_w_ = 0, before_h_ = 0;
     lve::FramePtr pending_;
     lve::FramePtr pending_before_;
+    lve::FramePtr pending_b_;
     bool compare_ = false;
+    bool mixed_ = false;
     double split_ = 0.5;
+    double mix_ = 0.5;
     std::string overlay_ = "off";
     double zebra_ire_ = 95;
     int zebra_phase_ = 0;
@@ -71,5 +80,9 @@ private:
     std::string renderer_;
     std::shared_ptr<const lve::Lut3D> lut_;
     std::shared_ptr<const lve::Lut3D> lut_uploaded_;
+    std::shared_ptr<const lve::Lut3D> lut_b_;
+    std::shared_ptr<const lve::Lut3D> lut_b_uploaded_;
     int lut_size_ = 0;
+    int lut_b_size_ = 0;
+    int tex_b_w_ = 0, tex_b_h_ = 0;
 };

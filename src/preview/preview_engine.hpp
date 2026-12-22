@@ -9,9 +9,11 @@
 // step. Frames that cannot be made in time are skipped. A seek (scrub)
 // always wins over playback.
 
+#include "../engine/audio_mixer.hpp"
 #include "../engine/compositor.hpp"
 #include "../engine/grade.hpp"
 #include "../engine/loudness.hpp"
+#include "../engine/shuttle_audio.hpp"
 #include "audio_output.hpp"
 #include "../engine/timeline.hpp"
 
@@ -30,6 +32,10 @@ struct PreviewFrame {
     FramePtr frame;  // RGBA
     FramePtr before;  // Before/After: the picture without clip effects
     std::shared_ptr<const Lut3D> lut;  // live 3D look, applied in the preview shader
+    std::shared_ptr<const Lut3D> lut_b;  // second layer look on a mixed-grade transition
+    FramePtr layer_a, layer_b;           // ungraded placed layers for the GPU mix
+    double mix = 0;                      // 0 = layer A, 1 = layer B
+    bool mixed_grade = false;
     double compare_split = 0.5;
     bool compare = false;
     Micros time = 0;
@@ -63,8 +69,9 @@ public:
     // New proxies are ready: reopen the decoders.
     void media_changed();
     long rebuilds() const { return rebuilds_.load(); }
-    // speed 1 plays with sound; 2, 4 and -1, -2, -4 (J/K/L) play silent.
+    // speed 1 plays with exact-sync sound; J/L shuttle speeds use ShuttleAudio.
     void play(double speed = 1.0);
+    bool shuttle_audio() const { return shuttle_audio_; }
     void pause();
     bool playing() const { return playing_; }
     double speed() const { return speed_; }
@@ -102,6 +109,7 @@ public:
 private:
     void run();
     void audio_run(Micros start);
+    void shuttle_run(Micros start, double speed);
     void stop_audio();
     void publish(PreviewFrame f);
 
@@ -160,6 +168,7 @@ private:
     std::atomic<float> meters_[2] = {{0.f}, {0.f}};
     LoudnessMeter loudness_;
     std::atomic<bool> sound_ok_{true};
+    std::atomic<bool> shuttle_audio_{false};
     std::mutex error_mutex_;
     std::string sound_error_;
 

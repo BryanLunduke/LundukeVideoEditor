@@ -50,6 +50,9 @@ struct AnalyzerStatus {
     double progress = 0;     // of the current file, 0..1
     int proxies_ready = 0;
     int proxies_wanted = 0;
+    bool stabilize = false;
+    std::string stabilize_current;
+    double stabilize_progress = 0;
 };
 
 // What finished for a media file. Thumbnails and peaks never need a
@@ -60,7 +63,8 @@ enum AnalyzeWhat : unsigned {
     AnalyzePeaks = 1u << 1,
     AnalyzeProxy = 1u << 2,
     AnalyzeConform = 1u << 3,
-    AnalyzeReload = 1u << 4,  // explicit decoder reopen (colour render, etc.)
+    AnalyzeReload = 1u << 4,     // explicit decoder reopen (colour render, etc.)
+    AnalyzeStabilize = 1u << 5,  // vidstab .trf ready: rebuild the preview graph
 };
 
 struct AnalyzeNotice {
@@ -74,7 +78,7 @@ struct MediaUpdate {
     std::vector<std::string> paths;
     bool has(unsigned flag) const { return (what & flag) != 0; }
     bool needs_preview_rebuild() const {
-        return has(AnalyzeProxy) || has(AnalyzeConform) || has(AnalyzeReload);
+        return has(AnalyzeProxy) || has(AnalyzeConform) || has(AnalyzeReload) || has(AnalyzeStabilize);
     }
     bool affects(const std::string &path) const {
         if (paths.empty())

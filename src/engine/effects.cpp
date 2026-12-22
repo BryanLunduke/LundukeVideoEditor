@@ -4,6 +4,7 @@
 
 #include "av.hpp"
 #include "media.hpp"
+#include "stabilize.hpp"
 
 #include <glib.h>
 #include <glib/gstdio.h>
@@ -135,102 +136,28 @@ std::string escape_filter_path(const std::string &p) {
     return o;
 }
 
-std::string stab_cache_path(const std::string &media) {
-    gchar *sum = g_compute_checksum_for_string(G_CHECKSUM_SHA1, media.c_str(), -1);
-    struct stat st {};
-    long long mtime = 0, size = 0;
-    if (stat(media.c_str(), &st) == 0) {
-        mtime = (long long)st.st_mtime;
-        size = (long long)st.st_size;
-    }
-    const char *base = g_get_user_cache_dir();
-    gchar *dir = g_build_filename(base ? base : "/tmp", "lunduke-video-editor", "stab", nullptr);
-    g_mkdir_with_parents(dir, 0755);
-    gchar *file = g_strdup_printf("%s/%s-%lld-%lld.trf", dir, sum ? sum : "x", mtime, size);
-    std::string out_path = file;
-    g_free(file);
-    g_free(dir);
-    g_free(sum);
-    return out_path;
-}
-
-// First pass of vidstab: write a transforms file for the whole media file.
-// PTS follow source time (1/30 s) so a trimmed clip can look up the same
-// transform as the untrimmed clip at that source time.
-bool write_vidstab(const std::string &media, const std::string &trf) {
-    if (g_file_test(trf.c_str(), G_FILE_TEST_EXISTS))
-        return true;
-    if (!filter_available("vidstabdetect"))
-        return false;
-    try {
-        VideoSource src(media);
-        AVFilterGraph *g = avfilter_graph_alloc();
-        char buf[768];
-        std::snprintf(buf, sizeof buf,
-                      "buffer@in=video_size=%dx%d:pix_fmt=%d:time_base=1/30:pixel_aspect=1/1,"
-                      "vidstabdetect=result=%s:shakiness=6:accuracy=8,buffersink@out",
-                      src.width(), src.height(), int(src.pix_fmt()), escape_filter_path(trf).c_str());
-        AVFilterInOut *ins = nullptr, *outs = nullptr;
-        int ret = avfilter_graph_parse_ptr(g, buf, &ins, &outs, nullptr);
-        avfilter_inout_free(&ins);
-        avfilter_inout_free(&outs);
-        if (ret >= 0)
-            ret = avfilter_graph_config(g, nullptr);
-        if (ret < 0) {
-            avfilter_graph_free(&g);
-            return false;
-        }
-        AVFilterContext *in = avfilter_graph_get_filter(g, "buffer@in");
-        AVFilterContext *out = avfilter_graph_get_filter(g, "buffersink@out");
-        const Micros dur = std::max<Micros>(src.duration(), kSecond / 10);
-        const Micros step = kSecond / 15;
-        FramePtr got = make_frame();
-        for (Micros t = 0; t < dur; t += step) {
-            const AVFrame *f = src.frame_at(t);
-            if (!f)
-                break;
-            FramePtr copy = ref_frame(f);
-            copy->pts = av_rescale(t, 30, kSecond);
-            if (av_buffersrc_add_frame_flags(in, copy.get(), 0) < 0)
-                break;
-            while (av_buffersink_get_frame(out, got.get()) >= 0)
-                av_frame_unref(got.get());
-        }
-        if (av_buffersrc_add_frame_flags(in, nullptr, 0) < 0) {
-            avfilter_graph_free(&g);
-            return g_file_test(trf.c_str(), G_FILE_TEST_EXISTS);
-        }
-        while (av_buffersink_get_frame(out, got.get()) >= 0)
-            av_frame_unref(got.get());
-        avfilter_graph_free(&g);
-        return g_file_test(trf.c_str(), G_FILE_TEST_EXISTS);
-    } catch (...) {
-        return false;
-    }
-}
-
-std::string stabilize_filter(const Effect &e, const Clip *clip) {
+std::string stabilize_filter(const Effect &e, const Clip *clip, bool preview) {
     const double s = std::clamp(effect_value(e, "strength") / 100.0, 0.0, 1.0);
     if (s < 0.01)
         return {};
+    auto deshake = [&]() -> std::string {
+        if (!filter_available("deshake"))
+            return {};
+        char buf[160];
+        const int rx = std::max(8, int(std::lround(8 + s * 24)));
+        std::snprintf(buf, sizeof buf, "deshake=rx=%d:ry=%d:edge=mirror:blocksize=8", rx, rx);
+        return buf;
+    };
     if (clip && !clip->path.empty() && filter_available("vidstabtransform") && filter_available("vidstabdetect")) {
-        static std::mutex mu;
-        static std::map<std::string, std::string> ready;
         std::string trf;
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            auto it = ready.find(clip->path);
-            if (it != ready.end())
-                trf = it->second;
-        }
-        if (trf.empty()) {
-            trf = stab_cache_path(clip->path);
-            if (write_vidstab(clip->path, trf)) {
-                std::lock_guard<std::mutex> lk(mu);
-                ready[clip->path] = trf;
-            } else {
-                trf.clear();
-            }
+        if (stabilize_ready(*clip)) {
+            trf = stabilize_trf_path(*clip);
+        } else if (preview) {
+            // Never block preview, thumbnails or the Effects gallery.
+            stabilize_request(*clip);
+            return deshake();
+        } else if (stabilize_ensure(*clip)) {
+            trf = stabilize_trf_path(*clip);
         }
         if (!trf.empty()) {
             char buf[512];
@@ -240,13 +167,7 @@ std::string stabilize_filter(const Effect &e, const Clip *clip) {
             return buf;
         }
     }
-    if (filter_available("deshake")) {
-        char buf[160];
-        const int rx = std::max(8, int(std::lround(8 + s * 24)));
-        std::snprintf(buf, sizeof buf, "deshake=rx=%d:ry=%d:edge=mirror:blocksize=8", rx, rx);
-        return buf;
-    }
-    return {};
+    return deshake();
 }
 
 }  // namespace
@@ -344,7 +265,7 @@ std::string video_filter(const Effect &e, double scale, int w, int h, const Clip
         return f;
     }
     if (e.type == "stabilize")
-        return stabilize_filter(e, clip);
+        return stabilize_filter(e, clip, preview);
     if (e.type == "vdenoise") {
         const double s = std::clamp(v("strength") / 100.0, 0.0, 1.0);
         const double t = std::clamp(v("temporal") / 100.0, 0.0, 1.0);

@@ -123,10 +123,21 @@ public:
     std::size_t open_decoders() const { return sources_.size(); }
     // Perf round 5B: the 3D LUT the last gpu_grade frame still needs, or null.
     std::shared_ptr<const Lut3D> preview_lut() const { return preview_lut_; }
+    // Mixed-grade transition: two layer looks for the GPU compositor.
+    bool mixed_gpu_grade() const { return mixed_gpu_; }
+    std::shared_ptr<const Lut3D> preview_lut_b() const { return preview_lut_b_; }
+    FramePtr preview_layer_a() const { return preview_layer_a_ ? ref_frame(preview_layer_a_.get()) : FramePtr{}; }
+    FramePtr preview_layer_b() const { return preview_layer_b_ ? ref_frame(preview_layer_b_.get()) : FramePtr{}; }
+    double preview_mix() const { return preview_mix_; }
+    int layer_pool_jobs() const { return layer_pool_jobs_; }
+    bool graph_cached_for(Micros t);
     // While playing forward: open the next clip that starts within `ahead`
     // of t on a helper thread, so its cut doesn't stall (P4). Cheap to call
     // every frame.
     void preroll(Micros t, Micros ahead);
+    // Reverse playback: preroll looks at the previous cut, and sources keep
+    // a GOP ring so backward steps do not re-decode.
+    void set_reverse(bool on) { reverse_ = on; }
     // Paths that could not be read.
     const std::set<std::string> &offline() const { return offline_paths_; }
     // The filter graph text for the segment at t (for logs and tests).
@@ -292,7 +303,31 @@ private:
     double zoom_of(const Clip &c) const;
     bool gpu_grade_frame(const std::vector<Layer> &layers, Micros t);
     std::shared_ptr<const Lut3D> preview_lut_;
+    std::shared_ptr<const Lut3D> preview_lut_b_;
     bool skip_grade_ = false;
+    bool mixed_gpu_ = false;
+    FramePtr preview_layer_a_, preview_layer_b_;
+    double preview_mix_ = 0;
+    bool reverse_ = false;
+    int layer_pool_jobs_ = 0;
+    void capture_mixed_layers(const std::vector<Layer> &layers, Micros t, const FramePtr &composite);
+    FramePtr place_layer_rgba(const Layer &layer, Micros t);
+
+    // Persistent workers for layered decode (no per-frame thread spawn).
+    struct LayerPool {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::vector<std::thread> threads;
+        std::function<void()> job;
+        int pending = 0;
+        int done = 0;
+        int gen = 0;
+        bool quit = false;
+        void start(int n);
+        void stop();
+        void run_n(int n, const std::function<void(int)> &fn);
+    };
+    LayerPool pool_;
 };
 
 }  // namespace lve

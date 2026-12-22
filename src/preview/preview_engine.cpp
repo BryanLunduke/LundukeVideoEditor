@@ -7,6 +7,7 @@
 
 #include "../engine/audio_mixer.hpp"
 #include "../engine/history.hpp"
+#include "../engine/shuttle_audio.hpp"
 #include "audio_output.hpp"
 
 #include <algorithm>
@@ -155,13 +156,19 @@ void PreviewEngine::play(double speed) {
         ++play_session_;
         ended_ = false;
     }
-    if (std::fabs(speed - 1.0) < 1e-6 && !uncapped_) {
+    shuttle_audio_ = false;
+    if (!uncapped_ && std::fabs(speed) > 1e-6) {
         audio_stop_ = false;
         audio_clock_ = start;
         audio_clock_wall_ = 0;
         audio_running_ = true;
         audio_seek_ = false;
-        audio_thread_ = std::thread([this, start] { audio_run(start); });
+        if (std::fabs(speed - 1.0) < 1e-6) {
+            audio_thread_ = std::thread([this, start] { audio_run(start); });
+        } else {
+            shuttle_audio_ = true;
+            audio_thread_ = std::thread([this, start, speed] { shuttle_run(start, speed); });
+        }
     }
     cv_.notify_all();
 }
@@ -344,6 +351,104 @@ void PreviewEngine::audio_run(Micros start) {
     // The stream stays open for the next play.
     meters_[0] = meters_[1] = 0.f;
     audio_running_ = false;
+}
+
+void PreviewEngine::shuttle_run(Micros start, double speed) {
+    Project snap;
+    {
+        std::lock_guard<std::mutex> lock(project_mutex_);
+        snap = project_;
+    }
+    std::unique_ptr<AudioMixer> mixer;
+    std::unique_ptr<ShuttleAudio> sh;
+    try {
+        mixer = std::make_unique<AudioMixer>(snap, AV_SAMPLE_FMT_FLT, 1024);
+        const std::int64_t len = av_rescale(std::max<Micros>(0, snap.duration()), AudioMixer::kRate, kSecond);
+        sh = std::make_unique<ShuttleAudio>(*mixer, len);
+        sh->start(double(av_rescale(start, AudioMixer::kRate, kSecond)), speed);
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "preview shuttle: %s\n", e.what());
+        audio_running_ = false;
+        shuttle_audio_ = false;
+        return;
+    }
+    if (warm_thread_.joinable())
+        warm_thread_.join();
+    AudioOutput &out = out_;
+    bool device = out.is_open() && !out_failed_;
+    if (!device && !out_failed_) {
+        std::string err;
+        device = out.open(&err);
+        if (!device) {
+            out_failed_ = true;
+            std::lock_guard<std::mutex> lock(error_mutex_);
+            sound_error_ = err;
+        }
+    }
+    sound_ok_ = device;
+    std::int64_t base_written = out.written();
+    const Micros duration = snap.duration();
+    std::int64_t wall0 = now_us();
+    std::int64_t written = 0;
+    std::vector<float> buf(2048, 0.f);
+    const int block = 1024;
+    while (!audio_stop_) {
+        {
+            std::lock_guard<std::mutex> lock(project_mutex_);
+            if (project_.revision() != snap.revision()) {
+                snap = project_;
+                mixer->project_changed();
+            }
+        }
+        if (audio_seek_.exchange(false)) {
+            start = audio_seek_to_;
+            sh->start(double(av_rescale(start, AudioMixer::kRate, kSecond)), speed);
+            base_written = out.written();
+            wall0 = now_us();
+            written = 0;
+            audio_clock_ = start;
+        }
+        sh->render(buf.data(), block);
+        const float vol = monitor_volume_;
+        if (vol < 0.999f)
+            for (int i = 0; i < block * 2; ++i)
+                buf[std::size_t(i)] *= vol;
+        float pk0 = 0, pk1 = 0;
+        for (int i = 0; i < block; ++i) {
+            pk0 = std::max(pk0, std::fabs(buf[std::size_t(2 * i)]));
+            pk1 = std::max(pk1, std::fabs(buf[std::size_t(2 * i + 1)]));
+        }
+        meters_[0] = pk0 * vol;
+        meters_[1] = pk1 * vol;
+        if (device && !out.write(buf.data(), block)) {
+            device = false;
+            sound_ok_ = false;
+        }
+        written += block;
+        std::int64_t played;
+        if (device) {
+            played = std::max<std::int64_t>(0, out.played() - base_written);
+        } else {
+            const std::int64_t due = wall0 + av_rescale(written, kSecond, AudioMixer::kRate);
+            const std::int64_t wait = due - now_us() - 20000;
+            if (wait > 0)
+                std::this_thread::sleep_for(std::chrono::microseconds(wait));
+            played = std::min(written, av_rescale(now_us() - wall0, AudioMixer::kRate, kSecond));
+        }
+        if (audio_seek_)
+            continue;
+        audio_clock_ = start + Micros(std::llround(double(av_rescale(played, kSecond, AudioMixer::kRate)) * speed));
+        audio_clock_wall_ = now_us();
+        if (sh->ended())
+            break;
+        if (speed > 0 && audio_clock_ > duration + kSecond / 4)
+            break;
+        if (speed < 0 && audio_clock_ < -kSecond / 4)
+            break;
+    }
+    meters_[0] = meters_[1] = 0.f;
+    audio_running_ = false;
+    shuttle_audio_ = false;
 }
 
 void PreviewEngine::run() {
@@ -543,6 +648,13 @@ void PreviewEngine::run() {
             comp_->set_keyframe_scrub(keyframes);
             out.frame = comp_->render(t);
             out.lut = comp_->preview_lut();
+            out.mixed_grade = comp_->mixed_gpu_grade();
+            if (out.mixed_grade) {
+                out.lut_b = comp_->preview_lut_b();
+                out.layer_a = comp_->preview_layer_a();
+                out.layer_b = comp_->preview_layer_b();
+                out.mix = comp_->preview_mix();
+            }
             comp_->set_keyframe_scrub(false);
             if (compare && !playing_ && out.frame) {
                 FramePtr b = before_->render(t);
@@ -571,8 +683,10 @@ void PreviewEngine::run() {
         position_ = t;
         // Open the next clip before its cut (review-1 P4). Not in the
         // uncapped bench mode, which measures raw rendering.
-        if (playing_ && speed > 0 && !stop_now && !uncapped_)
+        if (playing_ && speed != 0 && !stop_now && !uncapped_) {
+            comp_->set_reverse(speed < 0);
             comp_->preroll(t, kSecond + kSecond / 2);
+        }
         last_frame = preview_frame_at(snapshot_, t);
         if (stop_now) {
             playing_ = false;

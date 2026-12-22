@@ -168,6 +168,70 @@ uniform sampler2D tex;
 void main() { color = vec4(texture(tex, v_uv).rgb, 1.0); }
 )";
 
+std::string frag_mixed() {
+    return std::string(R"(#version 150
+in vec2 v_uv;
+out vec4 color;
+uniform sampler2D tex;
+uniform sampler2D tex_b;
+uniform sampler3D lut;
+uniform sampler3D lut_b;
+uniform int lut_on;
+uniform int lut_b_on;
+uniform float lut_size;
+uniform float lut_b_size;
+uniform float mixv;
+)") + R"(
+vec3 lut_sample_n(sampler3D s, ivec3 p) { return texelFetch(s, p, 0).rgb; }
+vec3 apply_lut_n(vec3 c, sampler3D s, int on, float n) {
+    if (on == 0)
+        return c;
+    vec3 f = clamp(c, 0.0, 1.0) * (n - 1.0);
+    vec3 i0 = min(floor(f), vec3(n - 2.0));
+    vec3 t = f - i0;
+    ivec3 p0 = ivec3(i0);
+    vec3 c000 = lut_sample_n(s, p0);
+    vec3 c111 = lut_sample_n(s, p0 + ivec3(1, 1, 1));
+    vec3 o;
+    if (t.r >= t.g) {
+        if (t.g >= t.b) {
+            vec3 c100 = lut_sample_n(s, p0 + ivec3(1, 0, 0));
+            vec3 c110 = lut_sample_n(s, p0 + ivec3(1, 1, 0));
+            o = c000 + t.r * (c100 - c000) + t.g * (c110 - c100) + t.b * (c111 - c110);
+        } else if (t.r >= t.b) {
+            vec3 c100 = lut_sample_n(s, p0 + ivec3(1, 0, 0));
+            vec3 c101 = lut_sample_n(s, p0 + ivec3(1, 0, 1));
+            o = c000 + t.r * (c100 - c000) + t.b * (c101 - c100) + t.g * (c111 - c101);
+        } else {
+            vec3 c001 = lut_sample_n(s, p0 + ivec3(0, 0, 1));
+            vec3 c101 = lut_sample_n(s, p0 + ivec3(1, 0, 1));
+            o = c000 + t.b * (c001 - c000) + t.r * (c101 - c001) + t.g * (c111 - c101);
+        }
+    } else {
+        if (t.r >= t.b) {
+            vec3 c010 = lut_sample_n(s, p0 + ivec3(0, 1, 0));
+            vec3 c110 = lut_sample_n(s, p0 + ivec3(1, 1, 0));
+            o = c000 + t.g * (c010 - c000) + t.r * (c110 - c010) + t.b * (c111 - c110);
+        } else if (t.g >= t.b) {
+            vec3 c010 = lut_sample_n(s, p0 + ivec3(0, 1, 0));
+            vec3 c011 = lut_sample_n(s, p0 + ivec3(0, 1, 1));
+            o = c000 + t.g * (c010 - c000) + t.b * (c011 - c010) + t.r * (c111 - c011);
+        } else {
+            vec3 c001 = lut_sample_n(s, p0 + ivec3(0, 0, 1));
+            vec3 c011 = lut_sample_n(s, p0 + ivec3(0, 1, 1));
+            o = c000 + t.b * (c001 - c000) + t.g * (c011 - c001) + t.r * (c111 - c011);
+        }
+    }
+    return o;
+}
+void main() {
+    vec3 a = apply_lut_n(texture(tex, v_uv).rgb, lut, lut_on, lut_size);
+    vec3 b = apply_lut_n(texture(tex_b, v_uv).rgb, lut_b, lut_b_on, lut_b_size);
+    color = vec4(mix(a, b, clamp(mixv, 0.0, 1.0)), 1.0);
+}
+)";
+}
+
 unsigned compile(unsigned type, const char *src) {
     unsigned s = glCreateShader(type);
     glShaderSource(s, 1, &src, nullptr);
@@ -277,6 +341,8 @@ void PreviewArea::on_realize() {
     yuv_program_ = link_program(yuv.c_str());
     const std::string nv = frag_nv12();
     nv12_program_ = link_program(nv.c_str());
+    const std::string mx = frag_mixed();
+    mixed_program_ = link_program(mx.c_str());
     if (!program_) {
         std::fprintf(stderr, "preview: no usable GL program\n");
         return;
@@ -291,6 +357,8 @@ void PreviewArea::on_realize() {
     glGenTextures(1, &tex_v_);
     glGenTextures(1, &tex_uv_);
     glGenTextures(1, &tex_lut_);
+    glGenTextures(1, &tex_lut_b_);
+    glGenTextures(1, &tex_b_);
     for (unsigned t : {tex_, tex_before_, tex_y_, tex_u_, tex_v_, tex_uv_}) {
         glBindTexture(GL_TEXTURE_2D, t);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -298,12 +366,19 @@ void PreviewArea::on_realize() {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
-    glBindTexture(GL_TEXTURE_3D, tex_lut_);
-    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+    for (unsigned t3 : {tex_lut_, tex_lut_b_}) {
+        glBindTexture(GL_TEXTURE_3D, t3);
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+    }
+    glBindTexture(GL_TEXTURE_2D, tex_b_);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     pbo_ok_ = epoxy_has_gl_extension("GL_ARB_pixel_buffer_object") || epoxy_gl_version() >= 21;
     if (pbo_ok_) {
         glGenBuffers(2, pbo_);
@@ -321,10 +396,14 @@ void PreviewArea::on_unrealize() {
         glDeleteTextures(1, &tex_v_);
         glDeleteTextures(1, &tex_uv_);
         glDeleteTextures(1, &tex_lut_);
+        glDeleteTextures(1, &tex_lut_b_);
+        glDeleteTextures(1, &tex_b_);
         if (yuv_program_)
             glDeleteProgram(yuv_program_);
         if (nv12_program_)
             glDeleteProgram(nv12_program_);
+        if (mixed_program_)
+            glDeleteProgram(mixed_program_);
         if (pbo_ok_) {
             glDeleteBuffers(2, pbo_);
             glDeleteBuffers(2, pbo_yuv_);
@@ -339,7 +418,22 @@ void PreviewArea::on_unrealize() {
 void PreviewArea::show_frame(lve::FramePtr frame) {
     pending_ = std::move(frame);
     pending_before_.reset();
+    pending_b_.reset();
     compare_ = false;
+    mixed_ = false;
+    queue_render();
+}
+
+void PreviewArea::show_mixed(lve::FramePtr layer_a, lve::FramePtr layer_b, std::shared_ptr<const lve::Lut3D> lut_a,
+                             std::shared_ptr<const lve::Lut3D> lut_b, double mix) {
+    pending_ = std::move(layer_a);
+    pending_b_ = std::move(layer_b);
+    pending_before_.reset();
+    compare_ = false;
+    mixed_ = bool(pending_ && pending_b_);
+    lut_ = std::move(lut_a);
+    lut_b_ = std::move(lut_b);
+    mix_ = std::clamp(mix, 0.0, 1.0);
     queue_render();
 }
 
@@ -362,6 +456,22 @@ void PreviewArea::upload_lut() {
     glTexImage3D(GL_TEXTURE_3D, 0, GL_RGB32F, n, n, n, 0, GL_RGB, GL_FLOAT, lut_->rgb.data());
     lut_size_ = n;
     lut_uploaded_ = lut_;
+}
+
+void PreviewArea::upload_lut_b() {
+    if (!lut_b_ || lut_b_->size < 2 || lut_b_->rgb.size() < std::size_t(lut_b_->size) * lut_b_->size * lut_b_->size * 3) {
+        lut_b_size_ = 0;
+        lut_b_uploaded_.reset();
+        return;
+    }
+    if (lut_b_uploaded_ == lut_b_ && lut_b_size_ == lut_b_->size)
+        return;
+    const int n = lut_b_->size;
+    glBindTexture(GL_TEXTURE_3D, tex_lut_b_);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage3D(GL_TEXTURE_3D, 0, GL_RGB32F, n, n, n, 0, GL_RGB, GL_FLOAT, lut_b_->rgb.data());
+    lut_b_size_ = n;
+    lut_b_uploaded_ = lut_b_;
 }
 
 void PreviewArea::bind_lut(unsigned prog) {
@@ -399,7 +509,9 @@ void PreviewArea::upload_yuv(const AVFrame *f) {
 void PreviewArea::show_compare(lve::FramePtr after, lve::FramePtr before, double split) {
     pending_ = std::move(after);
     pending_before_ = std::move(before);
+    pending_b_.reset();
     compare_ = bool(pending_before_);
+    mixed_ = false;
     split_ = std::clamp(split, 0.0, 1.0);
     queue_render();
 }
@@ -460,7 +572,13 @@ bool PreviewArea::on_render(const Glib::RefPtr<Gdk::GLContext> &) {
     const bool fresh = bool(pending_);
     if (pending_) {
         const int fmt = pending_->format;
-        if ((yuv_program_ || nv12_program_) && !compare_ &&
+        if (mixed_ && pending_b_) {
+            yuv_ = false;
+            nv12_ = false;
+            upload(tex_, tex_w_, tex_h_, pending_.get(), pbo_i_);
+            pbo_i_ ^= 1;
+            upload(tex_b_, tex_b_w_, tex_b_h_, pending_b_.get(), pbo_i_);
+        } else if ((yuv_program_ || nv12_program_) && !compare_ &&
             (fmt == AV_PIX_FMT_YUV420P || fmt == AV_PIX_FMT_YUVJ420P || fmt == AV_PIX_FMT_NV12)) {
             upload_yuv(pending_.get());
         } else {
@@ -473,8 +591,10 @@ bool PreviewArea::on_render(const Glib::RefPtr<Gdk::GLContext> &) {
         }
         pending_.reset();
         pending_before_.reset();
+        pending_b_.reset();
     }
     upload_lut();
+    upload_lut_b();
     if (tex_w_ == 0)
         return true;
 
@@ -491,6 +611,46 @@ bool PreviewArea::on_render(const Glib::RefPtr<Gdk::GLContext> &) {
         float(qw),  float(qh),  1.f, 0.f,
     };
     unsigned prog = program_;
+    if (mixed_ && mixed_program_) {
+        prog = mixed_program_;
+        glUseProgram(prog);
+        glBindVertexArray(vao_);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+        glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STREAM_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), nullptr);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), reinterpret_cast<void *>(2 * sizeof(float)));
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, tex_);
+        glUniform1i(glGetUniformLocation(prog, "tex"), 0);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, tex_b_);
+        glUniform1i(glGetUniformLocation(prog, "tex_b"), 1);
+        glActiveTexture(GL_TEXTURE3);
+        glBindTexture(GL_TEXTURE_3D, tex_lut_);
+        glUniform1i(glGetUniformLocation(prog, "lut"), 3);
+        glUniform1i(glGetUniformLocation(prog, "lut_on"), lut_size_ >= 2 ? 1 : 0);
+        glUniform1f(glGetUniformLocation(prog, "lut_size"), float(std::max(2, lut_size_)));
+        glActiveTexture(GL_TEXTURE4);
+        glBindTexture(GL_TEXTURE_3D, tex_lut_b_);
+        glUniform1i(glGetUniformLocation(prog, "lut_b"), 4);
+        glUniform1i(glGetUniformLocation(prog, "lut_b_on"), lut_b_size_ >= 2 ? 1 : 0);
+        glUniform1f(glGetUniformLocation(prog, "lut_b_size"), float(std::max(2, lut_b_size_)));
+        glUniform1f(glGetUniformLocation(prog, "mixv"), float(mix_));
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glBindVertexArray(0);
+        if (fresh) {
+            ++displayed_;
+            const auto now = std::chrono::steady_clock::now();
+            recent_.push_back(now);
+            while (!recent_.empty() && now - recent_.front() > std::chrono::seconds(1))
+                recent_.pop_front();
+            if (on_drawn)
+                on_drawn();
+        }
+        return true;
+    }
     if (yuv_ && !compare_) {
         if (nv12_ && nv12_program_)
             prog = nv12_program_;
