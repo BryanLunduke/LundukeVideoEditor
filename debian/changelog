@@ -1,3 +1,15 @@
+lunduke-video-editor (0.6.0~perf-5c) UNRELEASED; urgency=medium
+
+  * Performance round 5C (dev/test build):
+    - Smart-copy export covers In/Out ranges, soft subtitles, chapters,
+      HEVC and ProRes when the source matches the target.
+    - Untouched AAC audio is stream-copied; processed mixes still encode.
+    - Mid-GOP cuts re-encode only the boundary GOPs and copy the middle.
+    - Keyframe and stream probes are cached per source path, mtime and size.
+    - LVE_NO_SMART_COPY=1 still forces a full re-encode.
+
+ -- LCOS <lcos@lunduke.com>  Mon, 21 Dec 2026 20:00:00 +0000
+
 lunduke-video-editor (0.6.0~perf-5b) UNRELEASED; urgency=medium
 
   * Performance round 5B (dev/test build):

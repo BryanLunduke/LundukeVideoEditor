@@ -1,7 +1,7 @@
 project(
   'lunduke-video-editor',
   'cpp',
-  version: '0.6.0~perf-5b',
+  version: '0.6.0~perf-5c',
   license: 'GPL-3.0-or-later',
   meson_version: '>=0.56.0',
   default_options: [
@@ -561,6 +561,23 @@ test_perf_round5b = executable(
   install: false,
 )
 test('perf_round5b', test_perf_round5b, timeout: 180)
+
+# Perf round 5C: wider smart-copy, AAC passthrough, partial smart rendering.
+test_perf_round5c = executable(
+  'test_perf_round5c',
+  files('tests/test_perf_round5c.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('perf_round5c', test_perf_round5c, timeout: 300)
+
+bench_perf_round5c = executable(
+  'bench_perf_round5c',
+  files('tests/bench_perf_round5c.cpp'),
+  dependencies: [engine_dep],
+  build_by_default: false,
+  install: false,
+)
 
 bench_perf_round5b = executable(
   'bench_perf_round5b',
