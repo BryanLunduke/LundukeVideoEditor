@@ -22,6 +22,8 @@ public:
 
     // Play from source sample `pos` at `speed` (negative = backwards).
     void start(double pos, double speed);
+    // Drop the cached one-second window so the next render re-reads the mix.
+    void invalidate();
     // n stereo frames (2n floats). Past either end the rest is silence and
     // ended() turns true. Returns the frames that were real sound.
     int render(float *out, int n);

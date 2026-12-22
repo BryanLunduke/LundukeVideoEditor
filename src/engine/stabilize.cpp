@@ -443,7 +443,7 @@ void note_conform_ready(const std::string &file, bool ready) {
     h.conform_ready[file] = ready;
 }
 
-HeavyCache clip_heavy_cache(const Clip &c) {
+HeavyCache clip_heavy_cache(const Clip &c, double project_fps) {
     Hub &h = hub();
     if (clip_wants_stabilize(c)) {
         const std::string key = stabilize_key(c);
@@ -460,16 +460,16 @@ HeavyCache clip_heavy_cache(const Clip &c) {
         return stabilize_ready(c) ? HeavyCache::Ready : HeavyCache::Missing;
     }
     if (clip_wants_flow(c)) {
-        if (flow_ready(c, 0))
+        if (flow_ready(c, project_fps))
             return HeavyCache::Ready;
         return flow_running(c) ? HeavyCache::Running : HeavyCache::Missing;
     }
     return HeavyCache::None;
 }
 
-double clip_heavy_progress(const Clip &c) {
+double clip_heavy_progress(const Clip &c, double project_fps) {
     if (clip_wants_flow(c)) {
-        if (flow_ready(c, 0))
+        if (flow_ready(c, project_fps))
             return 1;
         return flow_status().progress;
     }
@@ -563,9 +563,13 @@ FlowHub &flow_hub() {
     return h;
 }
 
-std::string flow_clip_id(const Clip &c) {
+std::string flow_clip_id(const Clip &c, double project_fps) {
+    const double pf = project_fps > 1 ? project_fps : flow_hub().last_fps;
+    char fps[32];
+    std::snprintf(fps, sizeof fps, "%.6f", pf);
     return c.path + "|flow|" + std::to_string(c.in) + "|" + std::to_string(c.out) + "|" +
-           std::to_string(c.interp.motion) + "|" + std::to_string(c.speed);
+           std::to_string(c.interp.motion) + "|" + std::to_string(c.speed) + "|" + fps + "|" +
+           std::to_string(c.interp.field) + "|" + std::to_string(c.hold);
 }
 
 bool plan_for_clip(const Clip &c, double project_fps, ConformPlan &plan) {
@@ -602,7 +606,13 @@ void FlowHub::run() {
             stop_current = false;
         }
         std::string err;
-        const bool ok = render_conform_cache(job.path, job.plan, [this](double f) { progress_ = f; }, &stop_current, &err);
+        const bool ok = render_conform_cache(
+            job.path, job.plan,
+            [this](double f) {
+                std::lock_guard<std::mutex> lock(mu);
+                progress_ = f;
+            },
+            &stop_current, &err);
         std::function<void(const std::string &)> note;
         {
             std::lock_guard<std::mutex> lock(mu);
@@ -635,7 +645,7 @@ void flow_request(const Clip &c, double project_fps) {
         FlowHub &h = flow_hub();
         std::lock_guard<std::mutex> lock(h.mu);
         h.ready[plan.cache] = true;
-        h.clip_key[flow_clip_id(c)] = plan.cache;
+        h.clip_key[flow_clip_id(c, project_fps)] = plan.cache;
         if (project_fps > 1)
             h.last_fps = project_fps;
         note_conform_ready(plan.cache, true);
@@ -645,7 +655,7 @@ void flow_request(const Clip &c, double project_fps) {
     std::lock_guard<std::mutex> lock(h.mu);
     if (project_fps > 1)
         h.last_fps = project_fps;
-    h.clip_key[flow_clip_id(c)] = plan.cache;
+    h.clip_key[flow_clip_id(c, project_fps)] = plan.cache;
     if (h.ready[plan.cache] || h.running.count(plan.cache))
         return;
     for (const auto &q : h.queue)
@@ -664,9 +674,10 @@ bool flow_ready(const Clip &c, double project_fps) {
     if (!clip_wants_flow(c))
         return true;
     FlowHub &h = flow_hub();
+    const std::string id = flow_clip_id(c, project_fps);
     {
         std::lock_guard<std::mutex> lock(h.mu);
-        auto it = h.clip_key.find(flow_clip_id(c));
+        auto it = h.clip_key.find(id);
         if (it != h.clip_key.end()) {
             if (h.ready[it->second])
                 return true;
@@ -682,7 +693,7 @@ bool flow_ready(const Clip &c, double project_fps) {
         return false;
     const bool exists = g_file_test(plan.cache.c_str(), G_FILE_TEST_EXISTS);
     std::lock_guard<std::mutex> lock(h.mu);
-    h.clip_key[flow_clip_id(c)] = plan.cache;
+    h.clip_key[id] = plan.cache;
     if (exists)
         h.ready[plan.cache] = true;
     return exists;
@@ -771,7 +782,7 @@ bool flow_running(const Clip &c) {
         return false;
     FlowHub &h = flow_hub();
     std::lock_guard<std::mutex> lock(h.mu);
-    auto it = h.clip_key.find(flow_clip_id(c));
+    auto it = h.clip_key.find(flow_clip_id(c, h.last_fps));
     if (it == h.clip_key.end())
         return !h.current_key.empty() || !h.queue.empty();
     if (h.running.count(it->second))

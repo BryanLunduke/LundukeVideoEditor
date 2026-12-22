@@ -192,6 +192,7 @@ private:
     std::condition_variable import_cv_;
     std::map<std::string, std::vector<std::function<void(bool, std::string)>>> import_waiters_;
     std::set<std::string> active_import_probes_;  // paths whose probe is queued or running
+    std::set<std::string> load_pending_;          // pending stubs that came from the opened file
     std::atomic<int> import_jobs_{0};
     std::atomic<int> import_unapplied_{0};
     std::atomic<std::uint64_t> import_gen_{1};

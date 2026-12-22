@@ -181,6 +181,9 @@ uniform int lut_b_on;
 uniform float lut_size;
 uniform float lut_b_size;
 uniform float mixv;
+uniform sampler3D lut_post;
+uniform int lut_post_on;
+uniform float lut_post_size;
 )") + R"(
 vec3 lut_sample_n(sampler3D s, ivec3 p) { return texelFetch(s, p, 0).rgb; }
 vec3 apply_lut_n(vec3 c, sampler3D s, int on, float n) {
@@ -225,9 +228,14 @@ vec3 apply_lut_n(vec3 c, sampler3D s, int on, float n) {
     return o;
 }
 void main() {
-    vec3 a = apply_lut_n(texture(tex, v_uv).rgb, lut, lut_on, lut_size);
-    vec3 b = apply_lut_n(texture(tex_b, v_uv).rgb, lut_b, lut_b_on, lut_b_size);
-    color = vec4(mix(a, b, clamp(mixv, 0.0, 1.0)), 1.0);
+    vec4 ta = texture(tex, v_uv);
+    vec4 tb = texture(tex_b, v_uv);
+    vec3 a = apply_lut_n(ta.rgb, lut, lut_on, lut_size);
+    vec3 b = apply_lut_n(tb.rgb, lut_b, lut_b_on, lut_b_size);
+    vec3 rgb = a * ta.a;
+    rgb = b * tb.a + rgb * (1.0 - tb.a);
+    rgb = apply_lut_n(rgb, lut_post, lut_post_on, lut_post_size);
+    color = vec4(rgb, 1.0);
 }
 )";
 }
@@ -358,6 +366,7 @@ void PreviewArea::on_realize() {
     glGenTextures(1, &tex_uv_);
     glGenTextures(1, &tex_lut_);
     glGenTextures(1, &tex_lut_b_);
+    glGenTextures(1, &tex_lut_post_);
     glGenTextures(1, &tex_b_);
     for (unsigned t : {tex_, tex_before_, tex_y_, tex_u_, tex_v_, tex_uv_}) {
         glBindTexture(GL_TEXTURE_2D, t);
@@ -366,7 +375,7 @@ void PreviewArea::on_realize() {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
-    for (unsigned t3 : {tex_lut_, tex_lut_b_}) {
+    for (unsigned t3 : {tex_lut_, tex_lut_b_, tex_lut_post_}) {
         glBindTexture(GL_TEXTURE_3D, t3);
         glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -397,6 +406,7 @@ void PreviewArea::on_unrealize() {
         glDeleteTextures(1, &tex_uv_);
         glDeleteTextures(1, &tex_lut_);
         glDeleteTextures(1, &tex_lut_b_);
+        glDeleteTextures(1, &tex_lut_post_);
         glDeleteTextures(1, &tex_b_);
         if (yuv_program_)
             glDeleteProgram(yuv_program_);
@@ -425,7 +435,8 @@ void PreviewArea::show_frame(lve::FramePtr frame) {
 }
 
 void PreviewArea::show_mixed(lve::FramePtr layer_a, lve::FramePtr layer_b, std::shared_ptr<const lve::Lut3D> lut_a,
-                             std::shared_ptr<const lve::Lut3D> lut_b, double mix) {
+                             std::shared_ptr<const lve::Lut3D> lut_b, double mix,
+                             std::shared_ptr<const lve::Lut3D> lut_post) {
     pending_ = std::move(layer_a);
     pending_b_ = std::move(layer_b);
     pending_before_.reset();
@@ -433,6 +444,7 @@ void PreviewArea::show_mixed(lve::FramePtr layer_a, lve::FramePtr layer_b, std::
     mixed_ = bool(pending_ && pending_b_);
     lut_ = std::move(lut_a);
     lut_b_ = std::move(lut_b);
+    lut_post_ = std::move(lut_post);
     mix_ = std::clamp(mix, 0.0, 1.0);
     queue_render();
 }
@@ -472,6 +484,23 @@ void PreviewArea::upload_lut_b() {
     glTexImage3D(GL_TEXTURE_3D, 0, GL_RGB32F, n, n, n, 0, GL_RGB, GL_FLOAT, lut_b_->rgb.data());
     lut_b_size_ = n;
     lut_b_uploaded_ = lut_b_;
+}
+
+void PreviewArea::upload_lut_post() {
+    if (!lut_post_ || lut_post_->size < 2 ||
+        lut_post_->rgb.size() < std::size_t(lut_post_->size) * lut_post_->size * lut_post_->size * 3) {
+        lut_post_size_ = 0;
+        lut_post_uploaded_.reset();
+        return;
+    }
+    if (lut_post_uploaded_ == lut_post_ && lut_post_size_ == lut_post_->size)
+        return;
+    const int n = lut_post_->size;
+    glBindTexture(GL_TEXTURE_3D, tex_lut_post_);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage3D(GL_TEXTURE_3D, 0, GL_RGB32F, n, n, n, 0, GL_RGB, GL_FLOAT, lut_post_->rgb.data());
+    lut_post_size_ = n;
+    lut_post_uploaded_ = lut_post_;
 }
 
 void PreviewArea::bind_lut(unsigned prog) {
@@ -595,6 +624,7 @@ bool PreviewArea::on_render(const Glib::RefPtr<Gdk::GLContext> &) {
     }
     upload_lut();
     upload_lut_b();
+    upload_lut_post();
     if (tex_w_ == 0)
         return true;
 
@@ -637,6 +667,11 @@ bool PreviewArea::on_render(const Glib::RefPtr<Gdk::GLContext> &) {
         glUniform1i(glGetUniformLocation(prog, "lut_b"), 4);
         glUniform1i(glGetUniformLocation(prog, "lut_b_on"), lut_b_size_ >= 2 ? 1 : 0);
         glUniform1f(glGetUniformLocation(prog, "lut_b_size"), float(std::max(2, lut_b_size_)));
+        glActiveTexture(GL_TEXTURE5);
+        glBindTexture(GL_TEXTURE_3D, tex_lut_post_);
+        glUniform1i(glGetUniformLocation(prog, "lut_post"), 5);
+        glUniform1i(glGetUniformLocation(prog, "lut_post_on"), lut_post_size_ >= 2 ? 1 : 0);
+        glUniform1f(glGetUniformLocation(prog, "lut_post_size"), float(std::max(2, lut_post_size_)));
         glUniform1f(glGetUniformLocation(prog, "mixv"), float(mix_));
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         glBindVertexArray(0);

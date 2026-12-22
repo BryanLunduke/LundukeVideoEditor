@@ -29,7 +29,8 @@ public:
     void show_compare(lve::FramePtr after, lve::FramePtr before, double split);
     // Mixed-grade transition: grade each layer on the GPU, then mix.
     void show_mixed(lve::FramePtr layer_a, lve::FramePtr layer_b, std::shared_ptr<const lve::Lut3D> lut_a,
-                    std::shared_ptr<const lve::Lut3D> lut_b, double mix);
+                    std::shared_ptr<const lve::Lut3D> lut_b, double mix,
+                    std::shared_ptr<const lve::Lut3D> lut_post = {});
     void set_overlay(const std::string &mode, double zebra_ire, int zebra_phase);
     // Live colour grade / LUT. Null turns the 3D LUT off.
     void set_lut(std::shared_ptr<const lve::Lut3D> lut);
@@ -51,10 +52,11 @@ private:
     void upload_yuv(const AVFrame *f);
     void upload_lut();
     void upload_lut_b();
+    void upload_lut_post();
     void bind_lut(unsigned prog);
     unsigned program_ = 0, yuv_program_ = 0, nv12_program_ = 0, mixed_program_ = 0, vao_ = 0, vbo_ = 0, tex_ = 0,
              tex_before_ = 0;
-    unsigned tex_y_ = 0, tex_u_ = 0, tex_v_ = 0, tex_uv_ = 0, tex_lut_ = 0, tex_lut_b_ = 0, tex_b_ = 0;
+    unsigned tex_y_ = 0, tex_u_ = 0, tex_v_ = 0, tex_uv_ = 0, tex_lut_ = 0, tex_lut_b_ = 0, tex_lut_post_ = 0, tex_b_ = 0;
     bool yuv_ = false;
     bool nv12_ = false;
     int yuv_w_ = 0, yuv_h_ = 0;
@@ -82,7 +84,10 @@ private:
     std::shared_ptr<const lve::Lut3D> lut_uploaded_;
     std::shared_ptr<const lve::Lut3D> lut_b_;
     std::shared_ptr<const lve::Lut3D> lut_b_uploaded_;
+    std::shared_ptr<const lve::Lut3D> lut_post_;
+    std::shared_ptr<const lve::Lut3D> lut_post_uploaded_;
     int lut_size_ = 0;
     int lut_b_size_ = 0;
+    int lut_post_size_ = 0;
     int tex_b_w_ = 0, tex_b_h_ = 0;
 };

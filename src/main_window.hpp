@@ -208,6 +208,8 @@ private:
     Gtk::MenuItem *scopes_item_ = nullptr, *zebras_item_ = nullptr, *false_item_ = nullptr;
     Gtk::RadioMenuItem *mode_simple_item_ = nullptr, *mode_advanced_item_ = nullptr;
     Gtk::Button *search_btn_ = nullptr;
+    Gtk::Button *export_btn_ = nullptr;
+    Gtk::Box toolbar_row_{Gtk::ORIENTATION_HORIZONTAL, 0};
     Gtk::Button export_chip_;
     std::thread sample_thread_;
     std::string sample_result_;

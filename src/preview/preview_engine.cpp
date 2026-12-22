@@ -398,6 +398,7 @@ void PreviewEngine::shuttle_run(Micros start, double speed) {
             if (project_.revision() != snap.revision()) {
                 snap = project_;
                 mixer->project_changed();
+                sh->invalidate();
             }
         }
         if (audio_seek_.exchange(false)) {
@@ -651,6 +652,7 @@ void PreviewEngine::run() {
             out.mixed_grade = comp_->mixed_gpu_grade();
             if (out.mixed_grade) {
                 out.lut_b = comp_->preview_lut_b();
+                out.lut_post = comp_->preview_lut_post();
                 out.layer_a = comp_->preview_layer_a();
                 out.layer_b = comp_->preview_layer_b();
                 out.mix = comp_->preview_mix();

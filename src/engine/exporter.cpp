@@ -807,7 +807,7 @@ bool encode_video_range(CopyMuxer &mux, const std::string &path, Micros from, Mi
             if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
                 break;
             check(ret, "smart copy boundary packet");
-            packet_to_avcc(pkt);
+            packet_to_avcc(pkt, id);
             if (first_pkt && !prepend_codec_params(pkt, enc_par))
                 throw AvError("smart copy: boundary parameter sets");
             first_pkt = false;
@@ -1076,6 +1076,8 @@ bool try_smart_copy(const Project &project, const ExportSettings &s, Micros star
         Micros timeline = 0;
         std::int64_t last_dts = INT64_MIN;
         bool inject = false;
+        if (s.progress && !s.progress(0))
+            throw AvError("cancelled");
         for (const SpanClip &sc : spans) {
             const SourceProbe *p = probe_source(sc.clip.path);
             const bool in_kf = keyframe_at(sc.clip.path, sc.src_in);
@@ -1120,6 +1122,8 @@ bool try_smart_copy(const Project &project, const ExportSettings &s, Micros star
                 inject = true;
             }
             timeline += sc.src_out - sc.src_in;
+            if (s.progress && end > start && !s.progress(std::clamp(double(timeline) / double(end - start), 0.0, 0.99)))
+                throw AvError("cancelled");
         }
         if (s.audio) {
             if (audio.copy) {
@@ -1146,6 +1150,8 @@ bool try_smart_copy(const Project &project, const ExportSettings &s, Micros star
     r.width = project.width;
     r.height = project.height;
     r.seconds_of_video = double(end - start) / kSecond;
+    if (s.progress)
+        s.progress(1);
     return frames > 0;
 }
 
@@ -1222,6 +1228,11 @@ bool encode_composited_range(CopyMuxer &mux, const Project &project, const Expor
         av_opt_set(enc->priv_data, "preset", s.speed.c_str(), 0);
         av_opt_set_int(enc->priv_data, "crf", s.crf, 0);
         av_opt_set(enc->priv_data, "x265-params", "log-level=error:bframes=0:open-gop=0", 0);
+    } else if (id == AV_CODEC_ID_PRORES) {
+        const char *prof = s.profile.empty() ? "standard" : s.profile.c_str();
+        if (av_opt_set(enc->priv_data, "profile", prof, 0) < 0)
+            av_opt_set_int(enc->priv_data, "profile", 2, 0);
+        av_opt_set(enc->priv_data, "vendor", "apl0", 0);
     }
     if (avcodec_open2(enc, codec, nullptr) < 0) {
         avcodec_free_context(&enc);
@@ -1252,7 +1263,7 @@ bool encode_composited_range(CopyMuxer &mux, const Project &project, const Expor
             if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
                 break;
             check(ret, "segment smart packet");
-            packet_to_avcc(pkt);
+            packet_to_avcc(pkt, id);
             if (first_pkt && !prepend_codec_params(pkt, enc_par))
                 throw AvError("segment smart: parameter sets");
             first_pkt = false;
@@ -1510,6 +1521,8 @@ bool try_segment_smart(const Project &project, const ExportSettings &s, Micros s
         Micros timeline = 0;
         std::int64_t last_dts = INT64_MIN;
         bool inject = true;
+        if (s.progress && !s.progress(0))
+            throw AvError("cancelled");
         for (const MixSpan &sp : spans) {
             if (sp.copy) {
                 const SourceProbe *p = probe_source(sp.clip.path);
@@ -1522,6 +1535,8 @@ bool try_segment_smart(const Project &project, const ExportSettings &s, Micros s
                 inject = true;
             }
             timeline += sp.end - sp.start;
+            if (s.progress && end > start && !s.progress(std::clamp(double(timeline) / double(end - start), 0.0, 0.99)))
+                throw AvError("cancelled");
         }
         if (s.audio) {
             if (audio.copy) {

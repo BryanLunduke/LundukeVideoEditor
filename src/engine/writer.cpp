@@ -477,18 +477,39 @@ void Writer::write_chapters(const WriterOptions &o) {
                 marks.end());
     if (marks.empty())
         return;
-    fmt_->nb_chapters = unsigned(marks.size());
-    fmt_->chapters = static_cast<AVChapter **>(av_mallocz(sizeof(AVChapter *) * marks.size()));
+    // FFmpeg's MP4/MOV chapter track forces the first chapter to start at 0
+    // (trac #7169). A leading chapter at 0 keeps later marker times intact
+    // when the file is read back.
+    const std::string mux = fmt_->oformat ? fmt_->oformat->name : "";
+    const bool mp4 = mux == "mp4" || mux == "mov" || mux == "ipod" || mux == "m4v";
+    const Micros first = std::max<Micros>(0, marks.front().time - origin);
+    const bool lead = mp4 && first > 1000;
+    const unsigned n = unsigned(marks.size() + (lead ? 1 : 0));
+    fmt_->nb_chapters = n;
+    fmt_->chapters = static_cast<AVChapter **>(av_mallocz(sizeof(AVChapter *) * n));
     if (!fmt_->chapters) {
         fmt_->nb_chapters = 0;
         return;
     }
-    for (std::size_t i = 0; i < marks.size(); ++i) {
+    unsigned out_i = 0;
+    if (lead) {
         AVChapter *ch = static_cast<AVChapter *>(av_mallocz(sizeof(AVChapter)));
-        fmt_->chapters[i] = ch;
+        fmt_->chapters[out_i] = ch;
+        if (ch) {
+            ch->id = int(out_i);
+            ch->time_base = AVRational{1, 1000000};
+            ch->start = 0;
+            ch->end = first;
+            av_dict_set(&ch->metadata, "title", "", 0);
+        }
+        ++out_i;
+    }
+    for (std::size_t i = 0; i < marks.size(); ++i, ++out_i) {
+        AVChapter *ch = static_cast<AVChapter *>(av_mallocz(sizeof(AVChapter)));
+        fmt_->chapters[out_i] = ch;
         if (!ch)
             continue;
-        ch->id = int(i);
+        ch->id = int(out_i);
         ch->time_base = AVRational{1, 1000000};
         ch->start = std::max<Micros>(0, marks[i].time - origin);
         const Micros next = i + 1 < marks.size() ? marks[i + 1].time : end;
@@ -716,9 +737,13 @@ bool packet_has_param_nal(const AVPacket *pkt, AVCodecID id) {
 
 }  // namespace
 
-bool packet_to_avcc(AVPacket *pkt) {
+bool packet_to_avcc(AVPacket *pkt, AVCodecID id) {
     if (!pkt || pkt->size <= 0)
         return false;
+    // ProRes (and other non-NAL codecs) can start with 00 00 01 when the
+    // frame is a few hundred bytes; treating that as Annex B corrupts it.
+    if (id != AV_CODEC_ID_NONE && id != AV_CODEC_ID_H264 && id != AV_CODEC_ID_HEVC)
+        return true;
     if (!looks_annexb(pkt))
         return true;
     std::vector<uint8_t> out;
@@ -758,7 +783,7 @@ bool packet_to_avcc(AVPacket *pkt) {
 bool prepend_codec_params(AVPacket *pkt, const AVCodecParameters *par) {
     if (!pkt || !par)
         return false;
-    if (!packet_to_avcc(pkt))
+    if (!packet_to_avcc(pkt, par->codec_id))
         return false;
     if (packet_has_param_nal(pkt, par->codec_id))
         return true;
@@ -830,6 +855,9 @@ void CopyMuxer::open(const std::string &path, const CopyMuxOptions &o) {
     vst_->codecpar->codec_tag = 0;
     if (o.video->codec_id == AV_CODEC_ID_HEVC)
         vst_->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1');
+    // Keep the source FourCC so a Standard ProRes copy is not tagged as HQ.
+    if (o.video->codec_id == AV_CODEC_ID_PRORES && o.video->codec_tag)
+        vst_->codecpar->codec_tag = o.video->codec_tag;
     vst_->time_base = o.video_tb.num > 0 ? o.video_tb : AVRational{1, 90000};
     vst_->avg_frame_rate = o.fps;
     if (o.audio_copy) {
@@ -924,18 +952,36 @@ void CopyMuxer::write_chapters(const CopyMuxOptions &o) {
                 marks.end());
     if (marks.empty())
         return;
-    fmt_->nb_chapters = unsigned(marks.size());
-    fmt_->chapters = static_cast<AVChapter **>(av_mallocz(sizeof(AVChapter *) * marks.size()));
+    const std::string mux = fmt_->oformat ? fmt_->oformat->name : "";
+    const bool mp4 = mux == "mp4" || mux == "mov" || mux == "ipod" || mux == "m4v";
+    const Micros first = std::max<Micros>(0, marks.front().time - origin);
+    const bool lead = mp4 && first > 1000;
+    const unsigned n = unsigned(marks.size() + (lead ? 1 : 0));
+    fmt_->nb_chapters = n;
+    fmt_->chapters = static_cast<AVChapter **>(av_mallocz(sizeof(AVChapter *) * n));
     if (!fmt_->chapters) {
         fmt_->nb_chapters = 0;
         return;
     }
-    for (std::size_t i = 0; i < marks.size(); ++i) {
+    unsigned out_i = 0;
+    if (lead) {
         AVChapter *ch = static_cast<AVChapter *>(av_mallocz(sizeof(AVChapter)));
-        fmt_->chapters[i] = ch;
+        fmt_->chapters[out_i] = ch;
+        if (ch) {
+            ch->id = int(out_i);
+            ch->time_base = AVRational{1, 1000000};
+            ch->start = 0;
+            ch->end = first;
+            av_dict_set(&ch->metadata, "title", "", 0);
+        }
+        ++out_i;
+    }
+    for (std::size_t i = 0; i < marks.size(); ++i, ++out_i) {
+        AVChapter *ch = static_cast<AVChapter *>(av_mallocz(sizeof(AVChapter)));
+        fmt_->chapters[out_i] = ch;
         if (!ch)
             continue;
-        ch->id = int(i);
+        ch->id = int(out_i);
         ch->time_base = AVRational{1, 1000000};
         ch->start = std::max<Micros>(0, marks[i].time - origin);
         const Micros next = i + 1 < marks.size() ? marks[i + 1].time : end;

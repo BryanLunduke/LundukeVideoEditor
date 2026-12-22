@@ -16,6 +16,11 @@ void ShuttleAudio::start(double pos, double speed) {
     pos_ = std::clamp(pos, 0.0, double(length_));
     speed_ = speed == 0 ? 1.0 : speed;
     ended_ = false;
+    invalidate();
+}
+
+void ShuttleAudio::invalidate() {
+    win_frames_ = 0;
 }
 
 void ShuttleAudio::fill(std::int64_t first) {
