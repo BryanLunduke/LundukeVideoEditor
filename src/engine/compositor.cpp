@@ -673,7 +673,7 @@ FramePtr Compositor::conform(const AVFrame *f, int w, int h, AVPixelFormat fmt) 
 FramePtr Compositor::try_fast(const std::vector<Layer> &layers, Micros t) {
     if (const char *off = std::getenv("LVE_NO_FAST_COMPOSITE"); off && *off == '1')
         return {};
-    if (opt_.depth != 8 || opt_.chroma != 420 || (!opt_.gpu_grade && !opt_.output_lut.empty()))
+    if (opt_.depth != 8 || opt_.chroma != 420 || (!opt_.gpu_grade && !opt_.ram_grade && !opt_.output_lut.empty()))
         return {};
     // The graph always lands in the 8-bit working format first. A 10-bit
     // output with an 8-bit working space must still flatten (test_10bit).
@@ -713,12 +713,13 @@ FramePtr Compositor::try_fast(const std::vector<Layer> &layers, Micros t) {
     if ((project_.needs_alpha(c) && !const_opacity) || c.transition > 0)
         return {};
     if (opt_.effects) {
-        if (clip_crop(c).any() || clip_chroma(c) || clip_blurfill(c) || (!opt_.gpu_grade && !c.grade.identity()))
+        if (clip_crop(c).any() || clip_chroma(c) || clip_blurfill(c) ||
+            (!opt_.gpu_grade && !opt_.ram_grade && !c.grade.identity()))
             return {};
         for (const auto &e : c.effects)
             if (!video_filter(e, opt_.scale, cw_, ch_, &c, opt_.preview).empty())
                 return {};
-        if (!opt_.gpu_grade)
+        if (!opt_.gpu_grade && !opt_.ram_grade)
             if (const Track *tr = project_.track_of(c.id); tr && !tr->lut.empty())
                 return {};
     }
@@ -853,6 +854,15 @@ FramePtr Compositor::try_fast(const std::vector<Layer> &layers, Micros t) {
     times_.graph_ms = ms_since(t1);
     out->pts = t;
     ++fast_frames_;
+    if (opt_.ram_grade && opt_.effects) {
+        auto lut = clip_look_lut(c, project_.track_of(c.id));
+        if (!opt_.output_lut.empty())
+            lut = fold_lut(lut.get(), cube_lut_ram(opt_.output_lut).get());
+        if (lut) {
+            if (av_frame_make_writable(out.get()) >= 0)
+                apply_lut_frame(out.get(), *lut);
+        }
+    }
     evict(t);
     return out;
 }
@@ -1584,9 +1594,11 @@ bool Compositor::gpu_grade_frame(const std::vector<Layer> &layers, Micros t) {
     preview_layer_b_.reset();
     preview_mix_ = 0;
     mixed_gpu_ = false;
-    skip_grade_ = false;
-    if (!opt_.gpu_grade || !opt_.effects)
+    skip_grade_ = opt_.ram_grade && opt_.depth <= 8 && opt_.effects;
+    if ((!opt_.gpu_grade && !skip_grade_) || !opt_.effects)
         return false;
+    if (skip_grade_ && !opt_.gpu_grade)
+        return true;
     auto look = preview_composite_lut(project_, t, opt_.output_lut);
     // preview_composite_lut returns null when two clips disagree; an empty
     // look with a grade that failed to bake also stays on the CPU path.
@@ -1754,6 +1766,20 @@ FramePtr mix_graded_layers(const FramePtr &la, const FramePtr &lb, const Lut3D *
         }
     }
     return out;
+}
+
+static FramePtr grade_layer_frame(FramePtr f, const Lut3D *lut) {
+    if (!f || !lut)
+        return f;
+    FramePtr copy = make_frame();
+    if (av_frame_ref(copy.get(), f.get()) < 0)
+        return f;
+    if (av_frame_make_writable(copy.get()) < 0)
+        return f;
+    if (!apply_lut_frame(copy.get(), *lut))
+        return f;
+    copy->pts = f->pts;
+    return copy;
 }
 
 FramePtr Compositor::render(Micros t) {
@@ -1942,6 +1968,13 @@ FramePtr Compositor::render(Micros t) {
         } else {
             frames[i] = ref_frame(f);
         }
+        if (opt_.ram_grade && opt_.effects && skip_grade_ && in.clip && !in.adjust && !in.dip_for) {
+            const Clip &c = clip_of(in.clip);
+            if (c.kind == ClipKind::Media || c.kind == ClipKind::Image) {
+                auto lut = clip_look_lut(c, project_.track_of(c.id));
+                frames[i] = grade_layer_frame(std::move(frames[i]), lut.get());
+            }
+        }
     }
     times_.decode_ms = ms_since(t0);
 
@@ -2004,6 +2037,23 @@ FramePtr Compositor::render(Micros t) {
                                                preview_lut_b_.get(), preview_mix_)) {
             mixed->pts = t;
             out = std::move(mixed);
+        }
+    }
+    if (opt_.ram_grade && opt_.effects && skip_grade_) {
+        std::shared_ptr<const Lut3D> look;
+        for (const auto &l : layers) {
+            if (l.clip && l.clip->kind == ClipKind::Adjust && !l.clip->grade.identity())
+                look = fold_lut(look.get(), bake_lut_ram(l.clip->grade).get());
+        }
+        if (!opt_.output_lut.empty())
+            look = fold_lut(look.get(), cube_lut_ram(opt_.output_lut).get());
+        if (look) {
+            FramePtr graded = make_frame();
+            if (av_frame_ref(graded.get(), out.get()) >= 0 && av_frame_make_writable(graded.get()) >= 0 &&
+                apply_lut_frame(graded.get(), *look)) {
+                graded->pts = t;
+                out = std::move(graded);
+            }
         }
     }
     evict(t);

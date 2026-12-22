@@ -77,6 +77,9 @@ struct CompositorOptions {
     // Live preview: leave grades off the graph so a slider drag does not
     // rebuild it. The look is applied later (GPU 3D LUT or CPU fallback).
     bool gpu_grade = false;
+    // Export: bake the 33-point LUT in RAM and apply it in memory. No .cube
+    // file and no lut3d graph. 10-bit falls back to the lut3d path.
+    bool ram_grade = false;
 };
 
 // A solid colour frame (0xRRGGBB) in a working format (BT.709 limited).

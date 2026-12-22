@@ -475,6 +475,14 @@ AnalyzerStatus Analyzer::status() const {
             s.progress = st.progress;
         }
     }
+    const StabilizeStatus fl = flow_status();
+    if (fl.running) {
+        s.queued += fl.queued;
+        if (s.current.empty()) {
+            s.current = fl.current.empty() ? "optical flow" : fl.current + " (optical flow)";
+            s.progress = fl.progress;
+        }
+    }
     for (const auto &kv : results_) {
         if (kv.second.want_proxy) {
             ++s.proxies_wanted;

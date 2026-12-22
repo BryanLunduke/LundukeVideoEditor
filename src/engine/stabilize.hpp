@@ -41,6 +41,20 @@ struct StabilizeStatus {
 StabilizeStatus stabilize_status();
 void stabilize_set_notify(std::function<void(const std::string &path)> fn);
 
+// Optical-flow conform cache on the background lane (same Missing/Running/Ready
+// bar as stabilize). Preview blends until the ProRes file exists.
+void flow_request(const Clip &c, double project_fps);
+bool flow_ready(const Clip &c, double project_fps);
+bool flow_ensure(const Clip &c, double project_fps, const std::function<bool(double)> &progress = {},
+                 const std::atomic<bool> *stop = nullptr);
+void flow_cancel_path(const std::string &path);
+void flow_cancel_all();
+void flow_sync_project(const Project &p);
+void flow_set_notify(std::function<void(const std::string &path)> fn);
+StabilizeStatus flow_status();
+bool flow_running(const Clip &c);
+bool flow_wait_idle(int timeout_ms);
+
 enum class HeavyCache { None, Missing, Running, Ready };
 // Timeline render bar: stabilize .trf and optical-flow conform cache.
 // After the first lookup of a key, later paints do not touch the disk.
