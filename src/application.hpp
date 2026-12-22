@@ -5,9 +5,12 @@
 
 #include "main_window.hpp"
 
+#include <thread>
+
 class App : public Gtk::Application {
 public:
     static Glib::RefPtr<App> create();
+    ~App() override;
     void set_options(const WindowOptions &o) { options_ = o; }
 
 protected:
@@ -22,4 +25,5 @@ private:
     void install_accels();
     MainWindow *window_ = nullptr;
     WindowOptions options_;
+    std::thread prune_thread_;
 };

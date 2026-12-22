@@ -14,8 +14,10 @@
 
 #include "lru_cache.hpp"
 
+#include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -46,6 +48,21 @@ public:
     // Time under the pointer last seen (for drops and menus).
     lve::Micros pointer_time() const { return pointer_time_; }
     void refresh();  // redraw (thumbnails or waveforms changed)
+    // Visible timeline times and the media files of clips in that range.
+    void visible_range(lve::Micros &a, lve::Micros &b) const;
+    std::set<std::string> visible_media() const;
+    // Tests: cache occupancy and work counters.
+    bool thumb_cached(const std::string &path) const { return thumbs_.contains(path); }
+    bool peaks_cached(const std::string &path) const { return peaks_.count(path) != 0; }
+    bool clip_body_cached(int clip_id) const;
+    int clip_body_builds() const { return clip_body_builds_; }
+    int snap_rebuilds() const { return snap_rebuilds_; }
+    void reset_perf_counters() {
+        clip_body_builds_ = 0;
+        snap_rebuilds_ = 0;
+    }
+    void prefetch_clip_bodies();
+    lve::Micros snap_for_test(lve::Micros t);
     // Minimap mapping (the overview strip above the tracks).
     lve::MinimapMap minimap_map() const;
     void minimap_pan_to(double x);
@@ -71,6 +88,7 @@ public:
     sigc::signal<void(int)> signal_clip_activate;  // double click
     sigc::signal<void(std::vector<std::string>, lve::Micros, int)> signal_drop;  // files, time, track
     sigc::signal<void(double)> signal_zoom_changed;
+    sigc::signal<void()> signal_view_changed;  // scroll or zoom: on-screen clips changed
     sigc::signal<void(std::string)> signal_hint;  // status text
     bool has_key_selection() const { return key_clip_ > 0 && key_time_ >= 0; }
     int key_clip() const { return key_clip_; }
@@ -136,6 +154,7 @@ private:
     double x_of(lve::Micros t) const;
     lve::Micros time_at(double x) const;
     lve::Micros snap(lve::Micros t, const std::vector<int> &exclude, bool *snapped);
+    void capture_snap_points(const std::vector<int> &exclude);
     std::string short_name(const lve::Track &t) const;
 
     bool on_draw_canvas(const Cairo::RefPtr<Cairo::Context> &cr);
@@ -220,6 +239,11 @@ private:
     lve::Project drag_base_;
     bool drag_started_ = false;
     lve::Micros snap_guide_ = -1;
+    std::vector<lve::Micros> snap_cache_;
+    std::vector<int> snap_exclude_;
+    std::uint64_t snap_rev_ = 0;
+    bool snap_from_drag_ = false;
+    int snap_rebuilds_ = 0;
     std::string snap_label_;
     int hover_clip_ = 0;
     int hover_edge_ = 0;
@@ -266,17 +290,21 @@ private:
     struct ClipBody {
         Cairo::RefPtr<Cairo::Surface> surface;
         double pps = 0, cw = 0, h = 0;
-        std::uint64_t revision = 0;
+        std::uint64_t sig = 0;
         int alpha_q = 100;
         bool ready = false;
     };
     std::map<int, ClipBody> clip_bodies_;
+    std::uint64_t clip_body_sig(const lve::Clip &c, const lve::Track &t, double cw, double h, int alpha_q,
+                                int audio_index) const;
+    int clip_body_builds_ = 0;
+    std::map<std::string, std::uint64_t> media_gen_;
     bool zoom_preview_ = false;
     std::map<std::string, std::shared_ptr<const std::vector<std::uint8_t>>> peaks_;
     sigc::connection playhead_conn_, changed_conn_, media_conn_, selection_conn_;
     sigc::connection focus_conn_;
-    std::map<std::string, bool> offline_;  // path -> missing
-    bool is_offline(const std::string &path);
+    mutable std::map<std::string, bool> offline_;  // path -> missing
+    bool is_offline(const std::string &path) const;
     double last_playhead_x_ = -1;
     Cairo::RefPtr<Cairo::Surface> mini_layer_;
     std::uint64_t mini_rev_ = 0;

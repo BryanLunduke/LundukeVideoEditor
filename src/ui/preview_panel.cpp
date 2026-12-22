@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "preview_panel.hpp"
 
+#include "../engine/history.hpp"
 #include "render_util.hpp"
 
 #include "../engine/scopes.hpp"
@@ -55,6 +56,7 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
     });
     engine_->set_notify([this] { frame_ready_.emit(); });
     frame_ready_.connect(sigc::mem_fun(*this, &PreviewPanel::on_frame));
+    two_up_dispatch_.connect(sigc::mem_fun(*this, &PreviewPanel::two_up_ready));
     area_.on_drawn = [this] { on_drawn(); };
     area_.set_size_request(160, 72);
 
@@ -250,7 +252,11 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
     });
     editor_.signal_file.connect([this] { sync_draft_quality(); });
     editor_.signal_selection.connect([this] { handles_.queue_draw(); });
-    editor_.signal_media.connect([this] { engine_->media_changed(); });
+    editor_.signal_media_update.connect([this](const MediaUpdate &u) {
+        // Thumbnails and peaks never tear down the compositor.
+        if (u.needs_preview_rebuild())
+            engine_->media_changed();
+    });
     editor_.signal_playhead.connect([this](bool from_preview) {
         if (!from_preview)
             seek(editor_.playhead());
@@ -353,8 +359,16 @@ void PreviewPanel::edit_text_in_place(int id) {
     buf->select_range(buf->begin(), buf->end());
 }
 
+void PreviewPanel::stop_two_up_worker() {
+    two_up_gen_.fetch_add(1);
+    if (two_up_thread_.joinable())
+        two_up_thread_.join();
+}
+
 PreviewPanel::~PreviewPanel() {
     tick_.disconnect();
+    two_up_.idle.disconnect();
+    stop_two_up_worker();
     engine_->set_notify(nullptr);
     engine_.reset();
     if (scopes_sws_)
@@ -1096,6 +1110,7 @@ void PreviewPanel::show_two_up(Micros a, Micros b, const std::string &la, const 
 
 void PreviewPanel::hide_two_up() {
     two_up_.idle.disconnect();
+    stop_two_up_worker();
     two_up_ = TwoUp{};
     handles_.queue_draw();
 }
@@ -1106,21 +1121,67 @@ void PreviewPanel::render_two_up() {
     double rx, ry, rw, rh;
     const int w = picture_rect(rx, ry, rw, rh) ? std::max(160, int(rw / 2)) : 480;
     // Each clip's own frame: transitions left out (a crossfade would mix
-    // the two sides of the cut).
-    Project q = editor_.project;
+    // the two sides of the cut). Snapshot shares unchanged tracks.
+    Project q;
+    {
+        std::lock_guard<std::mutex> lock(editor_.mutex);
+        History::assign_sharing(q, editor_.project);
+    }
     for (auto &t : q.tracks)
         for (auto &c : t.clips)
             c.transition = 0;
-    if (two_up_.a != two_up_.shown_a || !two_up_.pa) {
-        two_up_.pa = ui::frame_pixbuf(q, two_up_.a, w);
-        two_up_.shown_a = two_up_.a;
+    const Micros a = two_up_.a, b = two_up_.b;
+    const bool need_a = a != two_up_.shown_a || !two_up_.pa;
+    const bool need_b = b != two_up_.shown_b || !two_up_.pb;
+    if (!need_a && !need_b)
+        return;
+    stop_two_up_worker();
+    const std::uint64_t gen = two_up_gen_.load();
+    two_up_.gen = gen;
+    two_up_thread_ = std::thread([this, q, a, b, w, need_a, need_b, gen] {
+        ui::FrameRgba ra, rb;
+        if (need_a)
+            ra = ui::frame_rgba(q, a, w);
+        if (need_b)
+            rb = ui::frame_rgba(q, b, w);
+        if (two_up_gen_.load() != gen)
+            return;
+        {
+            std::lock_guard<std::mutex> lock(two_up_mutex_);
+            if (need_a) {
+                two_up_ra_ = std::move(ra);
+                two_up_ready_a_ = a;
+            }
+            if (need_b) {
+                two_up_rb_ = std::move(rb);
+                two_up_ready_b_ = b;
+            }
+        }
+        two_up_dispatch_.emit();
+    });
+}
+
+void PreviewPanel::two_up_ready() {
+    if (!two_up_.on)
+        return;
+    ui::FrameRgba ra, rb;
+    Micros a = -1, b = -1;
+    {
+        std::lock_guard<std::mutex> lock(two_up_mutex_);
+        ra = std::move(two_up_ra_);
+        rb = std::move(two_up_rb_);
+        a = two_up_ready_a_;
+        b = two_up_ready_b_;
     }
-    if (two_up_.b != two_up_.shown_b || !two_up_.pb) {
-        two_up_.pb = ui::frame_pixbuf(q, two_up_.b, w);
-        two_up_.shown_b = two_up_.b;
+    if (a == two_up_.a && ra.w > 0) {
+        two_up_.pa = ui::pixbuf_from_rgba(ra);
+        two_up_.shown_a = a;
+    }
+    if (b == two_up_.b && rb.w > 0) {
+        two_up_.pb = ui::pixbuf_from_rgba(rb);
+        two_up_.shown_b = b;
     }
     handles_.queue_draw();
-    // The edit may have moved on while these were made.
     if (two_up_.a != two_up_.shown_a || two_up_.b != two_up_.shown_b)
         show_two_up(two_up_.a, two_up_.b, two_up_.la, two_up_.lb);
 }

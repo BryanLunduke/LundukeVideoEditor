@@ -248,6 +248,8 @@ private:
     void cmd_scopes();
     void set_proxy_size(int divisor);
     std::set<std::string> prioritized_;
+    std::set<std::string> visible_media_;
+    void prioritize_analysis();
     std::unique_ptr<Gtk::Window> fullscreen_;
     sigc::connection autosave_, status_timer_;
     bool syncing_zoom_ = false;

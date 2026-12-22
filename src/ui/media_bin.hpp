@@ -20,7 +20,16 @@
 class MediaBin : public Gtk::Box {
 public:
     explicit MediaBin(Editor &editor);
+    ~MediaBin() override;
     void refresh();
+    // Tests: tile identity and rebuild counts.
+    Gtk::Widget *tile_widget(const std::string &path) const;
+    int full_rebuilds() const { return full_rebuilds_; }
+    int tiles_created() const { return tiles_created_; }
+    void reset_perf_counters() {
+        full_rebuilds_ = 0;
+        tiles_created_ = 0;
+    }
     void set_compact(bool on);
     sigc::signal<void(std::string)> signal_activate;  // place on the timeline
     sigc::signal<void(std::string)> signal_source;    // FW6: open in the source monitor
@@ -35,6 +44,10 @@ public:
 
 private:
     void rebuild();
+    void rebuild_full();
+    void rebuild_incremental();
+    void drop_tile(const std::string &path);
+    void remember_tile(const std::string &path, Gtk::Widget *w);
     void rebuild_folders();
     void build_titles();
     void build_transitions();
@@ -71,7 +84,12 @@ private:
     std::string signature_;    // rebuild tiles only when the media list changes
     std::string selected_;     // path of the selected tile
     LruCache<std::string, std::pair<Glib::RefPtr<Gdk::Pixbuf>, lve::ThumbStrip>> strips_{0, std::size_t(32) << 20};
-    sigc::connection changed_, media_;
+    sigc::connection changed_, media_, media_update_;
+    std::map<std::string, Gtk::Widget *> tiles_;
+    std::map<std::string, std::string> tile_stamp_;
+    std::string view_signature_;
+    int full_rebuilds_ = 0;
+    int tiles_created_ = 0;
     Gtk::Menu menu_;
     void tile_menu(const std::string &path, GdkEventButton *e);
     void folder_menu(int id, GdkEventButton *e);

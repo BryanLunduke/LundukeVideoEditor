@@ -1,3 +1,23 @@
+lunduke-video-editor (0.6.0~perf-6a) UNRELEASED; urgency=medium
+
+  * Performance round 6A (dev/test build):
+    - Analyzer notices say what finished and which files; thumbnail and
+      peak jobs no longer rebuild the preview compositor or wipe every
+      timeline and media-bin cache.
+    - Import probes run on a pool of 4-6 workers. Placeholders and
+      finished probes batch, so dropping many files is one undo step
+      and the media bin updates only the tiles that changed.
+    - Export, crash-recovery and trim two-up thumbnails render off the
+      UI thread from a track-sharing snapshot.
+    - Startup cache prune and project-open peak loading run in the
+      background. Timeline snap points are cached for a drag.
+    - Clip bodies key on that clip's own look, so editing one clip
+      redraws that clip. Title typing merges into one undo step.
+    - Analyzer work prefers clips currently on screen, then the rest
+      of the timeline, then unused bin media.
+
+ -- LCOS <lcos@lunduke.com>  Tue, 22 Dec 2026 02:00:00 +0000
+
 lunduke-video-editor (0.6.0~perf-5c) UNRELEASED; urgency=medium
 
   * Performance round 5C (dev/test build):

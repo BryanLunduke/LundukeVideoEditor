@@ -149,7 +149,7 @@ int main() {
         const ConformPlan bp = conform_plan(bc, 0, 24, 30);
         CHECK(!bp.filters.empty() && conform_proxy_wanted(bp));
         int notified = 0;
-        an.set_notify([&](const std::string &p) { notified += p == big; });
+        an.set_notify([&](const AnalyzeNotice &n) { notified += n.path == big; });
         CHECK(an.conform_proxy_for(big, bp).empty());  // queued
         CHECK(an.wait_idle(120000));
         const std::string px = an.conform_proxy_for(big, bp);

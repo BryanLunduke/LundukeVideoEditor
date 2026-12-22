@@ -56,6 +56,8 @@ private:
     // Change the selected clip. Undo step per call unless a drag is active.
     void change(const std::string &label, const std::function<void(lve::Project &, lve::Clip &)> &fn,
                 bool merge = true);
+    void queue_title_text();
+    bool flush_title_text();
     // A scale whose drag is one undo step.
     void bind_drag(Gtk::Range &r, const std::string &label);
     Gtk::SpinButton *spin(double lo, double hi, double step, int digits);
@@ -131,6 +133,9 @@ private:
     Gtk::Widget *words_card_ = nullptr;
     Card caption_card_{"Caption"};
     Gtk::TextView text_;
+    sigc::connection title_flush_;
+    std::string pending_title_;
+    int pending_title_clip_ = 0;
     Gtk::ComboBoxText font_;
     Gtk::SpinButton *size_ = nullptr, *outline_w_ = nullptr, *pad_ = nullptr, *tx_ = nullptr, *ty_ = nullptr;
     Gtk::ToggleButton bold_, italic_;

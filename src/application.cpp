@@ -21,6 +21,11 @@ Glib::RefPtr<App> App::create() {
 
 App::App() : Gtk::Application("org.lunduke.LundukeVideoEditor", Gio::APPLICATION_NON_UNIQUE) {}
 
+App::~App() {
+    if (prune_thread_.joinable())
+        prune_thread_.join();
+}
+
 void App::on_startup() {
     Gtk::Application::on_startup();
     Glib::set_application_name("Lunduke Video Editor");
@@ -36,8 +41,10 @@ void App::on_startup() {
     }
 
     theme::apply();
-    // Review-1 M3: the disk cache doesn't grow for ever.
-    lve::prune_cache(30);
+    // Review-1 M3 / 6A: prune the disk cache off the UI thread so the
+    // window can appear immediately. New writes have a current mtime, so
+    // they are not removed; unlink of an open file is safe on Linux.
+    prune_thread_ = std::thread([] { lve::prune_cache(30); });
     install_icon();
     install_accels();
 }

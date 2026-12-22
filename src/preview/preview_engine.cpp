@@ -416,6 +416,7 @@ void PreviewEngine::run() {
         if (depth != comp_depth_ || snapshot_.output_lut != comp_lut_)
             rebuild = true;
         if (rebuild || !comp_) {
+            ++rebuilds_;
             comp_depth_ = depth;
             comp_lut_ = snapshot_.output_lut;
             CompositorOptions co;

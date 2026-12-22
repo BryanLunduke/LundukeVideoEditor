@@ -14,6 +14,7 @@
 #include "conform.hpp"
 #include "timeline.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -51,6 +52,37 @@ struct AnalyzerStatus {
     int proxies_wanted = 0;
 };
 
+// What finished for a media file. Thumbnails and peaks never need a
+// compositor rebuild; a proxy or conform render does.
+enum AnalyzeWhat : unsigned {
+    AnalyzeNone = 0,
+    AnalyzeThumbnails = 1u << 0,
+    AnalyzePeaks = 1u << 1,
+    AnalyzeProxy = 1u << 2,
+    AnalyzeConform = 1u << 3,
+    AnalyzeReload = 1u << 4,  // explicit decoder reopen (colour render, etc.)
+};
+
+struct AnalyzeNotice {
+    std::string path;
+    unsigned what = AnalyzeNone;
+};
+
+// Coalesced analyzer results delivered on the UI thread.
+struct MediaUpdate {
+    unsigned what = AnalyzeNone;
+    std::vector<std::string> paths;
+    bool has(unsigned flag) const { return (what & flag) != 0; }
+    bool needs_preview_rebuild() const {
+        return has(AnalyzeProxy) || has(AnalyzeConform) || has(AnalyzeReload);
+    }
+    bool affects(const std::string &path) const {
+        if (paths.empty())
+            return true;
+        return std::find(paths.begin(), paths.end(), path) != paths.end();
+    }
+};
+
 class Analyzer {
 public:
     Analyzer();
@@ -59,6 +91,8 @@ public:
     Analyzer &operator=(const Analyzer &) = delete;
 
     void add(const MediaItem &item);
+    // Project open: load disk caches on the worker and deliver peaks as they arrive.
+    void add_async_cache(const MediaItem &item);
     void set_proxies(bool on);  // off: no new proxies are made
     // PF1: proxy size, 2 = Half or 4 = Quarter of the source width (kept
     // within 480..1920 px). Missing ones are queued.
@@ -66,13 +100,15 @@ public:
     int proxy_divisor() const { return divisor_; }
     // Work on these files first (the clips on the timeline).
     void prioritize(const std::set<std::string> &paths);
+    // On-screen clips first, then the rest of the timeline, then unused bin media.
+    void prioritize(const std::set<std::string> &on_screen, const std::set<std::string> &on_timeline);
     // Hold all work (while the preview plays).
     void set_paused(bool on);
     bool paused() const { return paused_; }
     // The proxy width for a source width at a divisor.
     static int proxy_width(int source_width, int divisor);
     // Worker thread: something finished for `path` (use a Dispatcher).
-    void set_notify(std::function<void(const std::string &path)> fn);
+    void set_notify(std::function<void(const AnalyzeNotice &)> fn);
 
     // Thread-safe queries. Empty / false until ready.
     std::string proxy_for(const std::string &path) const;
@@ -85,6 +121,8 @@ public:
     AnalyzerStatus status() const;
     // Waits until the queue is empty (tests, CLI). Returns false on timeout.
     bool wait_idle(int timeout_ms);
+    // Tests: files still waiting, on-screen first.
+    std::vector<std::string> queued_paths() const;
 
     static std::string key_for(const std::string &path);
     static bool wants_proxy(const MediaItem &item);
@@ -108,7 +146,11 @@ private:
     bool make_peaks(const MediaItem &item);
     bool key_thumbs(const MediaItem &item, const std::string &tbase, const std::function<bool()> &stopping);
     bool load_cached(const MediaItem &item, Result &r) const;
-    void notify(const std::string &path);
+    void notify(const std::string &path, unsigned what);
+    void enqueue_cache_load(const MediaItem &item);
+    void run_cache();
+    int rank_of(const std::string &path) const;  // 0 on-screen, 1 timeline, 2 other
+    void sort_queues();
 
     mutable std::mutex mutex_;
     std::condition_variable cv_;
@@ -119,7 +161,9 @@ private:
     std::deque<MediaItem> queue_;
     std::deque<ConformJob> conform_queue_;
     std::deque<MediaItem> peaks_queue_;  // item 1: the waveform lane
+    std::deque<MediaItem> cache_queue_;  // disk cache loads, off the UI thread
     int peaks_busy_ = 0;
+    int cache_busy_ = 0;
     std::set<std::string> conform_known_;  // conform proxy files queued, made or failed
     std::atomic<bool> quitting_{false};
     std::set<std::string> known_;
@@ -127,6 +171,7 @@ private:
     std::map<std::string, MediaItem> items_;
     std::map<std::string, Result> results_;
     std::set<std::string> priority_;
+    std::set<std::string> visible_;  // clips currently on screen
     std::string current_;
     std::atomic<double> progress_{0};
     int busy_ = 0;  // workers busy
@@ -134,7 +179,7 @@ private:
     std::atomic<bool> proxies_{true};
     std::atomic<bool> paused_{false};
     std::atomic<int> divisor_{2};
-    std::function<void(const std::string &)> notify_;
+    std::function<void(const AnalyzeNotice &)> notify_;
     std::vector<std::thread> threads_;
 };
 

@@ -877,7 +877,7 @@ bool ColourPanel::poll_job() {
                 return true;
             });
     } else {
-        editor_.signal_media.emit();  // reopen the decoders: the render is ready
+        editor_.notify_media_reload(job_path_);  // reopen the decoders: the render is ready
     }
     sync();
     return false;

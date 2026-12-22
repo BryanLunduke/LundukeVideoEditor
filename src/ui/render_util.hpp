@@ -9,6 +9,7 @@
 
 #include <gtkmm.h>
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -16,6 +17,14 @@ namespace ui {
 
 // The project's picture at t, `width` pixels wide. Null if nothing renders.
 Glib::RefPtr<Gdk::Pixbuf> frame_pixbuf(const lve::Project &p, lve::Micros t, int width, bool effects = true);
+
+// Same picture as RGBA bytes, safe to call off the UI thread.
+struct FrameRgba {
+    int w = 0, h = 0;
+    std::vector<std::uint8_t> px;
+};
+FrameRgba frame_rgba(const lve::Project &p, lve::Micros t, int width, bool effects = true);
+Glib::RefPtr<Gdk::Pixbuf> pixbuf_from_rgba(const FrameRgba &f);
 
 const std::vector<std::string> &title_presets();
 // A text clip for preset `name`, placed for the project's size, starting at t.

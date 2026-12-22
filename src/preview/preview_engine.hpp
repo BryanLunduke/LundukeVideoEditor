@@ -62,6 +62,7 @@ public:
     bool use_proxies() const { return use_proxies_; }
     // New proxies are ready: reopen the decoders.
     void media_changed();
+    long rebuilds() const { return rebuilds_.load(); }
     // speed 1 plays with sound; 2, 4 and -1, -2, -4 (J/K/L) play silent.
     void play(double speed = 1.0);
     void pause();
@@ -119,6 +120,7 @@ private:
     bool quit_ = false;
     bool dirty_ = true;
     bool rebuild_ = true;
+    std::atomic<long> rebuilds_{0};
     double scale_ = 0.5;
     bool compare_ = false;
     double compare_split_ = 0.5;

@@ -174,6 +174,8 @@ Analyzer::Analyzer() {
     // Perf round 1 (item 1): waveform peaks have a lane of their own, so a
     // file's waveform never waits behind other files' thumbnails and proxies.
     threads_.emplace_back([this] { run_peaks(); });
+    // Round 6A: cached peaks/thumbs/proxies load off the UI thread.
+    threads_.emplace_back([this] { run_cache(); });
 }
 
 void Analyzer::set_paused(bool on) {
@@ -187,13 +189,34 @@ void Analyzer::wait_unpaused() {
     cv_.wait(lock, [&] { return quit_ || !paused_; });
 }
 
+int Analyzer::rank_of(const std::string &path) const {
+    if (visible_.count(path))
+        return 0;
+    if (priority_.count(path))
+        return 1;
+    return 2;
+}
+
+void Analyzer::sort_queues() {
+    auto by_rank = [this](const MediaItem &a, const MediaItem &b) { return rank_of(a.path) < rank_of(b.path); };
+    std::stable_sort(queue_.begin(), queue_.end(), by_rank);
+    std::stable_sort(peaks_queue_.begin(), peaks_queue_.end(), by_rank);
+    std::stable_sort(cache_queue_.begin(), cache_queue_.end(), by_rank);
+    std::stable_sort(conform_queue_.begin(), conform_queue_.end(),
+                     [this](const ConformJob &a, const ConformJob &b) { return rank_of(a.path) < rank_of(b.path); });
+}
+
 void Analyzer::prioritize(const std::set<std::string> &paths) {
+    prioritize(paths, paths);
+}
+
+void Analyzer::prioritize(const std::set<std::string> &on_screen, const std::set<std::string> &on_timeline) {
     std::lock_guard<std::mutex> lock(mutex_);
-    priority_ = paths;
-    std::stable_partition(queue_.begin(), queue_.end(),
-                          [&](const MediaItem &m) { return priority_.count(m.path) != 0; });
-    std::stable_partition(peaks_queue_.begin(), peaks_queue_.end(),
-                          [&](const MediaItem &m) { return priority_.count(m.path) != 0; });
+    visible_ = on_screen;
+    priority_ = on_timeline;
+    for (const auto &p : on_screen)
+        priority_.insert(p);
+    sort_queues();
 }
 
 void Analyzer::set_proxy_divisor(int d) {
@@ -218,12 +241,11 @@ void Analyzer::set_proxy_divisor(int d) {
                 queue_.push_back(it->second);
             }
         }
-        std::stable_partition(queue_.begin(), queue_.end(),
-                              [&](const MediaItem &m) { return priority_.count(m.path) != 0; });
+        sort_queues();
     }
     cv_.notify_all();
     for (const auto &p : ready)
-        notify(p);
+        notify(p, AnalyzeProxy);
 }
 
 Analyzer::~Analyzer() {
@@ -234,28 +256,33 @@ Analyzer::~Analyzer() {
         queue_.clear();
         conform_queue_.clear();
         peaks_queue_.clear();
+        cache_queue_.clear();
     }
     cv_.notify_all();
     for (auto &t : threads_)
         t.join();
 }
 
-void Analyzer::set_notify(std::function<void(const std::string &)> fn) {
+void Analyzer::set_notify(std::function<void(const AnalyzeNotice &)> fn) {
     std::lock_guard<std::mutex> lock(mutex_);
     notify_ = std::move(fn);
 }
 
-void Analyzer::notify(const std::string &path) {
-    std::function<void(const std::string &)> fn;
+void Analyzer::notify(const std::string &path, unsigned what) {
+    std::function<void(const AnalyzeNotice &)> fn;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         fn = notify_;
     }
     if (fn)
-        fn(path);
+        fn(AnalyzeNotice{path, what});
 }
 
 void Analyzer::set_proxies(bool on) { proxies_ = on; }
+
+void Analyzer::enqueue_cache_load(const MediaItem &item) {
+    cache_queue_.push_back(item);
+}
 
 void Analyzer::add(const MediaItem &item) {
     Result r;
@@ -268,17 +295,81 @@ void Analyzer::add(const MediaItem &item) {
         results_[item.path] = r;
         if (!cached) {
             if (item.has_audio && item.type != MediaType::Image && !r.peaks)
-                (priority_.count(item.path) ? peaks_queue_.push_front(item) : peaks_queue_.push_back(item));
-            if (priority_.count(item.path))
-                queue_.push_front(item);
-            else
-                queue_.push_back(item);
+                peaks_queue_.push_back(item);
+            queue_.push_back(item);
+            sort_queues();
         }
     }
-    if (cached)
-        notify(item.path);
-    else
+    if (cached) {
+        unsigned what = AnalyzeNone;
+        if (r.thumbs.count)
+            what |= AnalyzeThumbnails;
+        if (r.peaks)
+            what |= AnalyzePeaks;
+        if (!r.proxy.empty())
+            what |= AnalyzeProxy;
+        if (what)
+            notify(item.path, what);
+    } else {
         cv_.notify_all();
+    }
+}
+
+void Analyzer::add_async_cache(const MediaItem &item) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!known_.insert(item.path).second)
+            return;
+        items_[item.path] = item;
+        results_[item.path] = Result{};
+        results_[item.path].want_proxy = wants_proxy(item);
+        enqueue_cache_load(item);
+        sort_queues();
+    }
+    cv_.notify_all();
+}
+
+void Analyzer::run_cache() {
+    lower_priority();
+    for (;;) {
+        MediaItem m;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            cv_.wait(lock, [&] { return quit_ || !cache_queue_.empty(); });
+            if (quit_)
+                return;
+            m = cache_queue_.front();
+            cache_queue_.pop_front();
+            ++cache_busy_;
+        }
+        Result r;
+        const bool cached = load_cached(m, r);
+        unsigned what = AnalyzeNone;
+        if (r.thumbs.count)
+            what |= AnalyzeThumbnails;
+        if (r.peaks)
+            what |= AnalyzePeaks;
+        if (!r.proxy.empty())
+            what |= AnalyzeProxy;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            results_[m.path] = r;
+            if (!cached) {
+                if (m.has_audio && m.type != MediaType::Image && !r.peaks)
+                    peaks_queue_.push_back(m);
+                queue_.push_back(m);
+                sort_queues();
+            }
+            --cache_busy_;
+            if (queue_.empty() && conform_queue_.empty() && busy_ == 0 && peaks_queue_.empty() && peaks_busy_ == 0 &&
+                cache_queue_.empty() && cache_busy_ == 0)
+                idle_cv_.notify_all();
+        }
+        if (what)
+            notify(m.path, what);
+        if (!cached)
+            cv_.notify_all();
+    }
 }
 
 bool Analyzer::load_cached(const MediaItem &m, Result &r) const {
@@ -381,11 +472,24 @@ AnalyzerStatus Analyzer::status() const {
     return s;
 }
 
+std::vector<std::string> Analyzer::queued_paths() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::string> out;
+    for (const auto &m : cache_queue_)
+        out.push_back(m.path);
+    for (const auto &m : queue_)
+        out.push_back(m.path);
+    for (const auto &m : peaks_queue_)
+        if (std::find(out.begin(), out.end(), m.path) == out.end())
+            out.push_back(m.path);
+    return out;
+}
+
 bool Analyzer::wait_idle(int timeout_ms) {
     std::unique_lock<std::mutex> lock(mutex_);
-    return idle_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
-                             [&] {
-        return queue_.empty() && conform_queue_.empty() && busy_ == 0 && peaks_queue_.empty() && peaks_busy_ == 0;
+    return idle_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] {
+        return queue_.empty() && conform_queue_.empty() && busy_ == 0 && peaks_queue_.empty() && peaks_busy_ == 0 &&
+               cache_queue_.empty() && cache_busy_ == 0;
     });
 }
 
@@ -402,10 +506,26 @@ void Analyzer::run() {
             if (quit_)
                 return;
             // The first queued file nobody is working on; then conform proxies.
-            auto it = std::find_if(queue_.begin(), queue_.end(), [&](const MediaItem &m) { return !working_.count(m.path); });
+            auto it = queue_.end();
+            int best = 3;
+            for (auto q = queue_.begin(); q != queue_.end(); ++q) {
+                if (working_.count(q->path))
+                    continue;
+                const int r = rank_of(q->path);
+                if (r < best) {
+                    best = r;
+                    it = q;
+                    if (r == 0)
+                        break;
+                }
+            }
             if (it == queue_.end() && !conform_queue_.empty()) {
-                job = conform_queue_.front();
-                conform_queue_.pop_front();
+                auto cj = std::min_element(conform_queue_.begin(), conform_queue_.end(),
+                                           [this](const ConformJob &a, const ConformJob &b) {
+                                               return rank_of(a.path) < rank_of(b.path);
+                                           });
+                job = *cj;
+                conform_queue_.erase(cj);
                 conform = true;
                 ++busy_;
                 gchar *base = g_path_get_basename(job.path.c_str());
@@ -440,10 +560,10 @@ void Analyzer::run() {
                 --busy_;
                 if (busy_ == 0)
                     current_.clear();
-                if (queue_.empty() && conform_queue_.empty() && busy_ == 0)
+                if (queue_.empty() && conform_queue_.empty() && busy_ == 0 && cache_queue_.empty() && cache_busy_ == 0)
                     idle_cv_.notify_all();  // wait_idle() also checks the peaks lane
             }
-            notify(job.path);
+            notify(job.path, AnalyzeConform);
             continue;
         }
         try {
@@ -457,10 +577,23 @@ void Analyzer::run() {
             --busy_;
             if (busy_ == 0)
                 current_.clear();
-            if (queue_.empty() && conform_queue_.empty() && busy_ == 0)
+            if (queue_.empty() && conform_queue_.empty() && busy_ == 0 && cache_queue_.empty() && cache_busy_ == 0)
                 idle_cv_.notify_all();  // wait_idle() also checks the peaks lane
         }
-        notify(item.path);
+        unsigned what = AnalyzeNone;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = results_.find(item.path);
+            if (it != results_.end()) {
+                if (it->second.thumbs.count)
+                    what |= AnalyzeThumbnails;
+                if (!it->second.proxy.empty())
+                    what |= AnalyzeProxy;
+            }
+        }
+        if (!what)
+            what = AnalyzeThumbnails;
+        notify(item.path, what);
     }
 }
 
@@ -473,8 +606,12 @@ void Analyzer::run_peaks() {
             cv_.wait(lock, [&] { return quit_ || (!peaks_queue_.empty() && !paused_); });
             if (quit_)
                 return;
-            m = peaks_queue_.front();
-            peaks_queue_.pop_front();
+            auto it = std::min_element(peaks_queue_.begin(), peaks_queue_.end(),
+                                       [this](const MediaItem &a, const MediaItem &b) {
+                                           return rank_of(a.path) < rank_of(b.path);
+                                       });
+            m = *it;
+            peaks_queue_.erase(it);
             ++peaks_busy_;
         }
         bool made = false;
@@ -486,11 +623,12 @@ void Analyzer::run_peaks() {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             --peaks_busy_;
-            if (queue_.empty() && conform_queue_.empty() && busy_ == 0 && peaks_queue_.empty() && peaks_busy_ == 0)
+            if (queue_.empty() && conform_queue_.empty() && busy_ == 0 && peaks_queue_.empty() && peaks_busy_ == 0 &&
+                cache_queue_.empty() && cache_busy_ == 0)
                 idle_cv_.notify_all();
         }
         if (made)
-            notify(m.path);
+            notify(m.path, AnalyzePeaks);
     }
 }
 
@@ -576,7 +714,7 @@ void Analyzer::work(const MediaItem &m) {
     if (make_thumbs && !exact) {
         if (!key_thumbs(m, tbase, stopping))
             return;
-        notify(m.path);
+        notify(m.path, AnalyzeThumbnails);
         if (!make_proxy)
             return;
     }

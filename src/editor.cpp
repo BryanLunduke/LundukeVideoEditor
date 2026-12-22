@@ -46,23 +46,87 @@ Editor::Editor() {
     char id[64];
     std::snprintf(id, sizeof id, "%d-%ld", int(getpid()), long(std::time(nullptr)));
     session_id_ = id;
-    analyzer.set_notify([this](const std::string &) { analyzed_.emit(); });
+    analyzer.set_notify([this](const AnalyzeNotice &n) {
+        {
+            std::lock_guard<std::mutex> lock(analyzed_mutex_);
+            analyzed_pending_[n.path] |= n.what;
+        }
+        analyzed_.emit();
+    });
     analyzed_.connect(sigc::mem_fun(*this, &Editor::on_analyzed));
     imported_.connect(sigc::mem_fun(*this, &Editor::on_imported));
     autosaved_.connect(sigc::mem_fun(*this, &Editor::on_autosaved));
+    start_import_pool();
     reset();
 }
 
 Editor::~Editor() {
     analyzer.set_notify(nullptr);
+    media_flush_.disconnect();
+    import_flush_.disconnect();
+    placeholder_flush_.disconnect();
     cancel_imports();
-    for (auto &th : import_threads_)
+    {
+        std::lock_guard<std::mutex> lock(import_mutex_);
+        import_quit_ = true;
+    }
+    import_cv_.notify_all();
+    for (auto &th : import_workers_)
         if (th.joinable())
             th.join();
     wait_autosave();
 }
 
-void Editor::on_analyzed() { signal_media.emit(); }
+void Editor::on_analyzed() {
+    if (!media_flush_.connected())
+        media_flush_ = Glib::signal_timeout().connect(sigc::mem_fun(*this, &Editor::flush_media_timeout), 24);
+}
+
+bool Editor::flush_media_timeout() {
+    flush_media();
+    return false;
+}
+
+void Editor::flush_media() {
+    media_flush_.disconnect();
+    MediaUpdate u;
+    {
+        std::lock_guard<std::mutex> lock(analyzed_mutex_);
+        for (auto &kv : analyzed_pending_) {
+            u.what |= kv.second;
+            u.paths.push_back(kv.first);
+        }
+        analyzed_pending_.clear();
+    }
+    if (!u.what && u.paths.empty())
+        return;
+    signal_media_update.emit(u);
+    signal_media.emit();
+}
+
+void Editor::notify_media_reload(const std::string &path) {
+    MediaUpdate u;
+    u.what = AnalyzeReload | AnalyzeConform | AnalyzeProxy;
+    if (!path.empty())
+        u.paths.push_back(path);
+    signal_media_update.emit(u);
+    signal_media.emit();
+}
+
+void Editor::queue_placeholder_notify() {
+    placeholder_pending_ = true;
+    if (!placeholder_flush_.connected())
+        placeholder_flush_ = Glib::signal_timeout().connect(sigc::mem_fun(*this, &Editor::flush_placeholder_notify), 16);
+}
+
+bool Editor::flush_placeholder_notify() {
+    placeholder_flush_.disconnect();
+    if (placeholder_pending_) {
+        placeholder_pending_ = false;
+        notify_changed();
+    }
+    return false;
+}
 
 void Editor::notify_changed() {
     signal_changed.emit();
@@ -385,7 +449,7 @@ bool Editor::load(const std::string &path, std::string *error, std::vector<std::
         if (m.pending)
             import_async(m.path);
         else if (g_file_test(m.path.c_str(), G_FILE_TEST_EXISTS))
-            analyzer.add(m);
+            analyzer.add_async_cache(m);
     }
     if (remember)
         add_recent(path);
@@ -450,66 +514,118 @@ bool Editor::import(const std::string &path, std::string *error) {
     return true;
 }
 
-void Editor::import_async(const std::string &path, const std::function<void(bool, std::string)> &done) {
-    const std::string canon = canonical_media_path(path);
-    const MediaItem *have = project.media_item(path);
-    if (!have)
-        have = project.media_item(canon);
-    if (!have) {
-        for (const auto &m : project.media)
-            if (canonical_media_path(m.path) == canon) {
-                have = &m;
-                break;
-            }
-    }
-    if (have && !have->pending) {
-        if (done)
-            done(true, {});
-        return;
-    }
-    const std::string probe_path = have ? have->path : path;
-    const std::string probe_key = canonical_media_path(probe_path);
-    {
-        std::lock_guard<std::mutex> lock(import_mutex_);
-        if (active_import_probes_.count(probe_key)) {
-            // Probe already running for this path: wait for that job.
-            if (done)
-                import_waiters_[probe_path].push_back(done);
-            return;
-        }
-        active_import_probes_.insert(probe_key);
-        if (done)
-            import_waiters_[probe_path].push_back(done);
-    }
-    if (!have) {
-        MediaItem stub;
-        stub.path = path;
-        auto slash = path.rfind('/');
-        stub.name = slash == std::string::npos ? path : path.substr(slash + 1);
-        stub.pending = true;
-        stub.codecs = "Reading…";
+void Editor::start_import_pool() {
+    const unsigned hc = std::max(1u, std::thread::hardware_concurrency());
+    const int n = int(std::clamp(hc, 4u, 6u));
+    for (int i = 0; i < n; ++i)
+        import_workers_.emplace_back([this] { import_worker(); });
+}
+
+void Editor::import_worker() {
+    for (;;) {
+        ProbeJob job;
         {
-            std::lock_guard<std::mutex> lock(mutex);
-            project.add_media(stub);
-            project.touch();
+            std::unique_lock<std::mutex> lock(import_mutex_);
+            import_cv_.wait(lock, [&] { return import_quit_ || !import_queue_.empty(); });
+            if (import_quit_ && import_queue_.empty())
+                return;
+            if (import_queue_.empty())
+                continue;
+            job = std::move(import_queue_.front());
+            import_queue_.pop_front();
         }
-        notify_changed();
-    }
-    const std::uint64_t gen = import_gen_.load();
-    ++import_jobs_;
-    import_threads_.emplace_back([this, probe_path, probe_key, gen] {
         ImportDone r;
-        r.path = probe_path;
-        r.gen = gen;
-        r.ok = probe_media(probe_path, r.item, &r.error);
+        r.path = job.path;
+        r.gen = job.gen;
+        r.ok = probe_media(job.path, r.item, &r.error);
         {
             std::lock_guard<std::mutex> lock(import_mutex_);
             import_done_.push_back(std::move(r));
-            active_import_probes_.erase(probe_key);
+            ++import_unapplied_;
+            active_import_probes_.erase(job.key);
         }
-        imported_.emit();
+        if (!import_quit_)
+            imported_.emit();
         --import_jobs_;
-    });
+    }
+}
+
+void Editor::enqueue_probe(const std::string &probe_path, const std::string &probe_key) {
+    ProbeJob job;
+    job.path = probe_path;
+    job.key = probe_key;
+    job.gen = import_gen_.load();
+    ++import_jobs_;
+    {
+        std::lock_guard<std::mutex> lock(import_mutex_);
+        import_queue_.push_back(std::move(job));
+    }
+    import_cv_.notify_one();
+}
+
+void Editor::import_async(const std::string &path, const std::function<void(bool, std::string)> &done) {
+    import_async_many({path}, done ? [done](const std::string &, bool ok, std::string err) { done(ok, std::move(err)); }
+                                   : std::function<void(const std::string &, bool, std::string)>{});
+}
+
+void Editor::import_async_many(const std::vector<std::string> &paths,
+                               const std::function<void(const std::string &, bool, std::string)> &done) {
+    bool added = false;
+    for (const auto &path : paths) {
+        const std::string canon = canonical_media_path(path);
+        const MediaItem *have = project.media_item(path);
+        if (!have)
+            have = project.media_item(canon);
+        if (!have) {
+            for (const auto &m : project.media)
+                if (canonical_media_path(m.path) == canon) {
+                    have = &m;
+                    break;
+                }
+        }
+        auto wrap = [done, path](bool ok, std::string err) {
+            if (done)
+                done(path, ok, std::move(err));
+        };
+        if (have && !have->pending) {
+            wrap(true, {});
+            continue;
+        }
+        const std::string probe_path = have ? have->path : path;
+        const std::string probe_key = canonical_media_path(probe_path);
+        bool already = false;
+        {
+            std::lock_guard<std::mutex> lock(import_mutex_);
+            if (active_import_probes_.count(probe_key)) {
+                if (done)
+                    import_waiters_[probe_path].push_back(wrap);
+                already = true;
+            } else {
+                active_import_probes_.insert(probe_key);
+                if (done)
+                    import_waiters_[probe_path].push_back(wrap);
+            }
+        }
+        if (already)
+            continue;
+        if (!have) {
+            MediaItem stub;
+            stub.path = path;
+            auto slash = path.rfind('/');
+            stub.name = slash == std::string::npos ? path : path.substr(slash + 1);
+            stub.pending = true;
+            stub.codecs = "Reading…";
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                project.add_media(stub);
+                project.touch();
+            }
+            added = true;
+        }
+        enqueue_probe(probe_path, probe_key);
+    }
+    if (added)
+        queue_placeholder_notify();
 }
 
 void Editor::cancel_imports() {
@@ -517,14 +633,24 @@ void Editor::cancel_imports() {
     // Leave worker probes to finish; their results are ignored.
 }
 
-bool Editor::import_pending() const { return import_jobs_.load() > 0; }
-
 void Editor::on_imported() {
+    if (!import_flush_.connected())
+        import_flush_ = Glib::signal_timeout().connect(sigc::mem_fun(*this, &Editor::flush_imports_timeout), 40);
+}
+
+bool Editor::flush_imports_timeout() {
     std::vector<ImportDone> done;
     {
         std::lock_guard<std::mutex> lock(import_mutex_);
         done.swap(import_done_);
     }
+    apply_imported(std::move(done));
+    import_unapplied_ = 0;
+    import_flush_.disconnect();
+    return false;
+}
+
+void Editor::apply_imported(std::vector<ImportDone> done) {
     auto take_waiters = [&](const std::string &path) {
         std::vector<std::function<void(bool, std::string)>> cbs;
         std::lock_guard<std::mutex> lock(import_mutex_);
@@ -535,15 +661,13 @@ void Editor::on_imported() {
         }
         return cbs;
     };
+    std::vector<ImportDone> ok_items;
+    std::vector<std::pair<ImportDone, std::vector<std::function<void(bool, std::string)>>>> failed;
+    std::vector<std::pair<ImportDone, std::vector<std::function<void(bool, std::string)>>>> succeeded;
     for (auto &r : done) {
         auto cbs = take_waiters(r.path);
         if (r.done)
             cbs.push_back(r.done);
-        auto report = [&](bool ok, const std::string &err) {
-            for (auto &cb : cbs)
-                if (cb)
-                    cb(ok, err);
-        };
         if (r.gen != import_gen_.load())
             continue;
         bool had_pending = false;
@@ -554,29 +678,50 @@ void Editor::on_imported() {
                     had_pending = true;
         }
         if (!had_pending) {
-            // The placeholder was removed before probing finished.
-            report(false, {});
+            for (auto &cb : cbs)
+                if (cb)
+                    cb(false, {});
             continue;
         }
         if (!r.ok) {
-            edit("Import failed", [&](Project &p) {
-                p.media.erase(std::remove_if(p.media.begin(), p.media.end(),
-                                             [&](const MediaItem &m) { return m.path == r.path && m.pending; }),
-                              p.media.end());
-                return true;
-            });
-            report(false, r.error);
+            failed.push_back({std::move(r), std::move(cbs)});
             continue;
         }
-        r.item.pending = false;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
+        succeeded.push_back({std::move(r), std::move(cbs)});
+        ok_items.push_back(succeeded.back().first);
+    }
+    if (!failed.empty()) {
+        edit(failed.size() == 1 ? "Import failed" : "Import failed (" + std::to_string(failed.size()) + " files)",
+             [&](Project &p) {
+                 for (const auto &f : failed) {
+                     p.media.erase(std::remove_if(p.media.begin(), p.media.end(),
+                                                  [&](const MediaItem &m) { return m.path == f.first.path && m.pending; }),
+                                   p.media.end());
+                 }
+                 return true;
+             });
+        for (auto &f : failed)
+            for (auto &cb : f.second)
+                if (cb)
+                    cb(false, f.first.error);
+    }
+    if (ok_items.empty())
+        return;
+    last_import_batch_ = int(ok_items.size());
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (const auto &r : ok_items)
             project.media.erase(std::remove_if(project.media.begin(), project.media.end(),
                                                [&](const MediaItem &m) { return m.path == r.path && m.pending; }),
                                 project.media.end());
-        }
-        const MediaItem item = r.item;
-        edit("Import " + item.name, [&](Project &p) {
+    }
+    const std::string label =
+        ok_items.size() == 1 ? "Import " + ok_items.front().item.name
+                             : "Import " + std::to_string(ok_items.size()) + " files";
+    edit(label, [&](Project &p) {
+        for (auto &r : ok_items) {
+            MediaItem item = r.item;
+            item.pending = false;
             bool first = item.type == MediaType::Video && item.width > 0 && p.duration() == 0;
             for (const auto &x : p.media)
                 first &= x.type != MediaType::Video;
@@ -590,10 +735,16 @@ void Editor::on_imported() {
                     p.fps_den = rr.den;
                 }
             }
-            return true;
-        });
+        }
+        return true;
+    });
+    for (auto &s : succeeded) {
+        MediaItem item = s.first.item;
+        item.pending = false;
         analyzer.add(item);
-        report(true, {});
+        for (auto &cb : s.second)
+            if (cb)
+                cb(true, {});
     }
 }
 

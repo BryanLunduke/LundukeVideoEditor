@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <memory>
+#include <set>
 
 using namespace lve;
 
@@ -227,12 +228,53 @@ MediaBin::MediaBin(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 6), edi
     build_titles();
     build_transitions();
     changed_ = editor_.signal_changed.connect([this] { rebuild(); });
-    media_ = editor_.signal_media.connect([this] {
-        strips_.clear();
-        signature_.clear();
-        rebuild();
+    media_ = editor_.signal_media.connect([this] {});
+    media_update_ = editor_.signal_media_update.connect([this](const MediaUpdate &u) {
+        for (const auto &path : u.paths) {
+            if (u.has(AnalyzeThumbnails))
+                strips_.erase(path);
+            auto it = tiles_.find(path);
+            if (it != tiles_.end() && it->second)
+                it->second->queue_draw();
+        }
+        media_box_.queue_draw();
+        media_list_.queue_draw();
     });
     rebuild();
+}
+
+MediaBin::~MediaBin() {
+    for (auto &kv : tiles_)
+        if (kv.second)
+            kv.second->unreference();
+    tiles_.clear();
+}
+
+static std::string tile_stamp_of(const MediaItem &m) {
+    return std::to_string(m.duration) + "|" + (m.pending ? "1" : "0") + "|" + m.name + "|" + std::to_string(m.label) +
+           (m.favorite ? "*" : "") + "|" + std::to_string(m.width) + "x" + std::to_string(m.height);
+}
+
+void MediaBin::remember_tile(const std::string &path, Gtk::Widget *w) {
+    if (!w)
+        return;
+    w->reference();
+    tiles_[path] = w;
+}
+
+void MediaBin::drop_tile(const std::string &path) {
+    auto it = tiles_.find(path);
+    if (it == tiles_.end())
+        return;
+    if (it->second)
+        it->second->unreference();
+    tiles_.erase(it);
+    tile_stamp_.erase(path);
+}
+
+Gtk::Widget *MediaBin::tile_widget(const std::string &path) const {
+    auto it = tiles_.find(path);
+    return it == tiles_.end() ? nullptr : it->second;
 }
 
 void MediaBin::refresh() {
@@ -649,19 +691,31 @@ void MediaBin::rebuild() {
     // Rebuild the tiles only when the media list changes; otherwise just
     // redraw (the "used" dots follow timeline edits).
     const std::string q = search_.get_text().lowercase();
-    std::string sig = q + "|" + std::to_string(folder_) + "|" + sort_ + "|" + (list_ ? "L" : "G") + "|" +
-                      (favorites_only_ ? "F" : "") + std::to_string(label_filter_) + "\n";
+    std::string view = q + "|" + std::to_string(folder_) + "|" + sort_ + "|" + (list_ ? "L" : "G") + "|" +
+                       (favorites_only_ ? "F" : "") + std::to_string(label_filter_) + "\n";
     for (const auto &f : editor_.project.folders)
-        sig += "f" + std::to_string(f.id) + f.name + "\n";
+        view += "f" + std::to_string(f.id) + f.name + "\n";
+    std::string sig = view;
     for (const auto &m : editor_.project.media)
         sig += m.path + "|" + std::to_string(m.duration) + "|" + (m.pending ? "1" : "0") + "|" +
-               std::to_string(m.folder) + "|" + std::to_string(m.label) + (m.favorite ? "*" : "") + "\n";
+               std::to_string(m.folder) + "|" + std::to_string(m.label) + (m.favorite ? "*" : "") + "|" + m.name +
+               "\n";
     if (sig == signature_) {
         media_box_.queue_draw();
         media_list_.queue_draw();
         return;
     }
+    const bool view_changed = view != view_signature_ || tiles_.empty();
     signature_ = sig;
+    view_signature_ = view;
+    if (view_changed)
+        rebuild_full();
+    else
+        rebuild_incremental();
+}
+
+void MediaBin::rebuild_full() {
+    ++full_rebuilds_;
     rebuild_folders();
     if (auto *topw = get_toplevel())
         topw->queue_draw();
@@ -669,13 +723,20 @@ void MediaBin::rebuild() {
         media_box_.remove(*c);
     for (auto *c : media_list_.get_children())
         media_list_.remove(*c);
-    int shown = 0;
+    for (auto &kv : tiles_)
+        if (kv.second)
+            kv.second->unreference();
+    tiles_.clear();
+    tile_stamp_.clear();
     for (const auto &m : shown_items()) {
+        Gtk::Widget *w = list_ ? make_list_row(m) : make_tile(m);
         if (list_)
-            media_list_.append(*make_list_row(m));
+            media_list_.append(*w);
         else
-            media_box_.add(*make_tile(m));
-        ++shown;
+            media_box_.add(*w);
+        remember_tile(m.path, w);
+        tile_stamp_[m.path] = tile_stamp_of(m);
+        ++tiles_created_;
     }
     const bool empty = editor_.project.media.empty() && editor_.project.folders.empty();
     empty_.set_visible(empty);
@@ -696,7 +757,94 @@ void MediaBin::rebuild() {
     media_page_.show_all();
     media_page_.queue_resize();
     media_page_.queue_draw();
-    (void)shown;
+}
+
+void MediaBin::rebuild_incremental() {
+    rebuild_folders();
+    const auto shown = shown_items();
+    std::set<std::string> want;
+    for (const auto &m : shown)
+        want.insert(m.path);
+
+    // Drop tiles that left the view; keep the rest alive.
+    std::vector<std::string> gone;
+    for (const auto &kv : tiles_)
+        if (!want.count(kv.first))
+            gone.push_back(kv.first);
+    for (const auto &path : gone) {
+        if (Gtk::Widget *w = tiles_[path]) {
+            if (w->get_parent())
+                w->get_parent()->remove(*w);
+        }
+        drop_tile(path);
+    }
+
+    for (const auto &m : shown) {
+        auto it = tiles_.find(m.path);
+        const bool fresh = it == tiles_.end() || !it->second || tile_stamp_[m.path] != tile_stamp_of(m);
+        if (!fresh)
+            continue;
+        if (Gtk::Widget *old = tile_widget(m.path)) {
+            if (old->get_parent())
+                old->get_parent()->remove(*old);
+            drop_tile(m.path);
+        }
+        Gtk::Widget *w = list_ ? make_list_row(m) : make_tile(m);
+        remember_tile(m.path, w);
+        tile_stamp_[m.path] = tile_stamp_of(m);
+        ++tiles_created_;
+    }
+
+    // Re-pack in sort order without destroying unchanged tiles.
+    // FlowBox wraps each tile in a FlowBoxChild, so remove the inner widget.
+    auto unpack = [](Gtk::Container &box) {
+        auto kids = box.get_children();
+        for (auto *c : kids) {
+            if (auto *fbc = dynamic_cast<Gtk::FlowBoxChild *>(c)) {
+                if (Gtk::Widget *inner = fbc->get_child())
+                    box.remove(*inner);
+            } else if (auto *lbr = dynamic_cast<Gtk::ListBoxRow *>(c)) {
+                if (Gtk::Widget *inner = lbr->get_child())
+                    box.remove(*inner);
+            } else {
+                box.remove(*c);
+            }
+        }
+    };
+    unpack(media_box_);
+    unpack(media_list_);
+    for (const auto &m : shown) {
+        Gtk::Widget *w = tile_widget(m.path);
+        if (!w)
+            continue;
+        if (w->get_parent())
+            w->get_parent()->remove(*w);
+        if (list_)
+            media_list_.append(*w);
+        else
+            media_box_.add(*w);
+        w->show_all();
+    }
+
+    const bool empty = editor_.project.media.empty() && editor_.project.folders.empty();
+    empty_.set_visible(empty);
+    media_scroll_.set_visible(!empty);
+    if (list_) {
+        if (media_scroll_.get_child() != &media_list_) {
+            media_scroll_.remove();
+            media_scroll_.add(media_list_);
+        }
+        media_list_.show_all();
+    } else {
+        if (media_scroll_.get_child() != &media_box_) {
+            media_scroll_.remove();
+            media_scroll_.add(media_box_);
+        }
+        media_box_.show_all();
+    }
+    media_page_.show_all();
+    media_page_.queue_resize();
+    media_page_.queue_draw();
 }
 
 void MediaBin::build_titles() {

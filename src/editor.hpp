@@ -14,6 +14,8 @@
 #include <sigc++/sigc++.h>
 
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -90,8 +92,13 @@ public:
     // Round 2: probe on a worker; the bin shows a placeholder until ready.
     // `done` is called on the GUI thread with ok and an error string.
     void import_async(const std::string &path, const std::function<void(bool, std::string)> &done = {});
+    // Round 6A: several files at once share one placeholder pass and one undo step.
+    void import_async_many(const std::vector<std::string> &paths,
+                           const std::function<void(const std::string &, bool, std::string)> &done = {});
     void cancel_imports();
-    bool import_pending() const;
+    bool import_pending() const { return import_jobs_.load() > 0 || import_unapplied_.load() > 0; }
+    int import_workers() const { return int(import_workers_.size()); }
+    int last_import_batch() const { return last_import_batch_; }
     // Put a bin item on the timeline at t. Returns the new (video) clip id.
     int place(const std::string &path, lve::Micros t, int track_hint = 0);
 
@@ -119,14 +126,26 @@ public:
     sigc::signal<void(bool)> signal_playhead;  // bool: set by the preview while playing
     sigc::signal<void()> signal_file;       // path or dirty state
     sigc::signal<void()> signal_media;      // analyzer results (thumbnails, proxies)
+    sigc::signal<void(lve::MediaUpdate)> signal_media_update;  // what changed, which files
 
     void notify_changed();
+    // Colour / conform renders that need the preview to reopen decoders.
+    void notify_media_reload(const std::string &path = {});
+    // Tests: deliver any coalesced analyzer notices now.
+    void flush_media();
 
     // Tests only: treat the project as it is now as saved.
     void mark_saved_for_test() { saved_revision_ = project.revision(); }
 
 private:
     void on_analyzed();
+    bool flush_media_timeout();
+    void queue_placeholder_notify();
+    bool flush_placeholder_notify();
+    void start_import_pool();
+    void import_worker();
+    void enqueue_probe(const std::string &probe_path, const std::string &probe_key);
+    bool flush_imports_timeout();
     std::string autosave_file() const;
 
     void prune_selection();
@@ -161,13 +180,30 @@ private:
         std::function<void(bool, std::string)> done;
         std::uint64_t gen = 0;
     };
+    void apply_imported(std::vector<ImportDone> done);
+    struct ProbeJob {
+        std::string path;
+        std::string key;
+        std::uint64_t gen = 0;
+    };
     std::mutex import_mutex_;
     std::vector<ImportDone> import_done_;
+    std::deque<ProbeJob> import_queue_;
+    std::condition_variable import_cv_;
     std::map<std::string, std::vector<std::function<void(bool, std::string)>>> import_waiters_;
-    std::set<std::string> active_import_probes_;  // paths whose probe thread is running
+    std::set<std::string> active_import_probes_;  // paths whose probe is queued or running
     std::atomic<int> import_jobs_{0};
+    std::atomic<int> import_unapplied_{0};
     std::atomic<std::uint64_t> import_gen_{1};
-    std::vector<std::thread> import_threads_;
+    std::vector<std::thread> import_workers_;
+    bool import_quit_ = false;
+    int last_import_batch_ = 0;
+    sigc::connection media_flush_;
+    sigc::connection import_flush_;
+    sigc::connection placeholder_flush_;
+    std::mutex analyzed_mutex_;
+    std::map<std::string, unsigned> analyzed_pending_;
+    bool placeholder_pending_ = false;
     std::thread autosave_thread_;
     std::atomic<bool> autosave_busy_{false};
     std::mutex autosave_mutex_;
