@@ -11,12 +11,16 @@
 #include "../editor.hpp"
 #include "../engine/export_queue.hpp"
 #include "../engine/exporter.hpp"
+#include "render_util.hpp"
 
 #include <gtkmm.h>
 
 #include <atomic>
+#include <cstdint>
 #include <map>
+#include <mutex>
 #include <thread>
+#include <vector>
 
 class ExportDialog : public Gtk::Window {
 public:
@@ -46,10 +50,19 @@ private:
     void on_format();
     std::string extension() const;
     Gtk::Widget *make_thumb(int w, int h);
+    void start_thumb();
+    void thumb_ready();
 
     Editor &editor_;
     lve::Project snapshot_;
     Glib::RefPtr<Gdk::Pixbuf> thumb_;
+    Gtk::DrawingArea *thumb_area_ = nullptr;
+    std::thread thumb_thread_;
+    Glib::Dispatcher thumb_dispatch_;
+    std::mutex thumb_mutex_;
+    std::uint64_t thumb_gen_ = 0;
+    ui::FrameRgba thumb_rgba_;
+    bool thumb_quit_ = false;
     Gtk::Stack stack_;
     // Setup.
     Gtk::Box presets_{Gtk::ORIENTATION_VERTICAL, 6};

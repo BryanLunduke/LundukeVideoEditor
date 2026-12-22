@@ -1,7 +1,7 @@
 project(
   'lunduke-video-editor',
   'cpp',
-  version: '0.6.0~perf-5c',
+  version: '0.6.0~perf-6a',
   license: 'GPL-3.0-or-later',
   meson_version: '>=0.56.0',
   default_options: [
@@ -570,6 +570,32 @@ test_perf_round5c = executable(
   install: false,
 )
 test('perf_round5c', test_perf_round5c, timeout: 300)
+
+# Perf round 6A: scoped analyzer updates, batched import, async thumbs.
+test_perf_round6a = executable(
+  'test_perf_round6a',
+  files(
+    'tests/test_perf_round6a.cpp',
+    'src/editor.cpp',
+    'src/preview/audio_output.cpp',
+    'src/preview/preview_engine.cpp',
+    'src/preview/preview_area.cpp',
+    'src/ui/timeline_view.cpp',
+    'src/ui/media_bin.cpp',
+    'src/ui/inspector.cpp',
+    'src/ui/colour_panel.cpp',
+    'src/ui/preview_panel.cpp',
+    'src/ui/widgets.cpp',
+    'src/ui/glyphs.cpp',
+    'src/ui/theme.cpp',
+    'src/ui/render_util.cpp',
+  ),
+  dependencies: [gtkmm_dep, gdk_x11_dep, engine_dep, avdevice_dep, epoxy_dep, thread_dep],
+  install: false,
+)
+test('perf_round6a', find_program('xvfb-run'),
+  args: ['-a', '-s', '-screen 0 1600x1000x24', test_perf_round6a.full_path()],
+  depends: test_perf_round6a, timeout: 120)
 
 bench_perf_round5c = executable(
   'bench_perf_round5c',

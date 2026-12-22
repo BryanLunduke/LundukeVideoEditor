@@ -2,6 +2,7 @@
 #include "export_dialog.hpp"
 
 #include "../engine/export_queue.hpp"
+#include "../engine/history.hpp"
 #include "../engine/writer.hpp"
 #include "glyphs.hpp"
 #include "render_util.hpp"
@@ -14,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <iomanip>
+#include <mutex>
 
 using namespace lve;
 
@@ -123,7 +125,11 @@ std::string human_time(double secs) {
 }  // namespace
 
 ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
-    : Gtk::Window(Gtk::WINDOW_TOPLEVEL), editor_(editor), snapshot_(editor.project) {
+    : Gtk::Window(Gtk::WINDOW_TOPLEVEL), editor_(editor) {
+    {
+        std::lock_guard<std::mutex> lock(editor_.mutex);
+        History::assign_sharing(snapshot_, editor_.project);
+    }
     set_title("Export");
     set_transient_for(parent);
     set_type_hint(Gdk::WINDOW_TYPE_HINT_DIALOG);
@@ -146,7 +152,8 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
         }
     });
     get_style_context()->add_class("lve-export");
-    thumb_ = ui::frame_pixbuf(snapshot_, snapshot_.duration() / 3, 320);
+    thumb_dispatch_.connect(sigc::mem_fun(*this, &ExportDialog::thumb_ready));
+    start_thumb();
 
     // ---- Setup page.
     auto *setup = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 18));
@@ -495,8 +502,42 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
     export_->grab_focus();
 }
 
+void ExportDialog::start_thumb() {
+    const std::uint64_t gen = ++thumb_gen_;
+    Project snap;
+    History::assign_sharing(snap, snapshot_);
+    const Micros t = snap.duration() / 3;
+    if (thumb_thread_.joinable()) {
+        thumb_quit_ = true;
+        thumb_thread_.join();
+        thumb_quit_ = false;
+    }
+    thumb_thread_ = std::thread([this, snap, t, gen] {
+        ui::FrameRgba rgba = ui::frame_rgba(snap, t, 320);
+        if (thumb_quit_ || gen != thumb_gen_)
+            return;
+        {
+            std::lock_guard<std::mutex> lock(thumb_mutex_);
+            thumb_rgba_ = std::move(rgba);
+        }
+        thumb_dispatch_.emit();
+    });
+}
+
+void ExportDialog::thumb_ready() {
+    ui::FrameRgba rgba;
+    {
+        std::lock_guard<std::mutex> lock(thumb_mutex_);
+        rgba = std::move(thumb_rgba_);
+    }
+    thumb_ = ui::pixbuf_from_rgba(rgba);
+    if (thumb_area_)
+        thumb_area_->queue_draw();
+}
+
 Gtk::Widget *ExportDialog::make_thumb(int w, int h) {
     auto *d = Gtk::manage(new Gtk::DrawingArea());
+    thumb_area_ = d;
     d->set_size_request(w, h);
     d->set_halign(Gtk::ALIGN_START);
     d->signal_draw().connect([this, w, h](const Cairo::RefPtr<Cairo::Context> &cr) {
@@ -524,6 +565,10 @@ Gtk::Widget *ExportDialog::make_thumb(int w, int h) {
 ExportDialog::~ExportDialog() {
     poll_.disconnect();
     cancel_ = true;
+    thumb_quit_ = true;
+    ++thumb_gen_;
+    if (thumb_thread_.joinable())
+        thumb_thread_.join();
     if (thread_.joinable())
         thread_.join();
 }

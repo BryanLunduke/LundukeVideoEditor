@@ -332,6 +332,36 @@ Gtk::SpinButton *Inspector::spin(double lo, double hi, double step, int digits) 
     return s;
 }
 
+void Inspector::queue_title_text() {
+    pending_title_ = text_.get_buffer()->get_text();
+    pending_title_clip_ = editor_.selected();
+    if (title_flush_.connected())
+        title_flush_.disconnect();
+    title_flush_ = Glib::signal_timeout().connect(sigc::mem_fun(*this, &Inspector::flush_title_text), 180);
+}
+
+bool Inspector::flush_title_text() {
+    title_flush_.disconnect();
+    const int id = pending_title_clip_;
+    const std::string t = pending_title_;
+    pending_title_clip_ = 0;
+    if (!id)
+        return false;
+    editor_.edit("Edit text", [id, t](Project &p) {
+        Clip *c = p.clip(id);
+        if (!c || !p.editable(id) || c->kind != ClipKind::Text || c->text.text == t)
+            return false;
+        c->text.text = t;
+        const auto nl = t.find('\n');
+        c->name = nl == std::string::npos ? t : t.substr(0, nl);
+        if (c->name.empty())
+            c->name = "Text";
+        p.touch();
+        return true;
+    }, "Edit text#" + std::to_string(id));
+    return false;
+}
+
 void Inspector::change(const std::string &label, const std::function<void(Project &, Clip &)> &fn, bool merge) {
     if (syncing_)
         return;
@@ -682,14 +712,13 @@ void Inspector::build_text_tab() {
     words->body().pack_start(*dim_text("First line is the title, next lines the subtitle. Tip: double-click the title on the preview to type there.", true),
                              Gtk::PACK_SHRINK);
     text_.get_buffer()->signal_changed().connect([this] {
-        const std::string t = text_.get_buffer()->get_text();
-        change("Edit text", [t](Project &, Clip &c) {
-            c.text.text = t;
-            const auto nl = t.find('\n');
-            c.name = nl == std::string::npos ? t : t.substr(0, nl);
-            if (c.name.empty())
-                c.name = "Text";
-        });
+        if (syncing_)
+            return;
+        queue_title_text();
+    });
+    text_.signal_focus_out_event().connect([this](GdkEventFocus *) {
+        flush_title_text();
+        return false;
     });
     tc.pack_start(*words, Gtk::PACK_SHRINK);
     words_card_ = words;
@@ -1006,6 +1035,8 @@ void Inspector::add_effect(const std::string &type) {
 }
 
 void Inspector::sync() {
+    if (pending_title_clip_ && pending_title_clip_ != editor_.selected())
+        flush_title_text();
     syncing_ = true;
     const int id = editor_.selected();
     const Project &p = editor_.project;
@@ -1374,6 +1405,7 @@ void Inspector::thumbs_ready() {
 }
 
 Inspector::~Inspector() {
+    title_flush_.disconnect();
     {
         std::lock_guard<std::mutex> lock(thumb_mutex_);
         thumb_quit_ = true;

@@ -9,13 +9,19 @@
 #include "../preview/preview_area.hpp"
 #include "../preview/preview_engine.hpp"
 #include "../engine/tracker.hpp"
+#include "render_util.hpp"
 #include "widgets.hpp"
 
 #include <gtkmm.h>
 
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 struct SwsContext;
 
@@ -86,8 +92,11 @@ private:
         std::string la, lb;
         Glib::RefPtr<Gdk::Pixbuf> pa, pb;
         sigc::connection idle;
+        std::uint64_t gen = 0;
     } two_up_;
     void render_two_up();
+    void two_up_ready();
+    void stop_two_up_worker();
     double zebra_ire_ = 95;
     int zebra_phase_ = 0;
     struct Box {
@@ -165,6 +174,12 @@ private:
     double track_x0_ = 0, track_y0_ = 0;
 
     void sync_draft_quality();
+    Glib::Dispatcher two_up_dispatch_;
+    std::thread two_up_thread_;
+    std::mutex two_up_mutex_;
+    std::atomic<std::uint64_t> two_up_gen_{0};
+    ui::FrameRgba two_up_ra_, two_up_rb_;
+    lve::Micros two_up_ready_a_ = -1, two_up_ready_b_ = -1;
     SwsContext *scopes_sws_ = nullptr;
     int scopes_sws_w_ = 0, scopes_sws_h_ = 0, scopes_sws_fmt_ = -1;
     SwsContext *display_sws_ = nullptr;

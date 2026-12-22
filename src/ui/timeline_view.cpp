@@ -83,7 +83,10 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
     hadj_ = Gtk::Adjustment::create(0, 0, 60, 1, 10, 10);
     hscroll_.set_orientation(Gtk::ORIENTATION_HORIZONTAL);
     hscroll_.set_adjustment(hadj_);
-    hadj_->signal_value_changed().connect([this] { redraw(); });
+    hadj_->signal_value_changed().connect([this] {
+        redraw();
+        signal_view_changed.emit();
+    });
 
     time_label_.set_size_request(kHeaderWidth, kRuler);
     time_label_.set_xalign(0.1);
@@ -193,11 +196,24 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
         }
         minimap_.queue_draw();
     });
-    media_conn_ = editor_.signal_media.connect([this] {
-        thumbs_.clear();
-        clip_bodies_.clear();
-        peaks_.clear();
-        offline_.clear();
+    media_conn_ = editor_.signal_media_update.connect([this](const MediaUpdate &u) {
+        for (const auto &path : u.paths) {
+            if (u.has(AnalyzeThumbnails) || u.has(AnalyzeProxy) || u.has(AnalyzeReload)) {
+                thumbs_.erase(path);
+                thumb_ready_.erase(path);
+            }
+            if (u.has(AnalyzePeaks))
+                peaks_.erase(path);
+            offline_.erase(path);
+            ++media_gen_[path];
+            for (auto it = clip_bodies_.begin(); it != clip_bodies_.end();) {
+                const Clip *c = editor_.project.clip(it->first);
+                if (c && c->path == path)
+                    it = clip_bodies_.erase(it);
+                else
+                    ++it;
+            }
+        }
         redraw();
     });
     // Files can come back (a drive plugged in) or go while the window is in
@@ -217,7 +233,7 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
 
 // Whether a clip's file is missing, checked once per path (not a stat per
 // clip per paint).
-bool TimelineView::is_offline(const std::string &path) {
+bool TimelineView::is_offline(const std::string &path) const {
     auto it = offline_.find(path);
     if (it == offline_.end())
         it = offline_.emplace(path, !Glib::file_test(path, Glib::FILE_TEST_EXISTS)).first;
@@ -327,6 +343,7 @@ void TimelineView::apply_zoom(double pps, double anchor) {
         redraw();
     }
     signal_zoom_changed.emit(pps_);
+    signal_view_changed.emit();
 }
 
 void TimelineView::set_zoom(double pps, double anchor, bool animate) {
@@ -388,6 +405,104 @@ void TimelineView::ensure_visible(Micros t) {
         update_scroll();
         hadj_->set_value(std::max(0.0, double(t) / kSecond - (w * 0.1) / pps_));
     }
+}
+
+std::uint64_t TimelineView::clip_body_sig(const Clip &c, const Track &t, double cw, double h, int alpha_q,
+                                         int audio_index) const {
+    auto mix = [](std::uint64_t hsh, std::uint64_t v) {
+        hsh ^= v + 0x9e3779b97f4a7c15ull + (hsh << 6) + (hsh >> 2);
+        return hsh;
+    };
+    auto mixs = [&](std::uint64_t hsh, const std::string &s) {
+        for (unsigned char ch : s)
+            hsh = mix(hsh, ch);
+        return mix(hsh, s.size());
+    };
+    std::uint64_t hsh = 1469598103934665603ull;
+    hsh = mix(hsh, std::uint64_t(c.id));
+    hsh = mix(hsh, std::uint64_t(c.kind));
+    hsh = mixs(hsh, c.path);
+    hsh = mixs(hsh, c.name);
+    hsh = mix(hsh, std::uint64_t(c.in));
+    hsh = mix(hsh, std::uint64_t(c.out));
+    hsh = mix(hsh, std::uint64_t(c.start));
+    hsh = mix(hsh, std::uint64_t(c.hold));
+    hsh = mix(hsh, std::uint64_t(std::llround(c.speed * 1000)));
+    hsh = mix(hsh, std::uint64_t(c.link));
+    hsh = mix(hsh, std::uint64_t(c.pair));
+    hsh = mix(hsh, c.fit ? 1 : 0);
+    hsh = mix(hsh, c.fill ? 1 : 0);
+    hsh = mix(hsh, std::uint64_t(std::llround(c.xf.opacity * 1000)));
+    hsh = mix(hsh, std::uint64_t(std::llround(c.xf.scale * 1000)));
+    hsh = mix(hsh, std::uint64_t(std::llround(c.volume * 1000)));
+    hsh = mixs(hsh, c.text.text);
+    hsh = mix(hsh, std::uint64_t(c.transition));
+    hsh = mix(hsh, std::uint64_t(c.transition_type));
+    hsh = mix(hsh, std::uint64_t(t.kind));
+    hsh = mix(hsh, std::uint64_t(audio_index));
+    hsh = mix(hsh, std::uint64_t(std::llround(cw * 10)));
+    hsh = mix(hsh, std::uint64_t(std::llround(h * 10)));
+    hsh = mix(hsh, std::uint64_t(std::llround(pps_ * 100)));
+    hsh = mix(hsh, std::uint64_t(alpha_q));
+    hsh = mix(hsh, (!c.path.empty() && is_offline(c.path)) ? 1 : 0);
+    auto git = media_gen_.find(c.path);
+    hsh = mix(hsh, git == media_gen_.end() ? 0 : git->second);
+    hsh = mix(hsh, thumbs_.contains(c.path) ? 1 : 0);
+    hsh = mix(hsh, peaks_.count(c.path) ? 1 : 0);
+    for (const auto &e : c.effects) {
+        hsh = mixs(hsh, e.type);
+        hsh = mix(hsh, e.enabled ? 1 : 0);
+        for (const auto &kv : e.params) {
+            hsh = mixs(hsh, kv.first);
+            hsh = mix(hsh, std::uint64_t(std::llround(kv.second * 1000)));
+        }
+    }
+    for (const auto &kv : c.keys) {
+        hsh = mixs(hsh, kv.first);
+        for (const auto &k : kv.second) {
+            hsh = mix(hsh, std::uint64_t(k.t));
+            hsh = mix(hsh, std::uint64_t(std::llround(k.v * 1000)));
+        }
+    }
+    if (key_clip_ == c.id)
+        hsh = mix(hsh, std::uint64_t(key_time_));
+    if (hover_key_clip_ == c.id)
+        hsh = mix(hsh, 1);
+    // Partial off-canvas clips draw a clipped filmstrip; include the window.
+    const double x0 = x_of(c.start);
+    hsh = mix(hsh, std::uint64_t(int(std::floor(x0))));
+    hsh = mix(hsh, std::uint64_t(canvas_.get_allocated_width()));
+    return hsh;
+}
+
+void TimelineView::visible_range(Micros &a, Micros &b) const {
+    const double w = std::max(1, canvas_.get_allocated_width());
+    a = time_at(0);
+    b = time_at(w);
+}
+
+std::set<std::string> TimelineView::visible_media() const {
+    Micros a = 0, b = 0;
+    visible_range(a, b);
+    std::set<std::string> out;
+    for (const auto &t : editor_.project.tracks)
+        for (const auto &c : t.clips)
+            if (!c.path.empty() && c.end() > a && c.start < b)
+                out.insert(c.path);
+    return out;
+}
+
+bool TimelineView::clip_body_cached(int clip_id) const {
+    auto it = clip_bodies_.find(clip_id);
+    return it != clip_bodies_.end() && it->second.ready && it->second.surface;
+}
+
+void TimelineView::prefetch_clip_bodies() {
+    // Force a paint so tests can inspect the body cache.
+    canvas_.queue_draw();
+    auto win = canvas_.get_window();
+    if (win)
+        canvas_.get_window()->process_updates(false);
 }
 
 void TimelineView::refresh() {
@@ -812,13 +927,38 @@ int TimelineView::volume_line_at(double x, int y) const {
     return 0;
 }
 
+void TimelineView::capture_snap_points(const std::vector<int> &exclude) {
+    snap_cache_ = drag_base_.tracks.empty() ? editor_.project.snap_points(exclude) : drag_base_.snap_points(exclude);
+    snap_cache_.push_back(editor_.playhead());
+    snap_exclude_ = exclude;
+    snap_rev_ = editor_.project.revision();
+    snap_from_drag_ = true;
+    ++snap_rebuilds_;
+}
+
+lve::Micros TimelineView::snap_for_test(Micros t) { return snap(t, {}, nullptr); }
+
 Micros TimelineView::snap(Micros t, const std::vector<int> &exclude, bool *snapped) {
     if (snapped)
         *snapped = false;
     if (!snapping)
         return t;
-    std::vector<Micros> pts = editor_.project.snap_points(exclude);
-    pts.push_back(editor_.playhead());
+    if (drag_ != Drag::None && !snap_from_drag_)
+        capture_snap_points(exclude);
+    std::vector<Micros> pts;
+    if (snap_from_drag_ && drag_ != Drag::None && exclude == snap_exclude_) {
+        pts = snap_cache_;
+    } else if (snap_rev_ == editor_.project.revision() && exclude == snap_exclude_ && !snap_cache_.empty()) {
+        pts = snap_cache_;
+    } else {
+        pts = editor_.project.snap_points(exclude);
+        pts.push_back(editor_.playhead());
+        snap_cache_ = pts;
+        snap_exclude_ = exclude;
+        snap_rev_ = editor_.project.revision();
+        snap_from_drag_ = false;
+        ++snap_rebuilds_;
+    }
     Micros best = t;
     double best_px = kSnapPx + 1;
     for (Micros p : pts) {
@@ -1300,12 +1440,14 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
 
     const int alpha_q = int(std::lround(thumb_alpha(c.path) * 20.0));
     ClipBody &body = clip_bodies_[c.id];
-    const bool cache_hit = body.ready && body.surface && body.revision == p.revision() && body.alpha_q == alpha_q &&
+    const std::uint64_t sig = clip_body_sig(c, t, cw, h, alpha_q, audio_index);
+    const bool cache_hit = body.ready && body.surface && body.sig == sig && body.alpha_q == alpha_q &&
                            std::fabs(body.pps - pps_) < 1e-6 && std::fabs(body.cw - cw) < 0.4 && std::fabs(body.h - h) < 0.4;
     if (cache_hit) {
         cr->set_source(body.surface, std::floor(x0) - 1, std::floor(y) - 1);
         cr->paint();
     } else {
+        ++clip_body_builds_;
 
     // Soft drop shadow.
     rounded_rect(cr, x0 + 0.5, y + 1.5, cw - 1, h - 1, 5);
@@ -1676,7 +1818,7 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
         body.pps = pps_;
         body.cw = cw;
         body.h = h;
-        body.revision = p.revision();
+        body.sig = sig;
         body.alpha_q = alpha_q;
         body.ready = true;
     }
@@ -2219,6 +2361,8 @@ void TimelineView::apply_drag(double x, int y, guint state) {
     std::vector<int> exclude = {drag_clip_};
     if (base->link)
         exclude.push_back(base->link);
+    if (!snap_from_drag_)
+        capture_snap_points(exclude);
     char label[96];
     switch (drag_) {
     case Drag::Move: {
@@ -2626,6 +2770,7 @@ bool TimelineView::on_release(GdkEventButton *) {
     drag_orig_start_ = -1;
     drag_bubble_.clear();
     snap_guide_ = -1;
+    snap_from_drag_ = false;
     // The pointer gesture is over, also after Esc cancelled it.
     editor_.end_drag();
     redraw();
@@ -2652,6 +2797,7 @@ bool TimelineView::cancel_drag() {
     drag_bubble_.clear();
     snap_guide_ = -1;
     snap_label_.clear();
+    snap_from_drag_ = false;
     redraw();
     return true;
 }

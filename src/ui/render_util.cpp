@@ -14,9 +14,10 @@ using namespace lve;
 
 namespace ui {
 
-Glib::RefPtr<Gdk::Pixbuf> frame_pixbuf(const Project &p, Micros t, int width, bool effects) {
+FrameRgba frame_rgba(const Project &p, Micros t, int width, bool effects) {
+    FrameRgba out;
     if (p.width <= 0 || width <= 0)
-        return {};
+        return out;
     try {
         CompositorOptions o;
         o.scale = std::min(1.0, double(width) / p.width);
@@ -28,15 +29,31 @@ Glib::RefPtr<Gdk::Pixbuf> frame_pixbuf(const Project &p, Micros t, int width, bo
         Compositor c(p, o);
         FramePtr f = c.render(t);
         if (!f || f->width <= 0)
-            return {};
-        auto pb = Gdk::Pixbuf::create(Gdk::COLORSPACE_RGB, true, 8, f->width, f->height);
-        for (int y = 0; y < f->height; ++y)
-            std::memcpy(pb->get_pixels() + std::ptrdiff_t(y) * pb->get_rowstride(),
-                        f->data[0] + std::ptrdiff_t(y) * f->linesize[0], std::size_t(f->width) * 4);
-        return pb;
+            return out;
+        out.w = f->width;
+        out.h = f->height;
+        out.px.resize(std::size_t(out.w) * std::size_t(out.h) * 4);
+        for (int y = 0; y < out.h; ++y)
+            std::memcpy(out.px.data() + std::size_t(y) * std::size_t(out.w) * 4,
+                        f->data[0] + std::ptrdiff_t(y) * f->linesize[0], std::size_t(out.w) * 4);
+        return out;
     } catch (const std::exception &) {
         return {};
     }
+}
+
+Glib::RefPtr<Gdk::Pixbuf> pixbuf_from_rgba(const FrameRgba &f) {
+    if (f.w <= 0 || f.h <= 0 || f.px.size() < std::size_t(f.w) * std::size_t(f.h) * 4)
+        return {};
+    auto pb = Gdk::Pixbuf::create(Gdk::COLORSPACE_RGB, true, 8, f.w, f.h);
+    for (int y = 0; y < f.h; ++y)
+        std::memcpy(pb->get_pixels() + std::ptrdiff_t(y) * pb->get_rowstride(),
+                    f.px.data() + std::size_t(y) * std::size_t(f.w) * 4, std::size_t(f.w) * 4);
+    return pb;
+}
+
+Glib::RefPtr<Gdk::Pixbuf> frame_pixbuf(const Project &p, Micros t, int width, bool effects) {
+    return pixbuf_from_rgba(frame_rgba(p, t, width, effects));
 }
 
 const std::vector<std::string> &title_presets() {

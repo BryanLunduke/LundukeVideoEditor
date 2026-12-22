@@ -9,6 +9,7 @@
 #include "engine/effects.hpp"
 #include "engine/interchange.hpp"
 #include "engine/grade.hpp"
+#include "engine/history.hpp"
 #include "engine/overlay_render.hpp"
 #include "engine/project_io.hpp"
 #include "engine/samples.hpp"
@@ -23,6 +24,7 @@
 #include <atomic>
 #include <cmath>
 #include <memory>
+#include <mutex>
 #include <cstdarg>
 #include <cstring>
 #include <fstream>
@@ -212,18 +214,11 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     });
     editor_.signal_changed.connect([this] {
         update_actions();
-        // PF1: the clips on the timeline get their proxies first.
-        std::set<std::string> used;
-        for (const auto &t : editor_.project.tracks)
-            for (const auto &c : t.clips)
-                if (c.kind == ClipKind::Media && !c.path.empty())
-                    used.insert(c.path);
-        if (used != prioritized_) {
-            prioritized_ = used;
-            editor_.analyzer.prioritize(used);
-        }
+        // PF1 / 6A: on-screen clips first, then the rest of the timeline.
+        prioritize_analysis();
     });
     editor_.signal_selection.connect([this] { update_actions(); });
+    timeline_->signal_view_changed.connect([this] { prioritize_analysis(); });
     editor_.signal_playhead.connect([this](bool) { timeline_->ensure_visible(editor_.playhead()); });
     editor_.signal_media.connect([this] { update_status(); });
     timeline_->signal_seek.connect([this](Micros t) {
@@ -1189,6 +1184,20 @@ void MainWindow::update_actions() {
 
 void MainWindow::hint(const std::string &text) { status_left_.set_text(text); }
 
+void MainWindow::prioritize_analysis() {
+    std::set<std::string> used;
+    for (const auto &t : editor_.project.tracks)
+        for (const auto &c : t.clips)
+            if (c.kind == ClipKind::Media && !c.path.empty())
+                used.insert(c.path);
+    std::set<std::string> vis = timeline_ ? timeline_->visible_media() : used;
+    if (used == prioritized_ && vis == visible_media_)
+        return;
+    prioritized_ = used;
+    visible_media_ = vis;
+    editor_.analyzer.prioritize(vis, used);
+}
+
 void MainWindow::update_status() {
     // PF1: proxy making waits while the preview plays.
     editor_.analyzer.set_paused(preview_->engine().playing() || preview_->engine().scrubbing());
@@ -1443,8 +1452,8 @@ void MainWindow::import_files(const std::vector<std::string> &files, Micros at, 
     auto left = std::make_shared<int>(int(files.size()));
     auto t = std::make_shared<Micros>(at);
     hint(files.size() == 1 ? "Reading media…" : "Reading " + std::to_string(files.size()) + " files…");
-    for (const auto &f : files) {
-        editor_.import_async(f, [this, f, failed, n, left, t, track, place](bool ok, const std::string &error) {
+    editor_.import_async_many(files, [this, failed, n, left, t, track, place](const std::string &f, bool ok,
+                                                                            const std::string &error) {
             if (!ok) {
                 failed->push_back(import_problem(Glib::path_get_basename(f), error));
             } else {
@@ -1469,7 +1478,6 @@ void MainWindow::import_files(const std::vector<std::string> &files, Micros at, 
                 }
             }
         });
-    }
 }
 
 void MainWindow::place_from_bin(const std::string &id) {
@@ -1852,16 +1860,43 @@ void MainWindow::check_recovery() {
         body->set_border_width(18);
         auto *thumb = Gtk::manage(new Gtk::DrawingArea());
         thumb->set_size_request(224, 126);
-        Glib::RefPtr<Gdk::Pixbuf> pb;
-        if (readable && saved.duration() > 0)
-            pb = ui::frame_pixbuf(saved, saved.duration() / 3, 224);
+        auto pb = std::make_shared<Glib::RefPtr<Gdk::Pixbuf>>();
+        auto gen = std::make_shared<std::atomic<std::uint64_t>>(1);
+        auto rgba = std::make_shared<ui::FrameRgba>();
+        auto mtx = std::make_shared<std::mutex>();
+        Glib::Dispatcher thumb_ready;
+        std::thread thumb_thread;
+        thumb_ready.connect([thumb, pb, rgba, mtx] {
+            ui::FrameRgba copy;
+            {
+                std::lock_guard<std::mutex> lock(*mtx);
+                copy = *rgba;
+            }
+            *pb = ui::pixbuf_from_rgba(copy);
+            thumb->queue_draw();
+        });
+        if (readable && saved.duration() > 0) {
+            Project snap;
+            History::assign_sharing(snap, saved);
+            const Micros at = snap.duration() / 3;
+            thumb_thread = std::thread([snap, at, gen, rgba, mtx, &thumb_ready] {
+                ui::FrameRgba made = ui::frame_rgba(snap, at, 224);
+                if (gen->load() != 1)
+                    return;
+                {
+                    std::lock_guard<std::mutex> lock(*mtx);
+                    *rgba = std::move(made);
+                }
+                thumb_ready.emit();
+            });
+        }
         thumb->signal_draw().connect([pb](const Cairo::RefPtr<Cairo::Context> &cr) {
             theme::rounded_rect(cr, 0, 0, 224, 126, 8);
             cr->clip();
             cr->set_source_rgb(0.10, 0.12, 0.15);
             cr->paint();
-            if (pb) {
-                Gdk::Cairo::set_source_pixbuf(cr, pb, 0, (126 - pb->get_height()) / 2.0);
+            if (*pb) {
+                Gdk::Cairo::set_source_pixbuf(cr, *pb, 0, (126 - (*pb)->get_height()) / 2.0);
                 cr->paint();
             } else {
                 theme::draw_mark(cr, 224 / 2.0 - 24, 126 / 2.0 - 24, 48);
@@ -1901,6 +1936,9 @@ void MainWindow::check_recovery() {
         recover->grab_focus();
         const int res = d.run();
         d.hide();
+        gen->store(0);
+        if (thumb_thread.joinable())
+            thumb_thread.join();
         if (res == Gtk::RESPONSE_NO) {
             Editor::discard_recovery(r);
         } else if (res == Gtk::RESPONSE_YES) {
