@@ -343,26 +343,13 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
         // Short windows: keep Titles + Video 1 + Audio 1 on screen.
         status_.set_visible(a.get_height() >= 620);
         if (a.get_height() < 700)
-            timeline_box_.set_size_request(-1, 300);
+            timeline_box_.set_size_request(-1, 380);
         else
             timeline_box_.set_size_request(-1, 160);
-        if (panes_set_ && timeline_ && app_settings::get_int("top-height", -1) < 0) {
-            Glib::signal_idle().connect_once([this] {
-                if (!timeline_ || app_settings::get_int("top-height", -1) >= 0)
-                    return;
-                const int vh = vertical_.get_allocated_height();
-                if (vh <= 200)
-                    return;
-                vertical_.set_position(default_top_height(vh));
-                Glib::signal_idle().connect_once([this] {
-                    if (!timeline_ || get_allocated_height() < 700)
-                        return;
-                    const int need_h = timeline_->height_for_tracks();
-                    const int have_h = timeline_->get_allocated_height();
-                    if (have_h > 0 && have_h < need_h)
-                        vertical_.set_position(std::max(120, vertical_.get_position() - (need_h - have_h)));
-                });
-            });
+        // Short windows always keep the first tracks on screen. A fresh
+        // launch with no saved divider also re-fits after a resize.
+        if (panes_set_ && timeline_ && (use_default_split_ || a.get_height() < 700)) {
+            Glib::signal_idle().connect_once([this] { apply_default_split(); });
         }
     });
     for (Gtk::Paned *pn : {&top_left_, &top_right_, &vertical_}) {
@@ -378,6 +365,8 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
         // Double-click a divider: back to the default size.
         pn->signal_button_press_event().connect(
             [this, pn](GdkEventButton *e) {
+                if (e->window == gtk_paned_get_handle_window(pn->gobj()) && pn == &vertical_)
+                    use_default_split_ = false;
                 if (e->type == GDK_2BUTTON_PRESS && e->window == gtk_paned_get_handle_window(pn->gobj())) {
                     reset_divider(*pn);
                     return true;
@@ -4217,32 +4206,40 @@ void MainWindow::restore_layout() {
     top_right_.set_position(std::clamp(app_settings::get_int("preview-width", preview_fallback), 120,
                                        std::max(120, w - bin - 140)));
     const int saved_top = app_settings::get_int("top-height", -1);
-    vertical_.set_position(std::clamp(saved_top >= 0 ? saved_top : (h < 700 ? default_top_height(std::max(h, 1)) : int(h * 0.52)),
-                                     120, std::max(120, h - 160)));
+    use_default_split_ = saved_top < 0;
+    place_vertical_split(std::clamp(saved_top >= 0 ? saved_top : (h < 700 ? default_top_height(std::max(h, 1)) : int(h * 0.52)),
+                                    120, std::max(120, h - 160)));
     if (saved_top < 0) {
         // Nothing saved: once the panes have their real size, make room for
         // the timeline's tracks (review-1 V3).
-        Glib::signal_timeout().connect_once(
-            [this] {
-                const int vh = vertical_.get_allocated_height();
-                if (vh > 200) {
-                    vertical_.set_position(default_top_height(vh));
-                    Glib::signal_timeout().connect_once(
-                        [this] {
-                            if (!timeline_ || get_allocated_height() < 700)
-                                return;
-                            const int need_h = timeline_->height_for_tracks();
-                            const int have_h = timeline_->get_allocated_height();
-                            if (have_h > 0 && have_h < need_h)
-                                vertical_.set_position(std::max(120, vertical_.get_position() - (need_h - have_h)));
-                        },
-                        80);
-                }
-            },
-            250);
+        Glib::signal_timeout().connect_once([this] { apply_default_split(); }, 250);
         Glib::signal_timeout().connect_once([this] { fit_default_timeline(); }, 600);
         Glib::signal_timeout().connect_once([this] { fit_default_timeline(); }, 1200);
     }
+}
+
+void MainWindow::place_vertical_split(int pos) {
+    const int have = top_left_.get_allocated_height();
+    if (vertical_.get_position() == pos && (have <= 0 || std::abs(have - pos) <= 2))
+        return;
+    vertical_.set_position(pos);
+    // GtkPaned stores the divider position, but the panes are not
+    // reallocated until the toplevel is resized. Queue that resize so the
+    // stored split is the one on screen.
+    const int applied = vertical_.get_position();
+    if (get_mapped() && have > 0 && std::abs(have - applied) > 2)
+        queue_resize();
+}
+
+void MainWindow::apply_default_split() {
+    if (!timeline_ || !panes_set_)
+        return;
+    if (!use_default_split_ && get_allocated_height() >= 700)
+        return;
+    const int vh = vertical_.get_allocated_height();
+    if (vh <= 200)
+        return;
+    place_vertical_split(default_top_height(vh));
 }
 
 // Review-1 V3: by default the timeline is tall enough for V1 and A1 in
@@ -4250,35 +4247,34 @@ void MainWindow::restore_layout() {
 int MainWindow::default_top_height(int h) {
     int bar_min = 0, bar_nat = 0;
     timeline_bar_.get_preferred_height(bar_min, bar_nat);
-    const int need = bar_nat + timeline_->height_to_first_audio() + 6;
-    const int all = bar_nat + timeline_->height_for_tracks() + 6;
+    // timeline_box_ is an lve-panel: 4 px margin and a 1 px border on each
+    // side, plus the paned handle. Without that chrome the last track clips.
+    const int chrome = 28;
+    const int need = bar_nat + timeline_->height_to_first_audio() + chrome;
+    const int all = bar_nat + timeline_->height_for_tracks() + chrome;
     // Short windows (~800x600): keep Titles + Video 1 + Audio 1 on screen;
     // the timeline scrolls so Video 2 and Audio 2 stay reachable.
-    if (h < 700)
-        return std::max(80, h - std::max(need, 300));
+    if (get_allocated_height() < 700)
+        return std::max(80, h - std::max(need + 24, 380));
     // Mid-size and larger windows: show every default track when the preview
     // can keep at least 160 px.
     if (h - all >= 160)
-        return std::max(160, h - all - 56);
+        return std::max(160, h - all - 8);
     return std::max(std::min(int(h * 0.52), h - need), std::min(220, int(h * 0.52)));
 }
 
 void MainWindow::fit_default_timeline() {
-    if (!timeline_ || !panes_set_ || get_allocated_height() < 700)
+    if (!timeline_ || !panes_set_ || !use_default_split_)
         return;
-    const int vh = vertical_.get_allocated_height();
-    if (vh <= 200)
-        return;
-    const int want = default_top_height(vh);
-    vertical_.set_position(want);
+    apply_default_split();
     Glib::signal_timeout().connect_once(
         [this] {
-            if (!timeline_ || get_allocated_height() < 700)
+            if (!timeline_ || !use_default_split_ || get_allocated_height() < 700)
                 return;
             const int need_h = timeline_->height_for_tracks();
             const int have_h = timeline_->get_allocated_height();
             if (have_h > 0 && have_h < need_h)
-                vertical_.set_position(std::max(120, vertical_.get_position() - (need_h - have_h)));
+                place_vertical_split(std::max(120, vertical_.get_position() - (need_h - have_h)));
         },
         80);
 }
@@ -4295,8 +4291,10 @@ void MainWindow::reset_divider(Gtk::Paned &p) {
         p.set_position(250);
     else if (&p == &top_right_)
         p.set_position(std::max(300, top_right_.get_allocated_width() - 380));
-    else
-        p.set_position(default_top_height(vertical_.get_allocated_height()));
+    else {
+        use_default_split_ = true;
+        place_vertical_split(default_top_height(vertical_.get_allocated_height()));
+    }
     (void)w;
     (void)h;
     hint("Divider reset");

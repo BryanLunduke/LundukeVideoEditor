@@ -218,7 +218,7 @@ int main(int argc, char **argv) {
         win.show_all();
         pump_ms(400);
         win.resize(800, 600);
-        pump_ms(600);
+        pump_ms(1400);
         CHECK(win.get_allocated_width() == 800);
         CHECK(win.get_allocated_height() == 600);
         CHECK(widget_onscreen(find_label(win, "Export"), win));
@@ -239,11 +239,11 @@ int main(int argc, char **argv) {
                 pump_ms(200);
             }
         }
-        CHECK(widget_onscreen(find_label(win, "Audio 2"), win) || find_label(win, "Audio 2")->get_mapped());
+        CHECK(widget_onscreen(find_label(win, "Audio 2"), win));
         win.hide();
     }
 
-    // ---- Bug 6: 1280x720 can show Audio 2 when practical.
+    // ---- Bug 6: 1280x720 shows Audio 2 without scrolling.
     {
         WindowOptions opt;
         opt.no_recovery = true;
@@ -252,20 +252,29 @@ int main(int argc, char **argv) {
         win.show_all();
         pump_ms(400);
         win.resize(1280, 720);
-        pump_ms(600);
+        pump_ms(1400);
         std::printf("1280x720 audio2_on=%d\n", int(widget_onscreen(find_label(win, "Audio 2"), win)));
         CHECK(find_label(win, "Audio 2"));
         CHECK(widget_onscreen(find_label(win, "Export"), win));
-        if (!widget_onscreen(find_label(win, "Audio 2"), win)) {
-            Gtk::ScrolledWindow *sc = find_vscroll(win);
-            CHECK(sc);
-            if (sc) {
-                auto adj = sc->get_vadjustment();
-                adj->set_value(std::max(0.0, adj->get_upper() - adj->get_page_size()));
-                pump_ms(200);
-            }
-            CHECK(widget_onscreen(find_label(win, "Audio 2"), win) || find_label(win, "Audio 2")->get_mapped());
-        }
+        CHECK(widget_onscreen(find_label(win, "Audio 2"), win));
+        win.hide();
+    }
+
+    // ---- Fresh 1440x900 launch shows Audio 2 without scrolling.
+    {
+        WindowOptions opt;
+        opt.no_recovery = true;
+        MainWindow win(opt);
+        win.set_default_size(1440, 900);
+        win.show_all();
+        pump_ms(400);
+        win.resize(1440, 900);
+        pump_ms(1400);
+        std::printf("1440x900 audio2_on=%d\n", int(widget_onscreen(find_label(win, "Audio 2"), win)));
+        CHECK(win.get_allocated_width() == 1440);
+        CHECK(win.get_allocated_height() == 900);
+        CHECK(find_label(win, "Audio 2"));
+        CHECK(widget_onscreen(find_label(win, "Audio 2"), win));
         win.hide();
     }
 

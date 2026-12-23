@@ -63,6 +63,8 @@ private:
     void apply_interface_mode();
     void apply_compact_layout(int width);
     void fit_default_timeline();
+    void apply_default_split();
+    void place_vertical_split(int pos);
     void restore_layout();
     void clamp_panes();
     int last_layout_width_ = 0;
@@ -259,6 +261,9 @@ private:
     bool syncing_zoom_ = false;
     bool closing_ = false;
     bool panes_set_ = false;
+    // Fresh launch with no saved divider: keep the default split as the
+    // window is resized, until the user drags the timeline divider.
+    bool use_default_split_ = false;
 
     int bench_phase_ = -1;
     int bench_tick_ = 0;
