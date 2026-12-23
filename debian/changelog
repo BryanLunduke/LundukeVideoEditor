@@ -1,3 +1,22 @@
+lunduke-video-editor (0.6.0-1) unstable; urgency=medium
+
+  * Performance rounds 2 to 6C: off-thread autosave and import probing,
+    VA-API hardware decode, parallel export, faster compositing and
+    scrubbing, smart-copy export, GPU preview paths and 3D LUT grades,
+    background stabilize and analyzer work.
+  * Simple / Advanced interface mode, and keyframe diamonds on the
+    timeline that can be selected, dragged, added and deleted.
+  * New effects and audio tools: chroma key, stabilize, denoise, retro
+    CRT, blurred fill, clip compressor, stereo pan, automatic ducking
+    and normalize. Media bin folders, colour labels and favourites.
+  * Export queue, saved user presets, soft subtitle tracks, timeline
+    markers as chapters, timeline minimap, motion tracking, and rolling
+    and crawling credits.
+  * Audit fixes across export, timeline, import, nesting, subtitles,
+    project reload and the 800x600 layout.
+
+ -- Lunduke Journal <bryan@lunduke.com>  Tue, 22 Dec 2026 20:30:00 -0600
+
 lunduke-video-editor (0.6.0~fix-3) UNRELEASED; urgency=medium
 
   * Round 3 audit fixes:
