@@ -161,7 +161,7 @@ private:
         Gtk::Image *image = nullptr;
     };
     std::vector<Thumb> thumbs_;
-    LruCache<std::string, Glib::RefPtr<Gdk::Pixbuf>> thumb_cache_{200};  // key: clip|in|start|type
+    LruCache<std::string, Glib::RefPtr<Gdk::Pixbuf>> thumb_cache_{200};  // key: clip look|type
     std::string gallery_sig_;
     std::size_t thumb_next_ = 0;
     sigc::connection thumb_idle_;

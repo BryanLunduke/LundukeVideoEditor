@@ -102,6 +102,7 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
 
     bin_ = std::make_unique<MediaBin>(editor_);
     preview_ = std::make_unique<PreviewPanel>(editor_);
+    preview_->set_size_request(-1, 140);
     // PF1: the remembered proxy choices.
     preview_->engine().set_use_proxies(app_settings::get_int("use_proxies", 1) != 0);
     editor_.analyzer.set_proxies(app_settings::get_int("use_proxies", 1) != 0);
@@ -157,15 +158,20 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     top_right_.pack1(monitors_, true, false);
     inspector_scroll_.set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
     inspector_scroll_.set_min_content_width(120);
+    inspector_scroll_.set_min_content_height(80);
     inspector_scroll_.set_propagate_natural_width(false);
+    inspector_scroll_.set_propagate_natural_height(false);
     inspector_scroll_.add(*inspector_);
     top_right_.pack2(inspector_scroll_, true, true);
     bin_scroll_.set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
     bin_scroll_.set_min_content_width(120);
+    bin_scroll_.set_min_content_height(80);
     bin_scroll_.set_propagate_natural_width(false);
+    bin_scroll_.set_propagate_natural_height(false);
     bin_scroll_.add(*bin_);
     top_left_.pack1(bin_scroll_, true, true);
-    top_left_.pack2(top_right_, true, false);
+    top_left_.pack2(top_right_, true, true);
+    top_left_.set_size_request(-1, 140);
     timeline_bar_scroll_.set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_NEVER);
     timeline_bar_scroll_.set_min_content_width(160);
     timeline_bar_scroll_.set_min_content_height(34);
@@ -176,8 +182,8 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     timeline_box_.set_size_request(-1, 160);
     for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{bin_.get(), preview_.get(), inspector_.get(), &timeline_box_})
         w->get_style_context()->add_class("lve-panel");
-    vertical_.pack1(top_left_, true, false);
-    vertical_.pack2(timeline_box_, true, false);
+    vertical_.pack1(top_left_, true, true);
+    vertical_.pack2(timeline_box_, true, true);
     root_.pack_start(vertical_, Gtk::PACK_EXPAND_WIDGET);
     status_.get_style_context()->add_class("lve-status");
     status_left_.set_xalign(0);
@@ -336,22 +342,29 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
         last_layout_width_ = a.get_width();
         // Short windows: keep Titles + Video 1 + Audio 1 on screen.
         status_.set_visible(a.get_height() >= 620);
+        if (preview_)
+            preview_->set_short(a.get_height() < 700);
         if (a.get_height() < 700)
-            timeline_box_.set_size_request(-1, 300);
+            timeline_box_.set_size_request(-1, 384);
         else
             timeline_box_.set_size_request(-1, 160);
-        if (panes_set_ && a.get_height() < 700 && timeline_) {
+        // Short windows always keep the first tracks on screen. A fresh
+        // launch with no saved divider also re-fits after a resize.
+        if (panes_set_ && timeline_ && (use_default_split_ || a.get_height() < 700)) {
             Glib::signal_idle().connect_once([this] {
-                if (get_allocated_height() >= 700 || !timeline_)
-                    return;
-                const int vh = vertical_.get_allocated_height();
-                if (vh <= 200)
-                    return;
-                int bar_min = 0, bar_nat = 0;
-                timeline_bar_.get_preferred_height(bar_min, bar_nat);
-                const int need = bar_nat + timeline_->height_to_first_audio() + 12;
-                const int top = std::max(80, vh - std::max(need, 300));
-                vertical_.set_position(top);
+                apply_default_split();
+                // GtkPaned can move the divider without painting the header,
+                // ruler, preview, or timeline bar. Repaint after the new
+                // allocation; a full refresh here can resize the canvas and
+                // clear that paint.
+                repaint_layout();
+                layout_paint_timer_.disconnect();
+                layout_paint_timer_ = Glib::signal_timeout().connect(
+                    [this] {
+                        repaint_layout();
+                        return false;
+                    },
+                    220);
             });
         }
     });
@@ -368,6 +381,8 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
         // Double-click a divider: back to the default size.
         pn->signal_button_press_event().connect(
             [this, pn](GdkEventButton *e) {
+                if (e->window == gtk_paned_get_handle_window(pn->gobj()) && pn == &vertical_)
+                    use_default_split_ = false;
                 if (e->type == GDK_2BUTTON_PRESS && e->window == gtk_paned_get_handle_window(pn->gobj())) {
                     reset_divider(*pn);
                     return true;
@@ -1704,10 +1719,22 @@ void MainWindow::cmd_track_motion() {
         prog.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
         Gtk::ProgressBar bar;
         prog.get_content_area()->pack_start(bar, Gtk::PACK_SHRINK);
-        prog.show_all();
         std::atomic<bool> stop{false};
         std::atomic<bool> done{false};
         std::atomic<double> frac{0};
+        // Cancel (and the window close button) must stop the worker; hiding
+        // alone is not enough because the wait loop used to be the only path
+        // that set stop, and a response does not hide a Gtk::Dialog by itself.
+        prog.signal_response().connect([&](int) {
+            stop = true;
+            prog.hide();
+        });
+        prog.signal_delete_event().connect([&](GdkEventAny *) {
+            stop = true;
+            prog.hide();
+            return true;
+        });
+        prog.show_all();
         TrackResult result;
         std::thread th([&] {
             result = track_region(req, [&](double f) {
@@ -1727,8 +1754,12 @@ void MainWindow::cmd_track_motion() {
         if (th.joinable())
             th.join();
         prog.hide();
+        if (stop.load() || result.cancelled) {
+            hint("Tracking cancelled");
+            return;
+        }
         if (!result.ok) {
-            hint(result.cancelled ? "Tracking cancelled" : "Tracking failed: " + result.error);
+            hint("Tracking failed: " + result.error);
             return;
         }
         editor_.edit("Track motion", [&](Project &p) {
@@ -4148,6 +4179,9 @@ void MainWindow::apply_compact_layout(int width) {
     if (timeline_)
         timeline_->set_compact(compact);
     timeline_box_.set_size_request(-1, compact ? 160 : 220);
+    if (panes_set_ && last_compact_ != int(compact))
+        Glib::signal_idle().connect_once([this] { fit_default_timeline(); });
+    last_compact_ = int(compact);
 }
 
 void MainWindow::set_focus_mode(bool on) {
@@ -4188,19 +4222,68 @@ void MainWindow::restore_layout() {
     top_right_.set_position(std::clamp(app_settings::get_int("preview-width", preview_fallback), 120,
                                        std::max(120, w - bin - 140)));
     const int saved_top = app_settings::get_int("top-height", -1);
-    vertical_.set_position(std::clamp(saved_top >= 0 ? saved_top : (h < 700 ? default_top_height(std::max(h, 1)) : int(h * 0.52)),
-                                     120, std::max(120, h - 160)));
+    use_default_split_ = saved_top < 0;
+    place_vertical_split(std::clamp(saved_top >= 0 ? saved_top : (h < 700 ? default_top_height(std::max(h, 1)) : int(h * 0.52)),
+                                    120, std::max(120, h - 160)));
     if (saved_top < 0) {
         // Nothing saved: once the panes have their real size, make room for
         // the timeline's tracks (review-1 V3).
-        Glib::signal_timeout().connect_once(
-            [this] {
-                const int vh = vertical_.get_allocated_height();
-                if (vh > 200)
-                    vertical_.set_position(default_top_height(vh));
-            },
-            250);
+        Glib::signal_timeout().connect_once([this] { apply_default_split(); }, 250);
+        Glib::signal_timeout().connect_once([this] { fit_default_timeline(); }, 600);
+        Glib::signal_timeout().connect_once([this] { fit_default_timeline(); }, 1200);
     }
+}
+
+void MainWindow::place_vertical_split(int pos) {
+    const int have = top_left_.get_allocated_height();
+    if (vertical_.get_position() == pos && (have <= 0 || std::abs(have - pos) <= 2))
+        return;
+    vertical_.set_position(pos);
+    // GtkPaned stores the divider position, but this GTK build can leave the
+    // top pane at its old height while the timeline moves up. The panes then
+    // overlap, and the covered ruler stays black after the split catches up.
+    const int applied = vertical_.get_position();
+    if (get_mapped() && vertical_.get_allocated_height() > 0 && (have <= 0 || std::abs(have - applied) > 2)) {
+        gtk_widget_queue_allocate(GTK_WIDGET(vertical_.gobj()));
+        queue_resize();
+    }
+    repaint_layout();
+}
+
+void MainWindow::repaint_layout() {
+    if (timeline_)
+        timeline_->repaint();
+    if (preview_)
+        preview_->repaint();
+    timeline_bar_scroll_.set_redraw_on_allocate(true);
+    timeline_bar_.set_redraw_on_allocate(true);
+    timeline_bar_scroll_.queue_draw();
+    timeline_bar_.queue_draw();
+    for (auto *child : timeline_bar_.get_children())
+        child->queue_draw();
+    timeline_box_.queue_draw();
+    if (auto win = get_window())
+        win->invalidate_rect(Gdk::Rectangle(0, 0, get_allocated_width(), get_allocated_height()), true);
+    queue_draw();
+    // A full-window invalidate can leave the compact timeline bar or the
+    // preview transport black until those widgets are asked to draw again.
+    if (preview_)
+        preview_->repaint();
+    timeline_bar_scroll_.queue_draw();
+    timeline_bar_.queue_draw();
+    for (auto *child : timeline_bar_.get_children())
+        child->queue_draw();
+}
+
+void MainWindow::apply_default_split() {
+    if (!timeline_ || !panes_set_)
+        return;
+    if (!use_default_split_ && get_allocated_height() >= 700)
+        return;
+    const int vh = vertical_.get_allocated_height();
+    if (vh <= 200)
+        return;
+    place_vertical_split(default_top_height(vh));
 }
 
 // Review-1 V3: by default the timeline is tall enough for V1 and A1 in
@@ -4208,17 +4291,46 @@ void MainWindow::restore_layout() {
 int MainWindow::default_top_height(int h) {
     int bar_min = 0, bar_nat = 0;
     timeline_bar_.get_preferred_height(bar_min, bar_nat);
-    const int need = bar_nat + timeline_->height_to_first_audio() + 6;
-    // Short windows (~800x600): keep Titles + Video 1 + Audio 1 on screen.
-    if (h < 700)
-        return std::max(80, h - std::max(need, 300));
+    // timeline_box_ is an lve-panel: 4 px margin and a 1 px border on each
+    // side, plus the paned handle. Without that chrome the last track clips.
+    const int chrome = 28;
+    const int need = bar_nat + timeline_->height_to_first_audio() + chrome;
+    const int all = bar_nat + timeline_->height_for_tracks() + chrome;
+    // Short windows (~800x600): keep Titles + Video 1 + Audio 1 on screen;
+    // the timeline scrolls so Video 2 and Audio 2 stay reachable.
+    if (get_allocated_height() < 700)
+        return std::max(80, h - std::max(need + 24, 384));
+    // Mid-size and larger windows: show every default track when the preview
+    // can keep at least 160 px. Extra room keeps the last audio row clear of
+    // the panel border after a resize.
+    if (h - all >= 160)
+        return std::max(160, h - all - 28);
     return std::max(std::min(int(h * 0.52), h - need), std::min(220, int(h * 0.52)));
+}
+
+void MainWindow::fit_default_timeline() {
+    if (!timeline_ || !panes_set_ || !use_default_split_)
+        return;
+    apply_default_split();
+    Glib::signal_timeout().connect_once(
+        [this] {
+            if (!timeline_ || !use_default_split_ || get_allocated_height() < 700)
+                return;
+            const int need_h = timeline_->height_for_tracks();
+            const int have_h = timeline_->get_allocated_height();
+            if (have_h > 0 && have_h < need_h)
+                place_vertical_split(std::max(120, vertical_.get_position() - (need_h - have_h)));
+        },
+        80);
 }
 
 void MainWindow::save_layout() {
     app_settings::set_int("bin-width", top_left_.get_position());
     app_settings::set_int("preview-width", top_right_.get_position());
-    app_settings::set_int("top-height", vertical_.get_position());
+    // Keep the default vertical split unsaved so a later resize can re-fit
+    // the tracks. A saved top-height is treated as a divider the user chose.
+    if (!use_default_split_)
+        app_settings::set_int("top-height", vertical_.get_position());
 }
 
 void MainWindow::reset_divider(Gtk::Paned &p) {
@@ -4227,8 +4339,11 @@ void MainWindow::reset_divider(Gtk::Paned &p) {
         p.set_position(250);
     else if (&p == &top_right_)
         p.set_position(std::max(300, top_right_.get_allocated_width() - 380));
-    else
-        p.set_position(default_top_height(vertical_.get_allocated_height()));
+    else {
+        use_default_split_ = true;
+        app_settings::set_int("top-height", -1);
+        place_vertical_split(default_top_height(vertical_.get_allocated_height()));
+    }
     (void)w;
     (void)h;
     hint("Divider reset");

@@ -276,21 +276,22 @@ bool stabilize_ready(const Clip &c) {
     if (!clip_wants_stabilize(c))
         return false;
     const std::string key = stabilize_key(c);
+    const std::string trf = stabilize_trf_path(c);
+    // Readiness follows the file on disk: a cached hit is not enough after
+    // the .trf is deleted.
+    const bool exists = g_file_test(trf.c_str(), G_FILE_TEST_EXISTS);
     Hub &h = hub();
     std::lock_guard<std::mutex> lock(h.mu);
-    if (h.ready.count(key))
-        return true;
-    auto it = h.disk_known.find(key);
-    if (it != h.disk_known.end())
-        return it->second;
-    const std::string trf = stabilize_trf_path(c);
-    const bool exists = g_file_test(trf.c_str(), G_FILE_TEST_EXISTS);
     h.disk_known[key] = exists;
     if (exists) {
         h.ready[key] = trf;
         h.heavy[key] = HeavyCache::Ready;
+        return true;
     }
-    return exists;
+    h.ready.erase(key);
+    if (h.heavy[key] == HeavyCache::Ready)
+        h.heavy[key] = HeavyCache::Missing;
+    return false;
 }
 
 void stabilize_request(const Clip &c) {
@@ -328,32 +329,46 @@ bool stabilize_ensure(const Clip &c, const std::function<bool(double)> &progress
     range_of(c, job.from, job.to);
     job.trf = stabilize_trf_path(c);
     Hub &h = hub();
+    auto queued_or_running = [&] {
+        return h.running_keys.count(job.key) ||
+               std::any_of(h.queue.begin(), h.queue.end(), [&](const Job &q) { return q.key == job.key; });
+    };
     {
         std::unique_lock<std::mutex> lock(h.mu);
-        // If the background worker is already on this key, wait for it.
-        if (h.running_keys.count(job.key) ||
-            std::any_of(h.queue.begin(), h.queue.end(), [&](const Job &q) { return q.key == job.key; })) {
-            h.cv.wait(lock, [&] {
-                return h.quit || h.ready.count(job.key) ||
-                       (!h.running_keys.count(job.key) &&
-                        std::none_of(h.queue.begin(), h.queue.end(), [&](const Job &q) { return q.key == job.key; }));
-            });
-            if (h.ready.count(job.key))
+        // One writer per key: wait for a background job, otherwise claim it
+        // so stabilize_request cannot start a second write of the same .trf.
+        for (;;) {
+            if (stop && stop->load())
+                return false;
+            if (g_file_test(job.trf.c_str(), G_FILE_TEST_EXISTS)) {
+                h.ready[job.key] = job.trf;
+                h.disk_known[job.key] = true;
+                h.heavy[job.key] = HeavyCache::Ready;
                 return true;
+            }
+            if (!queued_or_running())
+                break;
+            h.cv.wait_for(lock, std::chrono::milliseconds(50));
+            if (h.quit)
+                return false;
         }
+        h.running_keys.insert(job.key);
         h.last_from = job.from;
         h.last_to = job.to;
         ++h.jobs_started;
         h.heavy[job.key] = HeavyCache::Running;
         h.current_key = job.key;
         h.current = job.name.empty() ? job.path : job.name;
+        h.current_path = job.path;
     }
     const bool ok = h.write_trf(job, progress, stop);
     {
         std::lock_guard<std::mutex> lock(h.mu);
+        h.running_keys.erase(job.key);
         if (h.current_key == job.key) {
             h.current_key.clear();
             h.current.clear();
+            h.current_path.clear();
         }
         if (ok) {
             h.ready[job.key] = job.trf;
@@ -449,13 +464,11 @@ HeavyCache clip_heavy_cache(const Clip &c, double project_fps) {
         const std::string key = stabilize_key(c);
         {
             std::lock_guard<std::mutex> lock(h.mu);
-            auto it = h.heavy.find(key);
-            if (it != h.heavy.end())
-                return it->second;
-            if (h.ready.count(key))
-                return HeavyCache::Ready;
             if (h.running_keys.count(key))
                 return HeavyCache::Running;
+            for (const auto &q : h.queue)
+                if (q.key == key)
+                    return HeavyCache::Running;
         }
         return stabilize_ready(c) ? HeavyCache::Ready : HeavyCache::Missing;
     }
@@ -679,13 +692,9 @@ bool flow_ready(const Clip &c, double project_fps) {
         std::lock_guard<std::mutex> lock(h.mu);
         auto it = h.clip_key.find(id);
         if (it != h.clip_key.end()) {
-            if (h.ready[it->second])
-                return true;
-            if (g_file_test(it->second.c_str(), G_FILE_TEST_EXISTS)) {
-                h.ready[it->second] = true;
-                return true;
-            }
-            return false;
+            const bool exists = g_file_test(it->second.c_str(), G_FILE_TEST_EXISTS);
+            h.ready[it->second] = exists;
+            return exists;
         }
     }
     ConformPlan plan;
@@ -718,9 +727,31 @@ bool flow_ensure(const Clip &c, double project_fps, const std::function<bool(dou
         std::unique_lock<std::mutex> lock(h.mu);
         const bool queued = h.running.count(plan.cache) ||
                             std::any_of(h.queue.begin(), h.queue.end(), [&](const FlowJob &j) { return j.key == plan.cache; });
-        if (!queued)
+        if (!queued) {
+            // Claim the key before writing on this thread so a concurrent
+            // flow_request cannot start a second .partial.mov writer.
+            h.running.insert(plan.cache);
+            h.current_key = plan.cache;
+            h.current_path = c.path;
+            h.current = c.name.empty() ? c.path : c.name;
             break;
+        }
         h.cv.wait_for(lock, std::chrono::milliseconds(50));
+        if (h.quit)
+            return false;
+    }
+    if (g_file_test(plan.cache.c_str(), G_FILE_TEST_EXISTS)) {
+        std::lock_guard<std::mutex> lock(h.mu);
+        h.running.erase(plan.cache);
+        if (h.current_key == plan.cache) {
+            h.current_key.clear();
+            h.current_path.clear();
+            h.current.clear();
+        }
+        h.ready[plan.cache] = true;
+        note_conform_ready(plan.cache, true);
+        h.cv.notify_all();
+        return true;
     }
     std::string err;
     std::atomic<bool> local_stop{false};
@@ -731,11 +762,20 @@ bool flow_ensure(const Clip &c, double project_fps, const std::function<bool(dou
                 local_stop = true;
         },
         stop ? stop : &local_stop, &err);
-    if (ok) {
+    {
         std::lock_guard<std::mutex> lock(h.mu);
-        h.ready[plan.cache] = true;
-        note_conform_ready(plan.cache, true);
+        h.running.erase(plan.cache);
+        if (h.current_key == plan.cache) {
+            h.current_key.clear();
+            h.current_path.clear();
+            h.current.clear();
+        }
+        if (ok) {
+            h.ready[plan.cache] = true;
+            note_conform_ready(plan.cache, true);
+        }
     }
+    h.cv.notify_all();
     return ok;
 }
 

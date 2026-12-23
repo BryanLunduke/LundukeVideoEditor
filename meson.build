@@ -961,6 +961,48 @@ test('round3_ui', find_program('xvfb-run'),
   args: ['-a', '-s', '-screen 0 1600x1000x24', test_round3_ui.full_path()],
   depends: test_round3_ui, timeout: 60)
 
+# Round 4 audit: tracking cancel, stabilize/flow writers, deshake radius,
+# thumbnail cache, clip-body adjacency, timeline scroll, chapters, audio-only.
+test_round4_fixes = executable(
+  'test_round4_fixes',
+  files('tests/test_round4_fixes.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('round4_fixes', test_round4_fixes, timeout: 300, is_parallel: false)
+
+test_round4_ui = executable(
+  'test_round4_ui',
+  files(
+    'tests/test_round4_ui.cpp',
+    'src/editor.cpp',
+    'src/main_window.cpp',
+    'src/preview/audio_output.cpp',
+    'src/preview/source_sound.cpp',
+    'src/preview/recorder.cpp',
+    'src/preview/preview_engine.cpp',
+    'src/preview/preview_area.cpp',
+    'src/ui/timeline_view.cpp',
+    'src/ui/media_bin.cpp',
+    'src/ui/inspector.cpp',
+    'src/ui/colour_panel.cpp',
+    'src/ui/preview_panel.cpp',
+    'src/ui/export_dialog.cpp',
+    'src/ui/scopes_window.cpp',
+    'src/ui/source_monitor.cpp',
+    'src/ui/theme.cpp',
+    'src/ui/glyphs.cpp',
+    'src/ui/widgets.cpp',
+    'src/ui/render_util.cpp',
+  ),
+  dependencies: [gtkmm_dep, gdk_x11_dep, engine_dep, avdevice_dep, epoxy_dep, thread_dep],
+  cpp_args: app_cpp_args,
+  install: false,
+)
+test('round4_ui', find_program('xvfb-run'),
+  args: ['-a', '-s', '-screen 0 1600x1000x24', test_round4_ui.full_path()],
+  depends: test_round4_ui, timeout: 120)
+
 # Fix 1: source monitor sound (shuttle resampling, the clock the picture follows).
 test_source_sound = executable(
   'test_source_sound',

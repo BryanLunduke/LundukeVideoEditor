@@ -46,6 +46,10 @@ public:
     void seek(lve::Micros t);
     void set_quality(const std::string &id);  // "full", "half", "quarter"
     void set_compact(bool on);
+    // Short windows hide the start-screen mark so the heading stays on screen.
+    void set_short(bool on);
+    // Redraw the picture, start screen, and transport after a pane or window resize.
+    void repaint();
     std::string quality() const { return quality_.active(); }
     void set_compare(bool on);
     void set_safe_area(bool on);
@@ -134,8 +138,14 @@ private:
     Segmented quality_;
     // Start screen and busy note, over the picture.
     Gtk::Box start_screen_{Gtk::ORIENTATION_VERTICAL, 10};
+    Gtk::DrawingArea *start_mark_ = nullptr;
+    Gtk::Label *start_help_ = nullptr;
     Gtk::Box *start_buttons_ = nullptr;
+    Gtk::Button *start_open_ = nullptr;
     Gtk::Button *start_sample_ = nullptr;
+    bool short_preview_ = false;
+    bool compact_preview_ = false;
+    void apply_start_density();
     Gtk::Box recent_box_{Gtk::ORIENTATION_HORIZONTAL, 4};
     Gtk::Box busy_{Gtk::ORIENTATION_HORIZONTAL, 10};
     Gtk::Spinner busy_spin_;

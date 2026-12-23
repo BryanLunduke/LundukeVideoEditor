@@ -94,6 +94,10 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
     time_label_.get_style_context()->add_class("lve-timecode-small");
     headers_.get_style_context()->add_class("lve-track-headers");
     headers_.pack_start(time_label_, Gtk::PACK_SHRINK);
+    set_redraw_on_allocate(true);
+    headers_.set_redraw_on_allocate(true);
+    canvas_.set_redraw_on_allocate(true);
+    vscroll_.set_redraw_on_allocate(true);
 
     canvas_.set_can_focus(true);
     canvas_.add_events(Gdk::BUTTON_PRESS_MASK | Gdk::BUTTON_RELEASE_MASK | Gdk::POINTER_MOTION_MASK |
@@ -121,8 +125,15 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
     outer_.pack_start(right_, Gtk::PACK_EXPAND_WIDGET);
     vscroll_.add(outer_);
     canvas_.signal_size_allocate().connect([this](Gtk::Allocation &a) {
+        // A pane resize can leave the ruler window unpainted until a later
+        // expose. Mark the cached layer dirty and redraw after allocation.
+        layer_dirty_ = true;
+        Glib::signal_idle().connect_once([this] { repaint(); });
         if (fit_pending_ && a.get_width() > 1)
             Glib::signal_idle().connect_once([this] { zoom_to_fit(); });
+    });
+    headers_.signal_size_allocate().connect([this](Gtk::Allocation &) {
+        Glib::signal_idle().connect_once([this] { repaint(); });
     });
     hspacer_.set_size_request(kHeaderWidth, -1);
     hbar_.pack_start(hspacer_, Gtk::PACK_SHRINK);
@@ -286,6 +297,29 @@ void TimelineView::redraw() {
     mini_layer_.clear();
     canvas_.queue_draw();
     minimap_.queue_draw();
+    headers_.queue_draw();
+    time_label_.queue_draw();
+    queue_draw();
+}
+
+void TimelineView::repaint() {
+    redraw();
+    vscroll_.queue_draw();
+    headers_.queue_draw();
+    for (auto *child : headers_.get_children()) {
+        child->queue_draw();
+        if (auto *box = dynamic_cast<Gtk::Container *>(child))
+            for (auto *inner : box->get_children())
+                inner->queue_draw();
+    }
+    if (canvas_.get_has_window()) {
+        if (auto win = canvas_.get_window())
+            win->invalidate_rect(Gdk::Rectangle(0, 0, win->get_width(), win->get_height()), false);
+    }
+    if (get_has_window()) {
+        if (auto win = get_window())
+            win->invalidate_rect(Gdk::Rectangle(0, 0, win->get_width(), win->get_height()), true);
+    }
 }
 
 // Redraw every frame for MS milliseconds after now (one short animation).
@@ -477,6 +511,20 @@ std::uint64_t TimelineView::clip_body_sig(const Clip &c, const Track &t, double 
         hsh = mix(hsh, std::uint64_t(key_time_));
     if (hover_key_clip_ == c.id)
         hsh = mix(hsh, 1);
+    // The transition wedge depends on the clip before this one, including
+    // whether it is still adjacent and how much lead the overlap needs.
+    if (const Clip *prev = editor_.project.previous_adjacent(c.id)) {
+        hsh = mix(hsh, std::uint64_t(prev->id));
+        hsh = mix(hsh, std::uint64_t(prev->start));
+        hsh = mix(hsh, std::uint64_t(prev->in));
+        hsh = mix(hsh, std::uint64_t(prev->out));
+        hsh = mix(hsh, std::uint64_t(prev->hold));
+        hsh = mix(hsh, std::uint64_t(std::llround(prev->speed * 1000)));
+        hsh = mix(hsh, std::uint64_t(prev->source_length));
+        hsh = mix(hsh, std::uint64_t(editor_.project.transition_lead(c)));
+    } else {
+        hsh = mix(hsh, 0);
+    }
     // Partial off-canvas clips draw a clipped filmstrip; include the window.
     const double x0 = x_of(c.start);
     hsh = mix(hsh, std::uint64_t(int(std::floor(x0))));
@@ -554,7 +602,8 @@ int TimelineView::height_to_first_audio() const {
         }
     int mn = 0, nat = 0;
     hbar_.get_preferred_height(mn, nat);  // the scrollbar row
-    return y + nat + 8;
+    const int mini = compact_ ? 0 : 22;
+    return y + nat + mini + 8;
 }
 
 void TimelineView::layout() {
@@ -574,9 +623,22 @@ void TimelineView::layout() {
         rows_.push_back({t.id, y, row_height(t.kind, compact_), short_name(t)});
         y += row_height(t.kind, compact_);
     }
-    // Keep a small minimum so a short window can scroll tracks instead of
-    // forcing the pane to the full stack height.
-    canvas_.set_size_request(200, 80);
+    // The canvas and headers must request the full stack height so the
+    // vertical scroller can reach tracks that do not fit in a short pane.
+    const int stack = std::max(80, y);
+    canvas_.set_size_request(200, stack);
+    headers_.set_size_request(kHeaderWidth, stack);
+}
+
+int TimelineView::height_for_tracks() const {
+    const Project &p = editor_.project;
+    int y = kRuler;
+    for (const auto &t : p.tracks)
+        y += row_height(t.kind, compact_);
+    int mn = 0, nat = 0;
+    hbar_.get_preferred_height(mn, nat);
+    const int mini = compact_ ? 0 : 22;
+    return y + nat + mini + 8;
 }
 
 const TimelineView::Row *TimelineView::row_at(int y) const {
@@ -614,6 +676,7 @@ void TimelineView::rebuild_headers() {
         // a slim volume for sound tracks. Title tracks are one slim line.
         auto row = std::make_unique<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 0);
         row->set_size_request(kHeaderWidth, r.h);
+        row->set_redraw_on_allocate(true);
         row->get_style_context()->add_class("lve-track-header");
         row->get_style_context()->add_class(t->kind == TrackKind::Audio     ? "audio"
                                             : t->kind == TrackKind::Overlay ? "overlay"

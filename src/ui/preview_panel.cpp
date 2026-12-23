@@ -83,23 +83,23 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
     // Start screen for an empty project.
     start_screen_.set_halign(Gtk::ALIGN_CENTER);
     start_screen_.set_valign(Gtk::ALIGN_CENTER);
-    auto *mark = Gtk::manage(new Gtk::DrawingArea());
-    mark->set_size_request(56, 56);
-    mark->set_halign(Gtk::ALIGN_CENTER);
-    mark->signal_draw().connect([](const Cairo::RefPtr<Cairo::Context> &cr) {
+    start_mark_ = Gtk::manage(new Gtk::DrawingArea());
+    start_mark_->set_size_request(56, 56);
+    start_mark_->set_halign(Gtk::ALIGN_CENTER);
+    start_mark_->signal_draw().connect([](const Cairo::RefPtr<Cairo::Context> &cr) {
         theme::draw_mark(cr, 0, 0, 56);
         return true;
     });
-    start_screen_.pack_start(*mark, Gtk::PACK_SHRINK);
+    start_screen_.pack_start(*start_mark_, Gtk::PACK_SHRINK);
     auto *st = Gtk::manage(new Gtk::Label("Start a new video"));
     st->get_style_context()->add_class("big-title");
     start_screen_.pack_start(*st, Gtk::PACK_SHRINK);
-    auto *ss = Gtk::manage(new Gtk::Label("Import clips, music and pictures, then drag them onto the timeline."));
-    ss->get_style_context()->add_class("dim");
-    ss->set_line_wrap(true);
-    ss->set_justify(Gtk::JUSTIFY_CENTER);
-    ss->set_max_width_chars(28);
-    start_screen_.pack_start(*ss, Gtk::PACK_SHRINK);
+    start_help_ = Gtk::manage(new Gtk::Label("Import clips, music and pictures, then drag them onto the timeline."));
+    start_help_->get_style_context()->add_class("dim");
+    start_help_->set_line_wrap(true);
+    start_help_->set_justify(Gtk::JUSTIFY_CENTER);
+    start_help_->set_max_width_chars(28);
+    start_screen_.pack_start(*start_help_, Gtk::PACK_SHRINK);
     auto *sb = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8));
     start_buttons_ = sb;
     sb->set_halign(Gtk::ALIGN_CENTER);
@@ -109,6 +109,7 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
         icon->set_color(1, 1, 1);
     auto *opn = glyph::button("open", "Open a saved project (Ctrl+O)", "Open project\u2026", "ghost");
     auto *smp = glyph::button("sparkle", "Open a short demo project to play with", "Try a sample", "ghost");
+    start_open_ = opn;
     start_sample_ = smp;
     imp->signal_clicked().connect([this] { signal_start.emit("import"); });
     opn->signal_clicked().connect([this] { signal_start.emit("open"); });
@@ -314,6 +315,40 @@ void PreviewPanel::update_start() {
     } else if (!empty && start_screen_.get_visible()) {
         start_screen_.hide();
     }
+    apply_start_density();
+}
+
+void PreviewPanel::apply_start_density() {
+    if (start_mark_)
+        start_mark_->set_visible(!short_preview_);
+    if (start_help_)
+        start_help_->set_visible(!short_preview_);
+    if (start_open_)
+        start_open_->set_visible(!short_preview_);
+    if (start_sample_)
+        start_sample_->set_visible(!short_preview_ && !compact_preview_);
+    start_screen_.set_spacing(short_preview_ ? 4 : 10);
+}
+
+void PreviewPanel::set_short(bool on) {
+    if (short_preview_ == on)
+        return;
+    short_preview_ = on;
+    apply_start_density();
+    repaint();
+}
+
+void PreviewPanel::repaint() {
+    auto paint = [](auto &self, Gtk::Widget *w) -> void {
+        if (!w)
+            return;
+        w->queue_draw();
+        if (auto *box = dynamic_cast<Gtk::Container *>(w))
+            for (auto *child : box->get_children())
+                self(self, child);
+    };
+    paint(paint, this);
+    area_.queue_render();
 }
 
 void PreviewPanel::mute_monitor(bool on) {
@@ -456,6 +491,7 @@ void PreviewPanel::seek(Micros t) {
 void PreviewPanel::set_quality(const std::string &id) { quality_.set_active(id); }
 
 void PreviewPanel::set_compact(bool on) {
+    compact_preview_ = on;
     duration_.set_visible(!on);
     quality_.set_visible(!on);
     volume_.set_visible(!on);
@@ -475,6 +511,8 @@ void PreviewPanel::set_compact(bool on) {
         start_buttons_->set_orientation(Gtk::ORIENTATION_VERTICAL);
     if (start_sample_)
         start_sample_->set_visible(!on);
+    apply_start_density();
+    queue_draw();
 }
 
 void PreviewPanel::set_compare(bool on) {

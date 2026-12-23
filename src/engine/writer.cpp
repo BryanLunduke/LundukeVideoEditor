@@ -477,9 +477,9 @@ void Writer::write_chapters(const WriterOptions &o) {
                 marks.end());
     if (marks.empty())
         return;
-    // FFmpeg's MP4/MOV chapter track forces the first chapter to start at 0
-    // (trac #7169). A leading chapter at 0 keeps later marker times intact
-    // when the file is read back.
+    // FFmpeg's MP4/MOV chapter track forces a chapter at 0 (trac #7169).
+    // When the first marker is later, write a titled lead so players do not
+    // show a blank chapter; marker starts stay at their own times.
     const std::string mux = fmt_->oformat ? fmt_->oformat->name : "";
     const bool mp4 = mux == "mp4" || mux == "mov" || mux == "ipod" || mux == "m4v";
     const Micros first = std::max<Micros>(0, marks.front().time - origin);
@@ -500,7 +500,7 @@ void Writer::write_chapters(const WriterOptions &o) {
             ch->time_base = AVRational{1, 1000000};
             ch->start = 0;
             ch->end = first;
-            av_dict_set(&ch->metadata, "title", "", 0);
+            av_dict_set(&ch->metadata, "title", "Start", 0);
         }
         ++out_i;
     }
@@ -972,7 +972,7 @@ void CopyMuxer::write_chapters(const CopyMuxOptions &o) {
             ch->time_base = AVRational{1, 1000000};
             ch->start = 0;
             ch->end = first;
-            av_dict_set(&ch->metadata, "title", "", 0);
+            av_dict_set(&ch->metadata, "title", "Start", 0);
         }
         ++out_i;
     }
