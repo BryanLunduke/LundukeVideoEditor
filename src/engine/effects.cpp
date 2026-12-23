@@ -144,7 +144,9 @@ std::string stabilize_filter(const Effect &e, const Clip *clip, bool preview) {
         if (!filter_available("deshake"))
             return {};
         char buf[160];
-        const int rx = std::max(8, int(std::lround(8 + s * 24)));
+        // FFmpeg's deshake requires rx/ry to be multiples of 16 (0..64).
+        const int raw = std::max(8, int(std::lround(8 + s * 24)));
+        const int rx = 16 * std::clamp(int(std::lround(raw / 16.0)), 1, 4);
         std::snprintf(buf, sizeof buf, "deshake=rx=%d:ry=%d:edge=mirror:blocksize=8", rx, rx);
         return buf;
     };

@@ -477,6 +477,20 @@ std::uint64_t TimelineView::clip_body_sig(const Clip &c, const Track &t, double 
         hsh = mix(hsh, std::uint64_t(key_time_));
     if (hover_key_clip_ == c.id)
         hsh = mix(hsh, 1);
+    // The transition wedge depends on the clip before this one, including
+    // whether it is still adjacent and how much lead the overlap needs.
+    if (const Clip *prev = editor_.project.previous_adjacent(c.id)) {
+        hsh = mix(hsh, std::uint64_t(prev->id));
+        hsh = mix(hsh, std::uint64_t(prev->start));
+        hsh = mix(hsh, std::uint64_t(prev->in));
+        hsh = mix(hsh, std::uint64_t(prev->out));
+        hsh = mix(hsh, std::uint64_t(prev->hold));
+        hsh = mix(hsh, std::uint64_t(std::llround(prev->speed * 1000)));
+        hsh = mix(hsh, std::uint64_t(prev->source_length));
+        hsh = mix(hsh, std::uint64_t(editor_.project.transition_lead(c)));
+    } else {
+        hsh = mix(hsh, 0);
+    }
     // Partial off-canvas clips draw a clipped filmstrip; include the window.
     const double x0 = x_of(c.start);
     hsh = mix(hsh, std::uint64_t(int(std::floor(x0))));
@@ -554,7 +568,8 @@ int TimelineView::height_to_first_audio() const {
         }
     int mn = 0, nat = 0;
     hbar_.get_preferred_height(mn, nat);  // the scrollbar row
-    return y + nat + 8;
+    const int mini = compact_ ? 0 : 22;
+    return y + nat + mini + 8;
 }
 
 void TimelineView::layout() {
@@ -574,9 +589,22 @@ void TimelineView::layout() {
         rows_.push_back({t.id, y, row_height(t.kind, compact_), short_name(t)});
         y += row_height(t.kind, compact_);
     }
-    // Keep a small minimum so a short window can scroll tracks instead of
-    // forcing the pane to the full stack height.
-    canvas_.set_size_request(200, 80);
+    // The canvas and headers must request the full stack height so the
+    // vertical scroller can reach tracks that do not fit in a short pane.
+    const int stack = std::max(80, y);
+    canvas_.set_size_request(200, stack);
+    headers_.set_size_request(kHeaderWidth, stack);
+}
+
+int TimelineView::height_for_tracks() const {
+    const Project &p = editor_.project;
+    int y = kRuler;
+    for (const auto &t : p.tracks)
+        y += row_height(t.kind, compact_);
+    int mn = 0, nat = 0;
+    hbar_.get_preferred_height(mn, nat);
+    const int mini = compact_ ? 0 : 22;
+    return y + nat + mini + 8;
 }
 
 const TimelineView::Row *TimelineView::row_at(int y) const {

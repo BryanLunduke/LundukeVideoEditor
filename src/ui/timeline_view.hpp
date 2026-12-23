@@ -26,6 +26,8 @@ public:
     // Review-1 V3: the height that shows every picture track and the
     // first audio track in full (ruler and scrollbar included).
     int height_to_first_audio() const;
+    // Height that shows every track in full (ruler and scrollbar included).
+    int height_for_tracks() const;
     explicit TimelineView(Editor &editor);
     ~TimelineView() override;
 

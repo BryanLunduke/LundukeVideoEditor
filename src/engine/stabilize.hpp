@@ -19,8 +19,7 @@ constexpr Micros kStabilizePad = 2 * kSecond;
 
 std::string stabilize_key(const Clip &c);
 std::string stabilize_trf_path(const Clip &c);
-// True when the .trf for this clip is already known ready (no disk IO after
-// the first lookup of that key).
+// True when the .trf for this clip exists on disk.
 bool stabilize_ready(const Clip &c);
 // Queue background analysis. Returns immediately.
 void stabilize_request(const Clip &c);

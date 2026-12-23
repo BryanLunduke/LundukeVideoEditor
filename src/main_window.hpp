@@ -62,9 +62,11 @@ private:
     void set_simple_mode(bool on);
     void apply_interface_mode();
     void apply_compact_layout(int width);
+    void fit_default_timeline();
     void restore_layout();
     void clamp_panes();
     int last_layout_width_ = 0;
+    int last_compact_ = -1;
     int default_top_height(int pane_height);
     void save_layout();
     void reset_divider(Gtk::Paned &p);

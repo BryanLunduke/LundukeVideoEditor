@@ -13,11 +13,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <iomanip>
 #include <mutex>
 #include <set>
+#include <string>
 #include <thread>
+#include <vector>
 
 using namespace lve;
 
@@ -52,6 +55,55 @@ Gtk::ScrolledWindow *scroller(Gtk::Widget &child) {
 
 const char *kAnimNames[] = {"None", "Fade", "Slide up", "Roll", "Crawl"};
 constexpr int kThumbW = 84;
+
+void mix_sig(std::string &s, const std::string &part) {
+    s += '|';
+    s += part;
+}
+
+// Fields that change the gallery picture: trim, speed, interpret, grade,
+// and the clip's current effect parameters.
+std::string thumb_clip_sig(const Clip &c) {
+    std::string s = c.path;
+    mix_sig(s, std::to_string(c.id));
+    mix_sig(s, std::to_string((long long)c.in));
+    mix_sig(s, std::to_string((long long)c.out));
+    mix_sig(s, std::to_string((long long)c.start));
+    mix_sig(s, std::to_string((long long)c.hold));
+    mix_sig(s, std::to_string(int(std::lround(c.speed * 1000))));
+    mix_sig(s, std::to_string(c.interp.space));
+    mix_sig(s, std::to_string(c.interp.range));
+    mix_sig(s, std::to_string(int(std::lround(c.interp.fps * 1000))));
+    mix_sig(s, std::to_string(c.interp.field));
+    mix_sig(s, std::to_string(c.interp.motion));
+    const Grade &g = c.grade;
+    mix_sig(s, g.enabled ? "G1" : "G0");
+    mix_sig(s, g.lut);
+    mix_sig(s, std::to_string(int(std::lround(g.lut_mix * 1000))));
+    mix_sig(s, std::to_string(int(std::lround(g.temperature * 10))));
+    mix_sig(s, std::to_string(int(std::lround(g.tint * 10))));
+    mix_sig(s, std::to_string(int(std::lround(g.contrast * 1000))));
+    mix_sig(s, std::to_string(int(std::lround(g.pivot * 1000))));
+    mix_sig(s, std::to_string(int(std::lround(g.saturation * 1000))));
+    for (int i = 0; i < 4; ++i) {
+        mix_sig(s, std::to_string(int(std::lround(g.lift[i] * 1000))));
+        mix_sig(s, std::to_string(int(std::lround(g.gamma[i] * 1000))));
+        mix_sig(s, std::to_string(int(std::lround(g.gain[i] * 1000))));
+        for (const auto &pt : g.curves[i]) {
+            mix_sig(s, std::to_string(int(std::lround(pt.first * 1000))));
+            mix_sig(s, std::to_string(int(std::lround(pt.second * 1000))));
+        }
+    }
+    for (const auto &e : c.effects) {
+        mix_sig(s, e.type);
+        mix_sig(s, e.enabled ? "1" : "0");
+        for (const auto &kv : e.params) {
+            mix_sig(s, kv.first);
+            mix_sig(s, std::to_string(int(std::lround(kv.second * 1000))));
+        }
+    }
+    return s;
+}
 
 // Text colours offered as swatches (ARGB). LCOS green first.
 const std::uint32_t kSwatches[] = {0xff39ff14, 0xff2fb344, 0xffffffff, 0xfff5d76e,
@@ -1285,9 +1337,7 @@ bool Inspector::render_next_thumb() {
         Micros t = at;
         if (th.type == "fade")  // the start and end are black; show it part way in
             t = c->start + std::min<Micros>(c->duration() / 2, kSecond / 4);
-        char key[160];
-        std::snprintf(key, sizeof key, "%s|%d|%lld|%lld|%s", c->path.c_str(), id, (long long)c->in, (long long)c->start,
-                      th.type.c_str());
+        const std::string key = thumb_clip_sig(*c) + "|" + th.type;
         if (auto *hit = thumb_cache_.get(key)) {
             if (*hit)
                 th.image->set((*hit)->scale_simple(
@@ -1303,7 +1353,8 @@ bool Inspector::render_next_thumb() {
         tr.clips.erase(std::remove_if(tr.clips.begin(), tr.clips.end(), [id](const Clip &x) { return x.id != id; }),
                        tr.clips.end());
     if (Clip *qc = job.project.clip(id)) {
-        qc->effects.clear();
+        // Keep grade, speed, interpret, trim and the clip's effect settings;
+        // the worker swaps in one effect at a time for the gallery tile.
         if (qc->kind != ClipKind::Text) {
             qc->fit = true;
             qc->xf.opacity = 1;
@@ -1339,10 +1390,14 @@ void Inspector::thumb_worker() {
             o.out_format = AV_PIX_FMT_RGBA;
             o.fast_scaling = true;
             o.preview = true;
+            o.ram_grade = true;  // bake the clip grade into the gallery picture
             o.frame_cache_mb = 0;
             // One compositor: the clip's frame is decoded once and stays
             // while each effect in turn is rendered over it.
             Compositor comp(job.project, o);
+            std::vector<Effect> applied;
+            if (Clip *qc = job.project.clip(job.clip))
+                applied = qc->effects;
             for (const auto &item : job.items) {
                 {
                     std::lock_guard<std::mutex> lock(thumb_mutex_);
@@ -1350,8 +1405,12 @@ void Inspector::thumb_worker() {
                         break;  // the selection moved on
                 }
                 if (Clip *qc = job.project.clip(job.clip)) {
+                    Effect use = make_effect(item.type);
+                    for (const auto &e : applied)
+                        if (e.type == item.type)
+                            use = e;
                     qc->effects.clear();
-                    qc->effects.push_back(make_effect(item.type));
+                    qc->effects.push_back(use);
                 }
                 job.project.touch();
                 FramePtr f = comp.render(item.t);

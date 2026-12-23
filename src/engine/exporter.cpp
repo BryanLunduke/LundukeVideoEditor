@@ -1576,7 +1576,31 @@ void clear_source_probe_cache() {
     probe_cache.clear();
 }
 
-ExportResult export_project(const Project &project, const ExportSettings &s) {
+namespace {
+
+// Audio-only files must use a codec the container accepts. The preset
+// advertises Opus / FLAC / MP3; the CLI only sets the path.
+void apply_audio_only_codec(ExportSettings &s) {
+    if (s.video)
+        return;
+    const auto dot = s.path.rfind('.');
+    std::string ext = dot == std::string::npos ? "" : s.path.substr(dot + 1);
+    for (char &c : ext)
+        c = char(std::tolower(static_cast<unsigned char>(c)));
+    if (ext == "opus" || ext == "ogg" || ext == "oga")
+        s.audio_codec = "libopus";
+    else if (ext == "flac")
+        s.audio_codec = "flac";
+    else if (ext == "mp3")
+        s.audio_codec = "libmp3lame";
+}
+
+}  // namespace
+
+ExportResult export_project(const Project &project, const ExportSettings &settings) {
+    ExportSettings adjusted = settings;
+    apply_audio_only_codec(adjusted);
+    const ExportSettings &s = adjusted;
     const auto t0 = std::chrono::steady_clock::now();
     ExportResult r;
     const bool seq = s.video && is_sequence_codec(s.video_codec);

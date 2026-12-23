@@ -102,6 +102,7 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
 
     bin_ = std::make_unique<MediaBin>(editor_);
     preview_ = std::make_unique<PreviewPanel>(editor_);
+    preview_->set_size_request(-1, 140);
     // PF1: the remembered proxy choices.
     preview_->engine().set_use_proxies(app_settings::get_int("use_proxies", 1) != 0);
     editor_.analyzer.set_proxies(app_settings::get_int("use_proxies", 1) != 0);
@@ -157,15 +158,20 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     top_right_.pack1(monitors_, true, false);
     inspector_scroll_.set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
     inspector_scroll_.set_min_content_width(120);
+    inspector_scroll_.set_min_content_height(80);
     inspector_scroll_.set_propagate_natural_width(false);
+    inspector_scroll_.set_propagate_natural_height(false);
     inspector_scroll_.add(*inspector_);
     top_right_.pack2(inspector_scroll_, true, true);
     bin_scroll_.set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
     bin_scroll_.set_min_content_width(120);
+    bin_scroll_.set_min_content_height(80);
     bin_scroll_.set_propagate_natural_width(false);
+    bin_scroll_.set_propagate_natural_height(false);
     bin_scroll_.add(*bin_);
     top_left_.pack1(bin_scroll_, true, true);
-    top_left_.pack2(top_right_, true, false);
+    top_left_.pack2(top_right_, true, true);
+    top_left_.set_size_request(-1, 140);
     timeline_bar_scroll_.set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_NEVER);
     timeline_bar_scroll_.set_min_content_width(160);
     timeline_bar_scroll_.set_min_content_height(34);
@@ -176,8 +182,8 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     timeline_box_.set_size_request(-1, 160);
     for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{bin_.get(), preview_.get(), inspector_.get(), &timeline_box_})
         w->get_style_context()->add_class("lve-panel");
-    vertical_.pack1(top_left_, true, false);
-    vertical_.pack2(timeline_box_, true, false);
+    vertical_.pack1(top_left_, true, true);
+    vertical_.pack2(timeline_box_, true, true);
     root_.pack_start(vertical_, Gtk::PACK_EXPAND_WIDGET);
     status_.get_style_context()->add_class("lve-status");
     status_left_.set_xalign(0);
@@ -340,18 +346,22 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
             timeline_box_.set_size_request(-1, 300);
         else
             timeline_box_.set_size_request(-1, 160);
-        if (panes_set_ && a.get_height() < 700 && timeline_) {
+        if (panes_set_ && timeline_ && app_settings::get_int("top-height", -1) < 0) {
             Glib::signal_idle().connect_once([this] {
-                if (get_allocated_height() >= 700 || !timeline_)
+                if (!timeline_ || app_settings::get_int("top-height", -1) >= 0)
                     return;
                 const int vh = vertical_.get_allocated_height();
                 if (vh <= 200)
                     return;
-                int bar_min = 0, bar_nat = 0;
-                timeline_bar_.get_preferred_height(bar_min, bar_nat);
-                const int need = bar_nat + timeline_->height_to_first_audio() + 12;
-                const int top = std::max(80, vh - std::max(need, 300));
-                vertical_.set_position(top);
+                vertical_.set_position(default_top_height(vh));
+                Glib::signal_idle().connect_once([this] {
+                    if (!timeline_ || get_allocated_height() < 700)
+                        return;
+                    const int need_h = timeline_->height_for_tracks();
+                    const int have_h = timeline_->get_allocated_height();
+                    if (have_h > 0 && have_h < need_h)
+                        vertical_.set_position(std::max(120, vertical_.get_position() - (need_h - have_h)));
+                });
             });
         }
     });
@@ -1704,10 +1714,22 @@ void MainWindow::cmd_track_motion() {
         prog.add_button("_Cancel", Gtk::RESPONSE_CANCEL);
         Gtk::ProgressBar bar;
         prog.get_content_area()->pack_start(bar, Gtk::PACK_SHRINK);
-        prog.show_all();
         std::atomic<bool> stop{false};
         std::atomic<bool> done{false};
         std::atomic<double> frac{0};
+        // Cancel (and the window close button) must stop the worker; hiding
+        // alone is not enough because the wait loop used to be the only path
+        // that set stop, and a response does not hide a Gtk::Dialog by itself.
+        prog.signal_response().connect([&](int) {
+            stop = true;
+            prog.hide();
+        });
+        prog.signal_delete_event().connect([&](GdkEventAny *) {
+            stop = true;
+            prog.hide();
+            return true;
+        });
+        prog.show_all();
         TrackResult result;
         std::thread th([&] {
             result = track_region(req, [&](double f) {
@@ -1727,8 +1749,12 @@ void MainWindow::cmd_track_motion() {
         if (th.joinable())
             th.join();
         prog.hide();
+        if (stop.load() || result.cancelled) {
+            hint("Tracking cancelled");
+            return;
+        }
         if (!result.ok) {
-            hint(result.cancelled ? "Tracking cancelled" : "Tracking failed: " + result.error);
+            hint("Tracking failed: " + result.error);
             return;
         }
         editor_.edit("Track motion", [&](Project &p) {
@@ -4148,6 +4174,9 @@ void MainWindow::apply_compact_layout(int width) {
     if (timeline_)
         timeline_->set_compact(compact);
     timeline_box_.set_size_request(-1, compact ? 160 : 220);
+    if (panes_set_ && last_compact_ != int(compact))
+        Glib::signal_idle().connect_once([this] { fit_default_timeline(); });
+    last_compact_ = int(compact);
 }
 
 void MainWindow::set_focus_mode(bool on) {
@@ -4196,10 +4225,23 @@ void MainWindow::restore_layout() {
         Glib::signal_timeout().connect_once(
             [this] {
                 const int vh = vertical_.get_allocated_height();
-                if (vh > 200)
+                if (vh > 200) {
                     vertical_.set_position(default_top_height(vh));
+                    Glib::signal_timeout().connect_once(
+                        [this] {
+                            if (!timeline_ || get_allocated_height() < 700)
+                                return;
+                            const int need_h = timeline_->height_for_tracks();
+                            const int have_h = timeline_->get_allocated_height();
+                            if (have_h > 0 && have_h < need_h)
+                                vertical_.set_position(std::max(120, vertical_.get_position() - (need_h - have_h)));
+                        },
+                        80);
+                }
             },
             250);
+        Glib::signal_timeout().connect_once([this] { fit_default_timeline(); }, 600);
+        Glib::signal_timeout().connect_once([this] { fit_default_timeline(); }, 1200);
     }
 }
 
@@ -4209,10 +4251,36 @@ int MainWindow::default_top_height(int h) {
     int bar_min = 0, bar_nat = 0;
     timeline_bar_.get_preferred_height(bar_min, bar_nat);
     const int need = bar_nat + timeline_->height_to_first_audio() + 6;
-    // Short windows (~800x600): keep Titles + Video 1 + Audio 1 on screen.
+    const int all = bar_nat + timeline_->height_for_tracks() + 6;
+    // Short windows (~800x600): keep Titles + Video 1 + Audio 1 on screen;
+    // the timeline scrolls so Video 2 and Audio 2 stay reachable.
     if (h < 700)
         return std::max(80, h - std::max(need, 300));
+    // Mid-size and larger windows: show every default track when the preview
+    // can keep at least 160 px.
+    if (h - all >= 160)
+        return std::max(160, h - all - 56);
     return std::max(std::min(int(h * 0.52), h - need), std::min(220, int(h * 0.52)));
+}
+
+void MainWindow::fit_default_timeline() {
+    if (!timeline_ || !panes_set_ || get_allocated_height() < 700)
+        return;
+    const int vh = vertical_.get_allocated_height();
+    if (vh <= 200)
+        return;
+    const int want = default_top_height(vh);
+    vertical_.set_position(want);
+    Glib::signal_timeout().connect_once(
+        [this] {
+            if (!timeline_ || get_allocated_height() < 700)
+                return;
+            const int need_h = timeline_->height_for_tracks();
+            const int have_h = timeline_->get_allocated_height();
+            if (have_h > 0 && have_h < need_h)
+                vertical_.set_position(std::max(120, vertical_.get_position() - (need_h - have_h)));
+        },
+        80);
 }
 
 void MainWindow::save_layout() {
