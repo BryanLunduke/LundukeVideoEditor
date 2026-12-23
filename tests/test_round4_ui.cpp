@@ -223,10 +223,13 @@ int main(int argc, char **argv) {
         CHECK(win.get_allocated_height() == 600);
         CHECK(widget_onscreen(find_label(win, "Export"), win));
         CHECK(widget_onscreen(find_label(win, "Nothing selected"), win));
+        CHECK(find_label(win, "Start a new video"));
+        CHECK(widget_onscreen(find_label(win, "Start a new video"), win));
         CHECK(find_label(win, "Titles"));
         CHECK(find_label(win, "Video 1"));
         CHECK(find_label(win, "Video 2"));
         CHECK(find_label(win, "Audio 1"));
+        CHECK(widget_onscreen(find_label(win, "Audio 1"), win));
         CHECK(find_label(win, "Audio 2"));
         Gtk::ScrolledWindow *sc = find_vscroll(win);
         std::printf("800x600 vscroll=%d audio2_on=%d\n", int(sc != nullptr),
@@ -274,6 +277,53 @@ int main(int argc, char **argv) {
         CHECK(win.get_allocated_width() == 1440);
         CHECK(win.get_allocated_height() == 900);
         CHECK(find_label(win, "Audio 2"));
+        CHECK(widget_onscreen(find_label(win, "Audio 2"), win));
+        win.hide();
+    }
+
+    // ---- Resize keeps Audio 2 and the 800x600 start heading on screen.
+    {
+        WindowOptions opt;
+        opt.no_recovery = true;
+        MainWindow win(opt);
+        win.set_default_size(1440, 900);
+        win.show_all();
+        pump_ms(400);
+        win.resize(1440, 900);
+        pump_ms(1400);
+        CHECK(widget_onscreen(find_label(win, "Audio 2"), win));
+        win.resize(1600, 1000);
+        pump_ms(1400);
+        CHECK(win.get_allocated_width() == 1600);
+        CHECK(widget_onscreen(find_label(win, "Audio 2"), win));
+        win.resize(1440, 900);
+        pump_ms(1400);
+        std::printf("resize 1440x900 audio2_on=%d start_on=%d\n",
+                    int(widget_onscreen(find_label(win, "Audio 2"), win)),
+                    int(widget_onscreen(find_label(win, "Start a new video"), win)));
+        CHECK(widget_onscreen(find_label(win, "Audio 2"), win));
+        CHECK(widget_onscreen(find_label(win, "Start a new video"), win));
+        win.resize(1280, 720);
+        pump_ms(1400);
+        std::printf("resize 1280x720 audio2_on=%d\n", int(widget_onscreen(find_label(win, "Audio 2"), win)));
+        CHECK(widget_onscreen(find_label(win, "Audio 2"), win));
+        win.resize(800, 600);
+        pump_ms(1400);
+        std::printf("resize 800x600 audio1_on=%d start_on=%d\n",
+                    int(widget_onscreen(find_label(win, "Audio 1"), win)),
+                    int(widget_onscreen(find_label(win, "Start a new video"), win)));
+        CHECK(widget_onscreen(find_label(win, "Start a new video"), win));
+        CHECK(widget_onscreen(find_label(win, "Audio 1"), win));
+        CHECK(find_label(win, "Audio 2"));
+        if (!widget_onscreen(find_label(win, "Audio 2"), win)) {
+            Gtk::ScrolledWindow *sc = find_vscroll(win);
+            CHECK(sc);
+            if (sc) {
+                auto adj = sc->get_vadjustment();
+                adj->set_value(std::max(0.0, adj->get_upper() - adj->get_page_size()));
+                pump_ms(200);
+            }
+        }
         CHECK(widget_onscreen(find_label(win, "Audio 2"), win));
         win.hide();
     }

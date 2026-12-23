@@ -342,14 +342,30 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
         last_layout_width_ = a.get_width();
         // Short windows: keep Titles + Video 1 + Audio 1 on screen.
         status_.set_visible(a.get_height() >= 620);
+        if (preview_)
+            preview_->set_short(a.get_height() < 700);
         if (a.get_height() < 700)
-            timeline_box_.set_size_request(-1, 380);
+            timeline_box_.set_size_request(-1, 384);
         else
             timeline_box_.set_size_request(-1, 160);
         // Short windows always keep the first tracks on screen. A fresh
         // launch with no saved divider also re-fits after a resize.
         if (panes_set_ && timeline_ && (use_default_split_ || a.get_height() < 700)) {
-            Glib::signal_idle().connect_once([this] { apply_default_split(); });
+            Glib::signal_idle().connect_once([this] {
+                apply_default_split();
+                // GtkPaned can move the divider without painting the header,
+                // ruler, preview, or timeline bar. Repaint after the new
+                // allocation; a full refresh here can resize the canvas and
+                // clear that paint.
+                repaint_layout();
+                layout_paint_timer_.disconnect();
+                layout_paint_timer_ = Glib::signal_timeout().connect(
+                    [this] {
+                        repaint_layout();
+                        return false;
+                    },
+                    220);
+            });
         }
     });
     for (Gtk::Paned *pn : {&top_left_, &top_right_, &vertical_}) {
@@ -4223,12 +4239,40 @@ void MainWindow::place_vertical_split(int pos) {
     if (vertical_.get_position() == pos && (have <= 0 || std::abs(have - pos) <= 2))
         return;
     vertical_.set_position(pos);
-    // GtkPaned stores the divider position, but the panes are not
-    // reallocated until the toplevel is resized. Queue that resize so the
-    // stored split is the one on screen.
+    // GtkPaned stores the divider position, but this GTK build can leave the
+    // top pane at its old height while the timeline moves up. The panes then
+    // overlap, and the covered ruler stays black after the split catches up.
     const int applied = vertical_.get_position();
-    if (get_mapped() && have > 0 && std::abs(have - applied) > 2)
+    if (get_mapped() && vertical_.get_allocated_height() > 0 && (have <= 0 || std::abs(have - applied) > 2)) {
+        gtk_widget_queue_allocate(GTK_WIDGET(vertical_.gobj()));
         queue_resize();
+    }
+    repaint_layout();
+}
+
+void MainWindow::repaint_layout() {
+    if (timeline_)
+        timeline_->repaint();
+    if (preview_)
+        preview_->repaint();
+    timeline_bar_scroll_.set_redraw_on_allocate(true);
+    timeline_bar_.set_redraw_on_allocate(true);
+    timeline_bar_scroll_.queue_draw();
+    timeline_bar_.queue_draw();
+    for (auto *child : timeline_bar_.get_children())
+        child->queue_draw();
+    timeline_box_.queue_draw();
+    if (auto win = get_window())
+        win->invalidate_rect(Gdk::Rectangle(0, 0, get_allocated_width(), get_allocated_height()), true);
+    queue_draw();
+    // A full-window invalidate can leave the compact timeline bar or the
+    // preview transport black until those widgets are asked to draw again.
+    if (preview_)
+        preview_->repaint();
+    timeline_bar_scroll_.queue_draw();
+    timeline_bar_.queue_draw();
+    for (auto *child : timeline_bar_.get_children())
+        child->queue_draw();
 }
 
 void MainWindow::apply_default_split() {
@@ -4255,11 +4299,12 @@ int MainWindow::default_top_height(int h) {
     // Short windows (~800x600): keep Titles + Video 1 + Audio 1 on screen;
     // the timeline scrolls so Video 2 and Audio 2 stay reachable.
     if (get_allocated_height() < 700)
-        return std::max(80, h - std::max(need + 24, 380));
+        return std::max(80, h - std::max(need + 24, 384));
     // Mid-size and larger windows: show every default track when the preview
-    // can keep at least 160 px.
+    // can keep at least 160 px. Extra room keeps the last audio row clear of
+    // the panel border after a resize.
     if (h - all >= 160)
-        return std::max(160, h - all - 8);
+        return std::max(160, h - all - 28);
     return std::max(std::min(int(h * 0.52), h - need), std::min(220, int(h * 0.52)));
 }
 
@@ -4282,7 +4327,10 @@ void MainWindow::fit_default_timeline() {
 void MainWindow::save_layout() {
     app_settings::set_int("bin-width", top_left_.get_position());
     app_settings::set_int("preview-width", top_right_.get_position());
-    app_settings::set_int("top-height", vertical_.get_position());
+    // Keep the default vertical split unsaved so a later resize can re-fit
+    // the tracks. A saved top-height is treated as a divider the user chose.
+    if (!use_default_split_)
+        app_settings::set_int("top-height", vertical_.get_position());
 }
 
 void MainWindow::reset_divider(Gtk::Paned &p) {
@@ -4293,6 +4341,7 @@ void MainWindow::reset_divider(Gtk::Paned &p) {
         p.set_position(std::max(300, top_right_.get_allocated_width() - 380));
     else {
         use_default_split_ = true;
+        app_settings::set_int("top-height", -1);
         place_vertical_split(default_top_height(vertical_.get_allocated_height()));
     }
     (void)w;

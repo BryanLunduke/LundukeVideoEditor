@@ -1001,7 +1001,7 @@ test_round4_ui = executable(
 )
 test('round4_ui', find_program('xvfb-run'),
   args: ['-a', '-s', '-screen 0 1600x1000x24', test_round4_ui.full_path()],
-  depends: test_round4_ui, timeout: 90)
+  depends: test_round4_ui, timeout: 120)
 
 # Fix 1: source monitor sound (shuttle resampling, the clock the picture follows).
 test_source_sound = executable(

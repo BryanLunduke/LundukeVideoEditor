@@ -50,6 +50,8 @@ public:
     // Time under the pointer last seen (for drops and menus).
     lve::Micros pointer_time() const { return pointer_time_; }
     void refresh();  // redraw (thumbnails or waveforms changed)
+    // Queue a draw of the canvas, ruler and track headers after a pane move.
+    void repaint();
     // Visible timeline times and the media files of clips in that range.
     void visible_range(lve::Micros &a, lve::Micros &b) const;
     std::set<std::string> visible_media() const;

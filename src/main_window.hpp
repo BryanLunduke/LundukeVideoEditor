@@ -65,6 +65,7 @@ private:
     void fit_default_timeline();
     void apply_default_split();
     void place_vertical_split(int pos);
+    void repaint_layout();
     void restore_layout();
     void clamp_panes();
     int last_layout_width_ = 0;
@@ -264,6 +265,7 @@ private:
     // Fresh launch with no saved divider: keep the default split as the
     // window is resized, until the user drags the timeline divider.
     bool use_default_split_ = false;
+    sigc::connection layout_paint_timer_;
 
     int bench_phase_ = -1;
     int bench_tick_ = 0;

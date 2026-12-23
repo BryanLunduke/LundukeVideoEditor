@@ -94,6 +94,10 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
     time_label_.get_style_context()->add_class("lve-timecode-small");
     headers_.get_style_context()->add_class("lve-track-headers");
     headers_.pack_start(time_label_, Gtk::PACK_SHRINK);
+    set_redraw_on_allocate(true);
+    headers_.set_redraw_on_allocate(true);
+    canvas_.set_redraw_on_allocate(true);
+    vscroll_.set_redraw_on_allocate(true);
 
     canvas_.set_can_focus(true);
     canvas_.add_events(Gdk::BUTTON_PRESS_MASK | Gdk::BUTTON_RELEASE_MASK | Gdk::POINTER_MOTION_MASK |
@@ -121,8 +125,15 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
     outer_.pack_start(right_, Gtk::PACK_EXPAND_WIDGET);
     vscroll_.add(outer_);
     canvas_.signal_size_allocate().connect([this](Gtk::Allocation &a) {
+        // A pane resize can leave the ruler window unpainted until a later
+        // expose. Mark the cached layer dirty and redraw after allocation.
+        layer_dirty_ = true;
+        Glib::signal_idle().connect_once([this] { repaint(); });
         if (fit_pending_ && a.get_width() > 1)
             Glib::signal_idle().connect_once([this] { zoom_to_fit(); });
+    });
+    headers_.signal_size_allocate().connect([this](Gtk::Allocation &) {
+        Glib::signal_idle().connect_once([this] { repaint(); });
     });
     hspacer_.set_size_request(kHeaderWidth, -1);
     hbar_.pack_start(hspacer_, Gtk::PACK_SHRINK);
@@ -286,6 +297,29 @@ void TimelineView::redraw() {
     mini_layer_.clear();
     canvas_.queue_draw();
     minimap_.queue_draw();
+    headers_.queue_draw();
+    time_label_.queue_draw();
+    queue_draw();
+}
+
+void TimelineView::repaint() {
+    redraw();
+    vscroll_.queue_draw();
+    headers_.queue_draw();
+    for (auto *child : headers_.get_children()) {
+        child->queue_draw();
+        if (auto *box = dynamic_cast<Gtk::Container *>(child))
+            for (auto *inner : box->get_children())
+                inner->queue_draw();
+    }
+    if (canvas_.get_has_window()) {
+        if (auto win = canvas_.get_window())
+            win->invalidate_rect(Gdk::Rectangle(0, 0, win->get_width(), win->get_height()), false);
+    }
+    if (get_has_window()) {
+        if (auto win = get_window())
+            win->invalidate_rect(Gdk::Rectangle(0, 0, win->get_width(), win->get_height()), true);
+    }
 }
 
 // Redraw every frame for MS milliseconds after now (one short animation).
@@ -642,6 +676,7 @@ void TimelineView::rebuild_headers() {
         // a slim volume for sound tracks. Title tracks are one slim line.
         auto row = std::make_unique<Gtk::Box>(Gtk::ORIENTATION_HORIZONTAL, 0);
         row->set_size_request(kHeaderWidth, r.h);
+        row->set_redraw_on_allocate(true);
         row->get_style_context()->add_class("lve-track-header");
         row->get_style_context()->add_class(t->kind == TrackKind::Audio     ? "audio"
                                             : t->kind == TrackKind::Overlay ? "overlay"
