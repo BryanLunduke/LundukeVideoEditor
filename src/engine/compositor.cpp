@@ -223,6 +223,8 @@ Compositor::~Compositor() {
     graphs_.clear();
     sws_freeContext(conform_sws_);
     sws_freeContext(fast_sws_);
+    sws_freeContext(place_sws_);
+    sws_freeContext(place_scale_sws_);
 }
 
 AVPixelFormat Compositor::alpha_fmt() const { return opt_.depth > 8 ? AV_PIX_FMT_GRAY10LE : AV_PIX_FMT_GRAY8; }
@@ -1593,6 +1595,8 @@ bool Compositor::gpu_grade_frame(const std::vector<Layer> &layers, Micros t) {
     preview_lut_post_.reset();
     preview_layer_a_.reset();
     preview_layer_b_.reset();
+    preview_alpha_a_.reset();
+    preview_alpha_b_.reset();
     preview_layers_.clear();
     preview_layer_luts_.clear();
     preview_mix_ = 0;
@@ -1705,11 +1709,11 @@ FramePtr Compositor::place_layer_rgba(const Layer &layer, Micros t) {
     rgba->format = AV_PIX_FMT_RGBA;
     if (av_frame_get_buffer(rgba.get(), 32) < 0)
         return {};
-    fast_sws_ = sws_getCachedContext(fast_sws_, f->width, f->height, AVPixelFormat(f->format), f->width, f->height,
-                                     AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
-    if (!fast_sws_)
+    place_sws_ = sws_getCachedContext(place_sws_, f->width, f->height, AVPixelFormat(f->format), f->width, f->height,
+                                      AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+    if (!place_sws_)
         return {};
-    sws_scale(fast_sws_, f->data, f->linesize, 0, f->height, rgba->data, rgba->linesize);
+    sws_scale(place_sws_, f->data, f->linesize, 0, f->height, rgba->data, rgba->linesize);
 
     Placement pl = place_picture(project_, c, rgba->width, rgba->height, sar, opt_.scale, c.kind == ClipKind::Media);
     if (c.kind == ClipKind::Image && !c.fit) {
@@ -1736,12 +1740,10 @@ FramePtr Compositor::place_layer_rgba(const Layer &layer, Micros t) {
     scaled->format = AV_PIX_FMT_RGBA;
     if (av_frame_get_buffer(scaled.get(), 32) < 0)
         return {};
-    SwsContext *sc = sws_getContext(rgba->width, rgba->height, AV_PIX_FMT_RGBA, dw, dh, AV_PIX_FMT_RGBA, SWS_BILINEAR,
-                                    nullptr, nullptr, nullptr);
-    if (sc) {
-        sws_scale(sc, rgba->data, rgba->linesize, 0, rgba->height, scaled->data, scaled->linesize);
-        sws_freeContext(sc);
-    }
+    place_scale_sws_ = sws_getCachedContext(place_scale_sws_, rgba->width, rgba->height, AV_PIX_FMT_RGBA, dw, dh,
+                                            AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+    if (place_scale_sws_)
+        sws_scale(place_scale_sws_, rgba->data, rgba->linesize, 0, rgba->height, scaled->data, scaled->linesize);
     const int alpha = std::clamp(int(std::lround(st.alpha * 255.0)), 0, 255);
     std::vector<std::uint8_t> wipe;
     wipe_row(wipe, dw, alpha, st.wipe);
@@ -1768,6 +1770,8 @@ FramePtr Compositor::place_layer_rgba(const Layer &layer, Micros t) {
 void Compositor::capture_mixed_layers(const std::vector<Layer> &layers, Micros t, const FramePtr &composite) {
     preview_layer_a_.reset();
     preview_layer_b_.reset();
+    preview_alpha_a_.reset();
+    preview_alpha_b_.reset();
     preview_layers_.clear();
     preview_layer_luts_.clear();
     if (!opt_.gpu_grade || !preview_lut_b_)
@@ -1779,10 +1783,41 @@ void Compositor::capture_mixed_layers(const std::vector<Layer> &layers, Micros t
         preview_layers_.push_back(std::move(pic));
         preview_layer_luts_.push_back(clip_look_lut(*l.clip, l.track));
     }
+    auto split_yuv = [&](const FramePtr &rgba, FramePtr &alpha) -> FramePtr {
+        alpha.reset();
+        if (!rgba)
+            return {};
+        FramePtr yuv = make_frame();
+        yuv->width = rgba->width;
+        yuv->height = rgba->height;
+        yuv->format = AV_PIX_FMT_YUV420P;
+        if (av_frame_get_buffer(yuv.get(), 32) < 0)
+            return ref_frame(rgba.get());
+        place_sws_ = sws_getCachedContext(place_sws_, rgba->width, rgba->height, AV_PIX_FMT_RGBA, rgba->width,
+                                          rgba->height, AV_PIX_FMT_YUV420P, SWS_BILINEAR, nullptr, nullptr, nullptr);
+        if (!place_sws_)
+            return ref_frame(rgba.get());
+        sws_scale(place_sws_, rgba->data, rgba->linesize, 0, rgba->height, yuv->data, yuv->linesize);
+        alpha = make_frame();
+        alpha->width = rgba->width;
+        alpha->height = rgba->height;
+        alpha->format = AV_PIX_FMT_GRAY8;
+        if (av_frame_get_buffer(alpha.get(), 32) < 0) {
+            alpha.reset();
+            return yuv;
+        }
+        for (int y = 0; y < rgba->height; ++y) {
+            const std::uint8_t *src = rgba->data[0] + std::ptrdiff_t(y) * rgba->linesize[0];
+            std::uint8_t *dst = alpha->data[0] + std::ptrdiff_t(y) * alpha->linesize[0];
+            for (int x = 0; x < rgba->width; ++x)
+                dst[x] = src[4 * x + 3];
+        }
+        return yuv;
+    };
     if (!preview_layers_.empty() && preview_layers_.front())
-        preview_layer_a_ = ref_frame(preview_layers_.front().get());
+        preview_layer_a_ = split_yuv(preview_layers_.front(), preview_alpha_a_);
     if (preview_layers_.size() >= 2 && preview_layers_[1])
-        preview_layer_b_ = ref_frame(preview_layers_[1].get());
+        preview_layer_b_ = split_yuv(preview_layers_[1], preview_alpha_b_);
     mixed_gpu_ = preview_layers_.size() == 2 && preview_layer_a_ && preview_layer_b_;
     (void)composite;
 }
@@ -1849,15 +1884,28 @@ FramePtr composite_graded_layers(const std::vector<FramePtr> &layers,
 static FramePtr grade_layer_frame(FramePtr f, const Lut3D *lut) {
     if (!f || !lut)
         return f;
-    FramePtr copy = make_frame();
-    if (av_frame_ref(copy.get(), f.get()) < 0)
+    // Reuse one writable buffer per thread instead of cloning every layer.
+    thread_local FramePtr scratch;
+    if (!scratch || scratch->width != f->width || scratch->height != f->height || scratch->format != f->format) {
+        scratch = make_frame();
+        scratch->width = f->width;
+        scratch->height = f->height;
+        scratch->format = f->format;
+        if (av_frame_get_buffer(scratch.get(), 32) < 0)
+            return f;
+    } else if (av_frame_make_writable(scratch.get()) < 0) {
         return f;
-    if (av_frame_make_writable(copy.get()) < 0)
+    }
+    if (av_frame_copy(scratch.get(), f.get()) < 0)
         return f;
-    if (!apply_lut_frame(copy.get(), *lut))
+    av_frame_copy_props(scratch.get(), f.get());
+    if (!apply_lut_frame(scratch.get(), *lut))
         return f;
-    copy->pts = f->pts;
-    return copy;
+    FramePtr out = make_frame();
+    if (av_frame_ref(out.get(), scratch.get()) < 0)
+        return f;
+    out->pts = f->pts;
+    return out;
 }
 
 FramePtr Compositor::render(Micros t) {
@@ -1865,8 +1913,28 @@ FramePtr Compositor::render(Micros t) {
     now_ = t;
     const auto layers = usable(with_views(project_.layers_at(t)));
     gpu_grade_frame(layers, t);
-    if (FramePtr fast = try_fast(layers, t))
+    // Mixed-grade GPU preview: decode and place each layer once. The GL
+    // shader grades and blends; composite_graded_layers is the fallback
+    // picture when shaders are off.
+    if (opt_.gpu_grade && mixed_gpu_ && preview_lut_b_) {
+        capture_mixed_layers(layers, t, {});
+        if (preview_layers_.size() >= 2) {
+            if (FramePtr mixed = composite_graded_layers(preview_layers_, preview_layer_luts_, cw_, ch_,
+                                                         preview_lut_post_.get())) {
+                mixed->pts = t;
+                evict(t);
+                return mixed;
+            }
+        }
+    }
+    if (FramePtr fast = try_fast(layers, t)) {
+        finish_scanlines(fast, layers);
         return fast;
+    }
+    if (FramePtr fx = try_fx(layers, t)) {
+        finish_scanlines(fx, layers);
+        return fx;
+    }
     Graph *g = nullptr;
     try {
         g = graph_for(layers);
@@ -2109,12 +2177,14 @@ FramePtr Compositor::render(Micros t) {
     }
     times_.graph_ms = ms_since(t0);
     out->pts = t;
-    capture_mixed_layers(layers, t, out);
-    if (preview_layers_.size() >= 2) {
-        if (FramePtr mixed = composite_graded_layers(preview_layers_, preview_layer_luts_, cw_, ch_,
-                                                     preview_lut_post_.get())) {
-            mixed->pts = t;
-            out = std::move(mixed);
+    if (!(opt_.gpu_grade && mixed_gpu_ && preview_layers_.size() >= 2)) {
+        capture_mixed_layers(layers, t, out);
+        if (preview_layers_.size() >= 2) {
+            if (FramePtr mixed = composite_graded_layers(preview_layers_, preview_layer_luts_, cw_, ch_,
+                                                         preview_lut_post_.get())) {
+                mixed->pts = t;
+                out = std::move(mixed);
+            }
         }
     }
     if (opt_.ram_grade && opt_.effects && skip_grade_) {
@@ -2134,8 +2204,135 @@ FramePtr Compositor::render(Micros t) {
             }
         }
     }
+    finish_scanlines(out, layers);
     evict(t);
     return out;
+}
+
+void Compositor::finish_scanlines(FramePtr &out, const std::vector<Layer> &layers) {
+    if (!out || !opt_.effects)
+        return;
+    // Preview GPU applies scanlines in the shader; CPU / export bake them here.
+    if (opt_.preview && opt_.gpu_grade)
+        return;
+    double scan = 0;
+    for (const auto &l : layers)
+        if (l.clip)
+            scan = std::max(scan, clip_crt_scan(*l.clip));
+    if (scan > 0.01)
+        apply_crt_scanlines(out.get(), scan);
+}
+
+FramePtr Compositor::try_fx(const std::vector<Layer> &layers, Micros t) {
+    if (const char *off = std::getenv("LVE_NO_FX_FAST"); off && *off == '1')
+        return {};
+    if (!opt_.effects || opt_.depth != 8 || opt_.chroma != 420)
+        return {};
+    const Clip *keyed = nullptr;
+    const Clip *back = nullptr;
+    int media_n = 0;
+    for (const auto &l : layers) {
+        if (!l.clip || l.clip->kind != ClipKind::Media)
+            continue;
+        ++media_n;
+        if (clip_chroma(*l.clip))
+            keyed = l.clip;
+        else if (!back)
+            back = l.clip;
+    }
+    if (!keyed || media_n > 2)
+        return {};
+    for (const auto &e : keyed->effects)
+        if (e.enabled && e.type != "chroma" && e.type != "crt" &&
+            !video_filter(e, opt_.scale, cw_, ch_, keyed, opt_.preview).empty())
+            return {};
+    try {
+        FramePtr under;
+        const AVPixelFormat out_fmt = opt_.out_format == AV_PIX_FMT_RGBA ? AV_PIX_FMT_RGBA : AV_PIX_FMT_YUV420P;
+        if (back) {
+            FrameSource &bs = source(*back);
+            under = conform(bs.frame_at(back->source_time(t)), cw_, ch_, out_fmt);
+        } else {
+            under = conform(black_.get(), cw_, ch_, out_fmt);
+        }
+        FrameSource &ks = source(*keyed);
+        FramePtr yuv = conform(ks.frame_at(keyed->source_time(t)), cw_, ch_, AV_PIX_FMT_YUV420P);
+        FramePtr yuva = make_frame();
+        yuva->width = cw_;
+        yuva->height = ch_;
+        yuva->format = AV_PIX_FMT_YUVA420P;
+        if (av_frame_get_buffer(yuva.get(), 32) < 0)
+            return {};
+        for (int p = 0; p < 3; ++p) {
+            const int hh = p == 0 ? ch_ : (ch_ + 1) / 2;
+            const int ww = p == 0 ? cw_ : (cw_ + 1) / 2;
+            for (int y = 0; y < hh; ++y)
+                std::memcpy(yuva->data[p] + std::ptrdiff_t(y) * yuva->linesize[p],
+                            yuv->data[p] + std::ptrdiff_t(y) * yuv->linesize[p], std::size_t(ww));
+        }
+        const Effect *ce = keyed->effect("chroma");
+        if (!ce || !apply_chroma_yuva(yuva.get(), *ce))
+            return {};
+        if (out_fmt == AV_PIX_FMT_RGBA) {
+            FramePtr over = make_frame();
+            over->width = cw_;
+            over->height = ch_;
+            over->format = AV_PIX_FMT_RGBA;
+            if (av_frame_get_buffer(over.get(), 32) < 0)
+                return {};
+            place_sws_ = sws_getCachedContext(place_sws_, cw_, ch_, AV_PIX_FMT_YUVA420P, cw_, ch_, AV_PIX_FMT_RGBA,
+                                              SWS_BILINEAR, nullptr, nullptr, nullptr);
+            if (!place_sws_)
+                return {};
+            sws_scale(place_sws_, yuva->data, yuva->linesize, 0, ch_, over->data, over->linesize);
+            if (under->format != AV_PIX_FMT_RGBA)
+                under = conform(under.get(), cw_, ch_, AV_PIX_FMT_RGBA);
+            for (int y = 0; y < ch_; ++y) {
+                std::uint8_t *d = under->data[0] + std::ptrdiff_t(y) * under->linesize[0];
+                const std::uint8_t *s = over->data[0] + std::ptrdiff_t(y) * over->linesize[0];
+                for (int x = 0; x < cw_; ++x) {
+                    const int a = s[4 * x + 3];
+                    if (a >= 255) {
+                        d[4 * x + 0] = s[4 * x + 0];
+                        d[4 * x + 1] = s[4 * x + 1];
+                        d[4 * x + 2] = s[4 * x + 2];
+                    } else if (a > 0) {
+                        d[4 * x + 0] = std::uint8_t((s[4 * x + 0] * a + d[4 * x + 0] * (255 - a) + 127) / 255);
+                        d[4 * x + 1] = std::uint8_t((s[4 * x + 1] * a + d[4 * x + 1] * (255 - a) + 127) / 255);
+                        d[4 * x + 2] = std::uint8_t((s[4 * x + 2] * a + d[4 * x + 2] * (255 - a) + 127) / 255);
+                    }
+                    d[4 * x + 3] = 255;
+                }
+            }
+        } else {
+            for (int y = 0; y < ch_; ++y) {
+                std::uint8_t *dy = under->data[0] + std::ptrdiff_t(y) * under->linesize[0];
+                const std::uint8_t *sy = yuv->data[0] + std::ptrdiff_t(y) * yuv->linesize[0];
+                const std::uint8_t *sa = yuva->data[3] + std::ptrdiff_t(y) * yuva->linesize[3];
+                for (int x = 0; x < cw_; ++x) {
+                    const int a = sa[x];
+                    dy[x] = std::uint8_t((sy[x] * a + dy[x] * (255 - a) + 127) / 255);
+                }
+            }
+            const int cw2 = (cw_ + 1) / 2, ch2 = (ch_ + 1) / 2;
+            for (int y = 0; y < ch2; ++y) {
+                for (int p = 1; p <= 2; ++p) {
+                    std::uint8_t *d = under->data[p] + std::ptrdiff_t(y) * under->linesize[p];
+                    const std::uint8_t *s = yuva->data[p] + std::ptrdiff_t(y) * yuva->linesize[p];
+                    for (int x = 0; x < cw2; ++x) {
+                        const int a = yuva->data[3][std::ptrdiff_t(std::min(ch_ - 1, y * 2)) * yuva->linesize[3] +
+                                                   std::min(cw_ - 1, x * 2)];
+                        d[x] = std::uint8_t((s[x] * a + d[x] * (255 - a) + 127) / 255);
+                    }
+                }
+            }
+        }
+        under->pts = t;
+        ++fast_frames_;
+        return under;
+    } catch (...) {
+        return {};
+    }
 }
 
 std::size_t Compositor::max_prepared() const {

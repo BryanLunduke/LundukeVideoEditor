@@ -765,6 +765,208 @@ struct LutSws {
 
 thread_local LutSws g_lut_sws;
 
+inline int clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+
+inline void yuv_to_rgb8(int Y, int U, int V, int &r, int &g, int &b, bool full) {
+    // Integer BT.709. Limited matches the previous swscale path closely enough
+    // for the 0.63 MAE budget; full range is JPEG YUV.
+    if (full) {
+        const int c = Y;
+        const int d = U - 128;
+        const int e = V - 128;
+        r = clamp8((256 * c + 403 * e + 128) >> 8);
+        g = clamp8((256 * c - 48 * d - 120 * e + 128) >> 8);
+        b = clamp8((256 * c + 475 * d + 128) >> 8);
+        return;
+    }
+    const int c = Y - 16;
+    const int d = U - 128;
+    const int e = V - 128;
+    r = clamp8((298 * c + 459 * e + 128) >> 8);
+    g = clamp8((298 * c - 55 * d - 136 * e + 128) >> 8);
+    b = clamp8((298 * c + 541 * d + 128) >> 8);
+}
+
+inline void rgb_to_yuv8(int r, int g, int b, int &Y, int &U, int &V, bool full) {
+    if (full) {
+        Y = clamp8((77 * r + 150 * g + 29 * b + 128) >> 8);
+        U = clamp8(((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128);
+        V = clamp8(((128 * r - 107 * g - 21 * b + 128) >> 8) + 128);
+        return;
+    }
+    Y = clamp8(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+    U = clamp8(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+    V = clamp8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+}
+
+void grade_rgb8_pixel(std::uint8_t *px, const Lut3D &lut) {
+    // Same fast unit tetra as grade_rgb8_rows, for one RGB triple.
+    const int n = lut.size;
+    const bool unit = lut.size1 < 2 && n >= 2 && lut.dmin[0] == 0 && lut.dmax[0] == 1 && lut.dmin[1] == 0 &&
+                      lut.dmax[1] == 1 && lut.dmin[2] == 0 && lut.dmax[2] == 1;
+    if (!unit) {
+        double rgb[3] = {px[0] / 255.0, px[1] / 255.0, px[2] / 255.0};
+        double o[3];
+        lut.apply_tetra(rgb, o);
+        px[0] = std::uint8_t(std::clamp(int(o[0] * 255.0 + 0.5), 0, 255));
+        px[1] = std::uint8_t(std::clamp(int(o[1] * 255.0 + 0.5), 0, 255));
+        px[2] = std::uint8_t(std::clamp(int(o[2] * 255.0 + 0.5), 0, 255));
+        return;
+    }
+    const float *tab = lut.rgb.data();
+    const int n2 = n * n;
+    const int scale = n > 1 ? n - 1 : 1;
+    const int r = px[0] * scale, g = px[1] * scale, b = px[2] * scale;
+    const int r0 = std::min(n - 2, r / 255), g0 = std::min(n - 2, g / 255), b0 = std::min(n - 2, b / 255);
+    const float dr = (r - r0 * 255) / 255.f, dg = (g - g0 * 255) / 255.f, db = (b - b0 * 255) / 255.f;
+    auto at = [&](int rr, int gg, int bb) { return tab + (bb * n2 + gg * n + rr) * 3; };
+    const float *c000 = at(r0, g0, b0);
+    const float *c111 = at(r0 + 1, g0 + 1, b0 + 1);
+    const float *a, *bb;
+    float w1, w2, w3;
+    if (dr >= dg) {
+        if (dg >= db) {
+            a = at(r0 + 1, g0, b0);
+            bb = at(r0 + 1, g0 + 1, b0);
+            w1 = dr;
+            w2 = dg;
+            w3 = db;
+        } else if (dr >= db) {
+            a = at(r0 + 1, g0, b0);
+            bb = at(r0 + 1, g0, b0 + 1);
+            w1 = dr;
+            w2 = db;
+            w3 = dg;
+        } else {
+            a = at(r0, g0, b0 + 1);
+            bb = at(r0 + 1, g0, b0 + 1);
+            w1 = db;
+            w2 = dr;
+            w3 = dg;
+        }
+    } else if (dr >= db) {
+        a = at(r0, g0 + 1, b0);
+        bb = at(r0 + 1, g0 + 1, b0);
+        w1 = dg;
+        w2 = dr;
+        w3 = db;
+    } else if (dg >= db) {
+        a = at(r0, g0 + 1, b0);
+        bb = at(r0, g0 + 1, b0 + 1);
+        w1 = dg;
+        w2 = db;
+        w3 = dr;
+    } else {
+        a = at(r0, g0, b0 + 1);
+        bb = at(r0, g0 + 1, b0 + 1);
+        w1 = db;
+        w2 = dg;
+        w3 = dr;
+    }
+    for (int c = 0; c < 3; ++c) {
+        const float v = c000[c] + w1 * (a[c] - c000[c]) + w2 * (bb[c] - a[c]) + w3 * (c111[c] - bb[c]);
+        px[c] = std::uint8_t(std::clamp(int(v * 255.f + 0.5f), 0, 255));
+    }
+}
+
+bool apply_lut_yuv420(AVFrame *f, const Lut3D &lut) {
+    const bool nv12 = f->format == AV_PIX_FMT_NV12;
+    const bool full = f->format == AV_PIX_FMT_YUVJ420P || f->color_range == AVCOL_RANGE_JPEG;
+    const int w = f->width, h = f->height;
+    parallel_rows(h, [&](int y0, int y1) {
+        y0 &= ~1;
+        if (y1 < h)
+            y1 = (y1 + 1) & ~1;
+        y1 = std::min(y1, h);
+        for (int y = y0; y < y1; y += 2) {
+            std::uint8_t *y0p = f->data[0] + std::ptrdiff_t(y) * f->linesize[0];
+            std::uint8_t *y1p = y + 1 < h ? f->data[0] + std::ptrdiff_t(y + 1) * f->linesize[0] : y0p;
+            for (int x = 0; x < w; x += 2) {
+                const int U = nv12 ? f->data[1][(y / 2) * f->linesize[1] + x] : f->data[1][(y / 2) * f->linesize[1] + x / 2];
+                const int V = nv12 ? f->data[1][(y / 2) * f->linesize[1] + x + 1]
+                                   : f->data[2][(y / 2) * f->linesize[2] + x / 2];
+                int su = 0, sv = 0, n = 0;
+                for (int dy = 0; dy < 2 && y + dy < h; ++dy) {
+                    std::uint8_t *yp = dy ? y1p : y0p;
+                    for (int dx = 0; dx < 2 && x + dx < w; ++dx) {
+                        std::uint8_t px[3];
+                        int r, g, b;
+                        yuv_to_rgb8(yp[x + dx], U, V, r, g, b, full);
+                        px[0] = std::uint8_t(r);
+                        px[1] = std::uint8_t(g);
+                        px[2] = std::uint8_t(b);
+                        grade_rgb8_pixel(px, lut);
+                        int Yo, Uo, Vo;
+                        rgb_to_yuv8(px[0], px[1], px[2], Yo, Uo, Vo, full);
+                        yp[x + dx] = std::uint8_t(Yo);
+                        su += Uo;
+                        sv += Vo;
+                        ++n;
+                    }
+                }
+                const int Uo = (su + n / 2) / std::max(1, n);
+                const int Vo = (sv + n / 2) / std::max(1, n);
+                if (nv12) {
+                    f->data[1][(y / 2) * f->linesize[1] + x] = std::uint8_t(Uo);
+                    f->data[1][(y / 2) * f->linesize[1] + x + 1] = std::uint8_t(Vo);
+                } else {
+                    f->data[1][(y / 2) * f->linesize[1] + x / 2] = std::uint8_t(Uo);
+                    f->data[2][(y / 2) * f->linesize[2] + x / 2] = std::uint8_t(Vo);
+                }
+            }
+        }
+    });
+    return true;
+}
+
+bool apply_lut_yuv420p10(AVFrame *f, const Lut3D &lut) {
+    const bool full = f->color_range == AVCOL_RANGE_JPEG;
+    const int w = f->width, h = f->height;
+    const int maxv = 1023;
+    parallel_rows(h, [&](int y0, int y1) {
+        y0 &= ~1;
+        if (y1 < h)
+            y1 = (y1 + 1) & ~1;
+        y1 = std::min(y1, h);
+        for (int y = y0; y < y1; y += 2) {
+            auto *y0p = reinterpret_cast<std::uint16_t *>(f->data[0] + std::ptrdiff_t(y) * f->linesize[0]);
+            auto *y1p = y + 1 < h ? reinterpret_cast<std::uint16_t *>(f->data[0] + std::ptrdiff_t(y + 1) * f->linesize[0])
+                                  : y0p;
+            auto *up = reinterpret_cast<std::uint16_t *>(f->data[1] + std::ptrdiff_t(y / 2) * f->linesize[1]);
+            auto *vp = reinterpret_cast<std::uint16_t *>(f->data[2] + std::ptrdiff_t(y / 2) * f->linesize[2]);
+            for (int x = 0; x < w; x += 2) {
+                const int U = up[x / 2];
+                const int V = vp[x / 2];
+                int su = 0, sv = 0, n = 0;
+                for (int dy = 0; dy < 2 && y + dy < h; ++dy) {
+                    auto *yp = dy ? y1p : y0p;
+                    for (int dx = 0; dx < 2 && x + dx < w; ++dx) {
+                        int r8, g8, b8;
+                        yuv_to_rgb8((yp[x + dx] * 255 + maxv / 2) / maxv, (U * 255 + maxv / 2) / maxv,
+                                    (V * 255 + maxv / 2) / maxv, r8, g8, b8, full);
+                        double in[3] = {r8 / 255.0, g8 / 255.0, b8 / 255.0};
+                        double o[3];
+                        lut.apply_tetra(in, o);
+                        int Yo, Uo, Vo;
+                        rgb_to_yuv8(std::clamp(int(std::lround(o[0] * 255.0)), 0, 255),
+                                    std::clamp(int(std::lround(o[1] * 255.0)), 0, 255),
+                                    std::clamp(int(std::lround(o[2] * 255.0)), 0, 255), Yo, Uo, Vo, full);
+                        yp[x + dx] = std::uint16_t((Yo * maxv + 127) / 255);
+                        su += Uo;
+                        sv += Vo;
+                        ++n;
+                    }
+                }
+                if (n > 0) {
+                    up[x / 2] = std::uint16_t((((su + n / 2) / n) * maxv + 127) / 255);
+                    vp[x / 2] = std::uint16_t((((sv + n / 2) / n) * maxv + 127) / 255);
+                }
+            }
+        }
+    });
+    return true;
+}
+
 bool apply_lut_via_rgb(AVFrame *f, const Lut3D &lut, AVPixelFormat rgb_fmt) {
     LutSws &c = g_lut_sws;
     if (c.w != f->width || c.h != f->height || c.src != AVPixelFormat(f->format) || c.rgb_fmt != rgb_fmt) {
@@ -837,8 +1039,10 @@ bool apply_lut_frame(AVFrame *f, const Lut3D &lut) {
         return true;
     }
     if (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P || f->format == AV_PIX_FMT_NV12)
-        return apply_lut_via_rgb(f, lut, AV_PIX_FMT_RGB24);
-    if (f->format == AV_PIX_FMT_YUV420P10LE || f->format == AV_PIX_FMT_YUV422P10LE || f->format == AV_PIX_FMT_YUV444P10LE)
+        return apply_lut_yuv420(f, lut);
+    if (f->format == AV_PIX_FMT_YUV420P10LE)
+        return apply_lut_yuv420p10(f, lut);
+    if (f->format == AV_PIX_FMT_YUV422P10LE || f->format == AV_PIX_FMT_YUV444P10LE)
         return apply_lut_via_rgb(f, lut, AV_PIX_FMT_RGB48LE);
     return false;
 }

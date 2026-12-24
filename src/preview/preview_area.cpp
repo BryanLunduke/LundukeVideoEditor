@@ -88,8 +88,40 @@ vec3 false_colour(float l) {
     return vec3(l * 0.75 + 0.06);
 }
 
+uniform float scanlines;
+uniform int chroma_on;
+uniform vec3 chroma_key;
+uniform float chroma_sim;
+uniform float chroma_blend;
+uniform float chroma_spill;
+
+vec3 apply_chroma(vec3 rgb) {
+    if (chroma_on == 0)
+        return rgb;
+    vec3 d = rgb - chroma_key;
+    float dist = length(d);
+    float a = 1.0;
+    if (dist <= chroma_sim)
+        a = 0.0;
+    else if (chroma_blend > 0.0 && dist < chroma_sim + chroma_blend)
+        a = (dist - chroma_sim) / chroma_blend;
+    if (chroma_spill > 0.0 && a > 0.0) {
+        if (chroma_key.g >= chroma_key.r && chroma_key.g >= chroma_key.b)
+            rgb.g = min(rgb.g, max(rgb.r, rgb.b) + (1.0 - chroma_spill) * max(0.0, rgb.g - max(rgb.r, rgb.b)));
+        else if (chroma_key.b >= chroma_key.r && chroma_key.b >= chroma_key.g)
+            rgb.b = min(rgb.b, max(rgb.r, rgb.g) + (1.0 - chroma_spill) * max(0.0, rgb.b - max(rgb.r, rgb.g)));
+    }
+    return rgb * a;
+}
+
 vec3 finish(vec3 rgb, vec2 uv) {
+    rgb = apply_chroma(rgb);
     rgb = apply_lut(rgb);
+    if (scanlines > 0.01) {
+        float k = 0.18 + scanlines * 0.42;
+        if (mod(floor(uv.y * tex_size.y), 2.0) > 0.5)
+            rgb *= (1.0 - k);
+    }
     if (overlay == 1) {
         float thr = clamp(zebra / 100.0, 0.0, 1.0);
         if (luma(rgb) >= thr) {
@@ -240,6 +272,93 @@ void main() {
 )";
 }
 
+std::string frag_mixed_yuv() {
+    return std::string(R"(#version 150
+in vec2 v_uv;
+out vec4 color;
+uniform sampler2D tex_y;
+uniform sampler2D tex_u;
+uniform sampler2D tex_v;
+uniform sampler2D tex_yb;
+uniform sampler2D tex_ub;
+uniform sampler2D tex_vb;
+uniform sampler2D tex_aa;
+uniform sampler2D tex_ab;
+uniform sampler3D lut;
+uniform sampler3D lut_b;
+uniform int lut_on;
+uniform int lut_b_on;
+uniform float lut_size;
+uniform float lut_b_size;
+uniform float mixv;
+uniform sampler3D lut_post;
+uniform int lut_post_on;
+uniform float lut_post_size;
+)") + R"(
+vec3 yuv_to_rgb(float y, float u, float v) {
+    y = 1.1643 * (y - 0.062745);
+    float r = y + 1.7927 * v;
+    float g = y - 0.2132 * u - 0.5329 * v;
+    float b = y + 2.1124 * u;
+    return clamp(vec3(r, g, b), 0.0, 1.0);
+}
+vec3 lut_sample_n(sampler3D s, ivec3 p) { return texelFetch(s, p, 0).rgb; }
+vec3 apply_lut_n(vec3 c, sampler3D s, int on, float n) {
+    if (on == 0)
+        return c;
+    vec3 f = clamp(c, 0.0, 1.0) * (n - 1.0);
+    vec3 i0 = min(floor(f), vec3(n - 2.0));
+    vec3 t = f - i0;
+    ivec3 p0 = ivec3(i0);
+    vec3 c000 = lut_sample_n(s, p0);
+    vec3 c111 = lut_sample_n(s, p0 + ivec3(1, 1, 1));
+    vec3 o;
+    if (t.r >= t.g) {
+        if (t.g >= t.b) {
+            vec3 c100 = lut_sample_n(s, p0 + ivec3(1, 0, 0));
+            vec3 c110 = lut_sample_n(s, p0 + ivec3(1, 1, 0));
+            o = c000 + t.r * (c100 - c000) + t.g * (c110 - c100) + t.b * (c111 - c110);
+        } else if (t.r >= t.b) {
+            vec3 c100 = lut_sample_n(s, p0 + ivec3(1, 0, 0));
+            vec3 c101 = lut_sample_n(s, p0 + ivec3(1, 0, 1));
+            o = c000 + t.r * (c100 - c000) + t.b * (c101 - c100) + t.g * (c111 - c101);
+        } else {
+            vec3 c001 = lut_sample_n(s, p0 + ivec3(0, 0, 1));
+            vec3 c101 = lut_sample_n(s, p0 + ivec3(1, 0, 1));
+            o = c000 + t.b * (c001 - c000) + t.r * (c101 - c001) + t.g * (c111 - c101);
+        }
+    } else {
+        if (t.r >= t.b) {
+            vec3 c010 = lut_sample_n(s, p0 + ivec3(0, 1, 0));
+            vec3 c110 = lut_sample_n(s, p0 + ivec3(1, 1, 0));
+            o = c000 + t.g * (c010 - c000) + t.r * (c110 - c010) + t.b * (c111 - c110);
+        } else if (t.g >= t.b) {
+            vec3 c010 = lut_sample_n(s, p0 + ivec3(0, 1, 0));
+            vec3 c011 = lut_sample_n(s, p0 + ivec3(0, 1, 1));
+            o = c000 + t.g * (c010 - c000) + t.b * (c011 - c010) + t.r * (c111 - c011);
+        } else {
+            vec3 c001 = lut_sample_n(s, p0 + ivec3(0, 0, 1));
+            vec3 c011 = lut_sample_n(s, p0 + ivec3(0, 1, 1));
+            o = c000 + t.b * (c001 - c000) + t.g * (c011 - c001) + t.r * (c111 - c011);
+        }
+    }
+    return o;
+}
+void main() {
+    vec3 a = yuv_to_rgb(texture(tex_y, v_uv).r, texture(tex_u, v_uv).r - 0.5, texture(tex_v, v_uv).r - 0.5);
+    vec3 b = yuv_to_rgb(texture(tex_yb, v_uv).r, texture(tex_ub, v_uv).r - 0.5, texture(tex_vb, v_uv).r - 0.5);
+    float aa = texture(tex_aa, v_uv).r;
+    float ab = texture(tex_ab, v_uv).r;
+    a = apply_lut_n(a, lut, lut_on, lut_size);
+    b = apply_lut_n(b, lut_b, lut_b_on, lut_b_size);
+    vec3 rgb = a * aa;
+    rgb = b * ab + rgb * (1.0 - ab);
+    rgb = apply_lut_n(rgb, lut_post, lut_post_on, lut_post_size);
+    color = vec4(rgb, 1.0);
+}
+)";
+}
+
 unsigned compile(unsigned type, const char *src) {
     unsigned s = glCreateShader(type);
     glShaderSource(s, 1, &src, nullptr);
@@ -351,6 +470,8 @@ void PreviewArea::on_realize() {
     nv12_program_ = link_program(nv.c_str());
     const std::string mx = frag_mixed();
     mixed_program_ = link_program(mx.c_str());
+    const std::string mxy = frag_mixed_yuv();
+    mixed_yuv_program_ = link_program(mxy.c_str());
     if (!program_) {
         std::fprintf(stderr, "preview: no usable GL program\n");
         return;
@@ -368,7 +489,12 @@ void PreviewArea::on_realize() {
     glGenTextures(1, &tex_lut_b_);
     glGenTextures(1, &tex_lut_post_);
     glGenTextures(1, &tex_b_);
-    for (unsigned t : {tex_, tex_before_, tex_y_, tex_u_, tex_v_, tex_uv_}) {
+    glGenTextures(1, &tex_yb_);
+    glGenTextures(1, &tex_ub_);
+    glGenTextures(1, &tex_vb_);
+    glGenTextures(1, &tex_aa_);
+    glGenTextures(1, &tex_ab_);
+    for (unsigned t : {tex_, tex_before_, tex_y_, tex_u_, tex_v_, tex_uv_, tex_yb_, tex_ub_, tex_vb_, tex_aa_, tex_ab_}) {
         glBindTexture(GL_TEXTURE_2D, t);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -408,12 +534,19 @@ void PreviewArea::on_unrealize() {
         glDeleteTextures(1, &tex_lut_b_);
         glDeleteTextures(1, &tex_lut_post_);
         glDeleteTextures(1, &tex_b_);
+        glDeleteTextures(1, &tex_yb_);
+        glDeleteTextures(1, &tex_ub_);
+        glDeleteTextures(1, &tex_vb_);
+        glDeleteTextures(1, &tex_aa_);
+        glDeleteTextures(1, &tex_ab_);
         if (yuv_program_)
             glDeleteProgram(yuv_program_);
         if (nv12_program_)
             glDeleteProgram(nv12_program_);
         if (mixed_program_)
             glDeleteProgram(mixed_program_);
+        if (mixed_yuv_program_)
+            glDeleteProgram(mixed_yuv_program_);
         if (pbo_ok_) {
             glDeleteBuffers(2, pbo_);
             glDeleteBuffers(2, pbo_yuv_);
@@ -451,6 +584,28 @@ void PreviewArea::show_mixed(lve::FramePtr layer_a, lve::FramePtr layer_b, std::
 
 void PreviewArea::set_lut(std::shared_ptr<const lve::Lut3D> lut) {
     lut_ = std::move(lut);
+    queue_render();
+}
+
+void PreviewArea::show_mixed_alpha(lve::FramePtr alpha_a, lve::FramePtr alpha_b) {
+    pending_alpha_a_ = std::move(alpha_a);
+    pending_alpha_b_ = std::move(alpha_b);
+    queue_render();
+}
+
+void PreviewArea::set_scanlines(double amount) {
+    scanlines_ = std::clamp(amount, 0.0, 1.0);
+    queue_render();
+}
+
+void PreviewArea::set_chroma(bool on, int r, int g, int b, double similarity, double blend, double spill) {
+    chroma_on_ = on;
+    chroma_rgb_[0] = float(std::clamp(r, 0, 255) / 255.0);
+    chroma_rgb_[1] = float(std::clamp(g, 0, 255) / 255.0);
+    chroma_rgb_[2] = float(std::clamp(b, 0, 255) / 255.0);
+    chroma_sim_ = float(similarity);
+    chroma_blend_ = float(blend);
+    chroma_spill_ = float(spill);
     queue_render();
 }
 
@@ -602,11 +757,35 @@ bool PreviewArea::on_render(const Glib::RefPtr<Gdk::GLContext> &) {
     if (pending_) {
         const int fmt = pending_->format;
         if (mixed_ && pending_b_) {
-            yuv_ = false;
+            const bool yuv_mix = pending_->format == AV_PIX_FMT_YUV420P && pending_b_->format == AV_PIX_FMT_YUV420P &&
+                                 mixed_yuv_program_;
+            yuv_ = yuv_mix;
             nv12_ = false;
-            upload(tex_, tex_w_, tex_h_, pending_.get(), pbo_i_);
-            pbo_i_ ^= 1;
-            upload(tex_b_, tex_b_w_, tex_b_h_, pending_b_.get(), pbo_i_);
+            if (yuv_mix) {
+                const int cw = (pending_->width + 1) / 2, ch = (pending_->height + 1) / 2;
+                plane_pbo(tex_y_, pending_->width, pending_->height, pending_->data[0], pending_->linesize[0], 1, 0, true,
+                          GL_R8, GL_RED);
+                plane_pbo(tex_u_, cw, ch, pending_->data[1], pending_->linesize[1], 1, 0, true, GL_R8, GL_RED);
+                plane_pbo(tex_v_, cw, ch, pending_->data[2], pending_->linesize[2], 1, 0, true, GL_R8, GL_RED);
+                plane_pbo(tex_yb_, pending_b_->width, pending_b_->height, pending_b_->data[0], pending_b_->linesize[0], 1,
+                          0, true, GL_R8, GL_RED);
+                plane_pbo(tex_ub_, cw, ch, pending_b_->data[1], pending_b_->linesize[1], 1, 0, true, GL_R8, GL_RED);
+                plane_pbo(tex_vb_, cw, ch, pending_b_->data[2], pending_b_->linesize[2], 1, 0, true, GL_R8, GL_RED);
+                if (pending_alpha_a_)
+                    plane_pbo(tex_aa_, pending_alpha_a_->width, pending_alpha_a_->height, pending_alpha_a_->data[0],
+                              pending_alpha_a_->linesize[0], 1, 0, true, GL_R8, GL_RED);
+                if (pending_alpha_b_)
+                    plane_pbo(tex_ab_, pending_alpha_b_->width, pending_alpha_b_->height, pending_alpha_b_->data[0],
+                              pending_alpha_b_->linesize[0], 1, 0, true, GL_R8, GL_RED);
+                tex_w_ = pending_->width;
+                tex_h_ = pending_->height;
+            } else {
+                upload(tex_, tex_w_, tex_h_, pending_.get(), pbo_i_);
+                pbo_i_ ^= 1;
+                upload(tex_b_, tex_b_w_, tex_b_h_, pending_b_.get(), pbo_i_);
+            }
+            pending_alpha_a_.reset();
+            pending_alpha_b_.reset();
         } else if ((yuv_program_ || nv12_program_) && !compare_ &&
             (fmt == AV_PIX_FMT_YUV420P || fmt == AV_PIX_FMT_YUVJ420P || fmt == AV_PIX_FMT_NV12)) {
             upload_yuv(pending_.get());
@@ -641,6 +820,58 @@ bool PreviewArea::on_render(const Glib::RefPtr<Gdk::GLContext> &) {
         float(qw),  float(qh),  1.f, 0.f,
     };
     unsigned prog = program_;
+    if (mixed_ && yuv_ && mixed_yuv_program_) {
+        prog = mixed_yuv_program_;
+        glUseProgram(prog);
+        glBindVertexArray(vao_);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+        glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STREAM_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), nullptr);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), reinterpret_cast<void *>(2 * sizeof(float)));
+        auto bind2d = [&](int unit, unsigned tex, const char *name) {
+            glActiveTexture(GL_TEXTURE0 + unit);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glUniform1i(glGetUniformLocation(prog, name), unit);
+        };
+        bind2d(0, tex_y_, "tex_y");
+        bind2d(1, tex_u_, "tex_u");
+        bind2d(2, tex_v_, "tex_v");
+        bind2d(6, tex_yb_, "tex_yb");
+        bind2d(7, tex_ub_, "tex_ub");
+        bind2d(8, tex_vb_, "tex_vb");
+        bind2d(9, tex_aa_, "tex_aa");
+        bind2d(10, tex_ab_, "tex_ab");
+        glActiveTexture(GL_TEXTURE3);
+        glBindTexture(GL_TEXTURE_3D, tex_lut_);
+        glUniform1i(glGetUniformLocation(prog, "lut"), 3);
+        glUniform1i(glGetUniformLocation(prog, "lut_on"), lut_size_ >= 2 ? 1 : 0);
+        glUniform1f(glGetUniformLocation(prog, "lut_size"), float(std::max(2, lut_size_)));
+        glActiveTexture(GL_TEXTURE4);
+        glBindTexture(GL_TEXTURE_3D, tex_lut_b_);
+        glUniform1i(glGetUniformLocation(prog, "lut_b"), 4);
+        glUniform1i(glGetUniformLocation(prog, "lut_b_on"), lut_b_size_ >= 2 ? 1 : 0);
+        glUniform1f(glGetUniformLocation(prog, "lut_b_size"), float(std::max(2, lut_b_size_)));
+        glActiveTexture(GL_TEXTURE5);
+        glBindTexture(GL_TEXTURE_3D, tex_lut_post_);
+        glUniform1i(glGetUniformLocation(prog, "lut_post"), 5);
+        glUniform1i(glGetUniformLocation(prog, "lut_post_on"), lut_post_size_ >= 2 ? 1 : 0);
+        glUniform1f(glGetUniformLocation(prog, "lut_post_size"), float(std::max(2, lut_post_size_)));
+        glUniform1f(glGetUniformLocation(prog, "mixv"), float(mix_));
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glBindVertexArray(0);
+        if (fresh) {
+            ++displayed_;
+            const auto now = std::chrono::steady_clock::now();
+            recent_.push_back(now);
+            while (!recent_.empty() && now - recent_.front() > std::chrono::seconds(1))
+                recent_.pop_front();
+            if (on_drawn)
+                on_drawn();
+        }
+        return true;
+    }
     if (mixed_ && mixed_program_) {
         prog = mixed_program_;
         glUseProgram(prog);
@@ -710,6 +941,12 @@ bool PreviewArea::on_render(const Glib::RefPtr<Gdk::GLContext> &) {
         glUniform1f(glGetUniformLocation(p, "zebra"), float(zebra_ire_));
         glUniform1i(glGetUniformLocation(p, "phase"), zebra_phase_);
         glUniform2f(glGetUniformLocation(p, "tex_size"), float(tex_w_), float(tex_h_));
+        glUniform1f(glGetUniformLocation(p, "scanlines"), float(scanlines_));
+        glUniform1i(glGetUniformLocation(p, "chroma_on"), chroma_on_ ? 1 : 0);
+        glUniform3f(glGetUniformLocation(p, "chroma_key"), chroma_rgb_[0], chroma_rgb_[1], chroma_rgb_[2]);
+        glUniform1f(glGetUniformLocation(p, "chroma_sim"), chroma_sim_);
+        glUniform1f(glGetUniformLocation(p, "chroma_blend"), chroma_blend_);
+        glUniform1f(glGetUniformLocation(p, "chroma_spill"), chroma_spill_);
         bind_lut(p);
     };
     if (yuv_ && !compare_ && prog != program_) {

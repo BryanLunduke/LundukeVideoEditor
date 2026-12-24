@@ -133,6 +133,8 @@ public:
     std::shared_ptr<const Lut3D> preview_lut_post() const { return preview_lut_post_; }
     FramePtr preview_layer_a() const { return preview_layer_a_ ? ref_frame(preview_layer_a_.get()) : FramePtr{}; }
     FramePtr preview_layer_b() const { return preview_layer_b_ ? ref_frame(preview_layer_b_.get()) : FramePtr{}; }
+    FramePtr preview_alpha_a() const { return preview_alpha_a_ ? ref_frame(preview_alpha_a_.get()) : FramePtr{}; }
+    FramePtr preview_alpha_b() const { return preview_alpha_b_ ? ref_frame(preview_alpha_b_.get()) : FramePtr{}; }
     double preview_mix() const { return preview_mix_; }
     int layer_pool_jobs() const { return layer_pool_jobs_; }
     bool graph_cached_for(Micros t);
@@ -228,6 +230,8 @@ private:
     FramePtr conform(const AVFrame *f, int w, int h, AVPixelFormat fmt);
     // Straight-cut fast path: one fitted media layer, no effects, graph skipped.
     FramePtr try_fast(const std::vector<Layer> &layers, Micros t);
+    FramePtr try_fx(const std::vector<Layer> &layers, Micros t);
+    void finish_scanlines(FramePtr &out, const std::vector<Layer> &layers);
 
     const Project &project_;
     CompositorOptions opt_;
@@ -292,6 +296,8 @@ private:
     FramePtr black_;
     SwsContext *conform_sws_ = nullptr;
     SwsContext *fast_sws_ = nullptr;
+    SwsContext *place_sws_ = nullptr;
+    SwsContext *place_scale_sws_ = nullptr;
     RenderTimes times_;
     int graphs_built_ = 0;
     int graphs_retargeted_ = 0;
@@ -313,6 +319,7 @@ private:
     bool skip_grade_ = false;
     bool mixed_gpu_ = false;
     FramePtr preview_layer_a_, preview_layer_b_;
+    FramePtr preview_alpha_a_, preview_alpha_b_;
     std::vector<FramePtr> preview_layers_;
     std::vector<std::shared_ptr<const Lut3D>> preview_layer_luts_;
     double preview_mix_ = 0;

@@ -179,6 +179,8 @@ private:
     LayerKey layer_key_;
     Cairo::RefPtr<Cairo::Surface> layer_;
     Glib::RefPtr<Pango::Layout> playhead_layout_;
+    std::map<std::string, Glib::RefPtr<Pango::Layout>> ruler_layouts_;
+    std::map<std::string, Glib::RefPtr<Pango::Layout>> marker_layouts_;
     std::string playhead_tc_;
     bool layer_dirty_ = true;
     bool shimmer_pending_ = false;

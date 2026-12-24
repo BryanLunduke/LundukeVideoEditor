@@ -5,6 +5,7 @@
 // libavfilter text (video) or a few lines of DSP (audio). One list for the
 // inspector, the project file and the engine.
 
+#include "av.hpp"
 #include "timeline.hpp"
 
 #include <string>
@@ -38,6 +39,10 @@ double effect_value(const Effect &e, const std::string &key);
 std::string video_filter(const Effect &e, double scale, int w, int h, const Clip *clip = nullptr, bool preview = false);
 // True when this clip keys out a colour (needs an alpha plane to show lower tracks).
 bool clip_chroma(const Clip &c);
+// CPU / export fast paths used instead of chromakey+despill and geq scanlines.
+bool apply_chroma_yuva(AVFrame *f, const Effect &e);
+void apply_crt_scanlines(AVFrame *f, double scan);
+double clip_crt_scan(const Clip &c);
 // Vertical / portrait fill: blurred cover behind a fitted sharp picture.
 bool clip_blurfill(const Clip &c);
 double clip_blurfill_sigma(const Clip &c, double scale);

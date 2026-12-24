@@ -31,7 +31,11 @@ public:
     void show_mixed(lve::FramePtr layer_a, lve::FramePtr layer_b, std::shared_ptr<const lve::Lut3D> lut_a,
                     std::shared_ptr<const lve::Lut3D> lut_b, double mix,
                     std::shared_ptr<const lve::Lut3D> lut_post = {});
+    void show_mixed_alpha(lve::FramePtr alpha_a, lve::FramePtr alpha_b);
     void set_overlay(const std::string &mode, double zebra_ire, int zebra_phase);
+    // Preview CRT scanlines (0 = off) and chroma key. Fallback is the CPU frame.
+    void set_scanlines(double amount);
+    void set_chroma(bool on, int r, int g, int b, double similarity, double blend, double spill);
     // Live colour grade / LUT. Null turns the 3D LUT off.
     void set_lut(std::shared_ptr<const lve::Lut3D> lut);
     bool mixed_gpu() const { return mixed_; }
@@ -57,6 +61,8 @@ private:
     unsigned program_ = 0, yuv_program_ = 0, nv12_program_ = 0, mixed_program_ = 0, vao_ = 0, vbo_ = 0, tex_ = 0,
              tex_before_ = 0;
     unsigned tex_y_ = 0, tex_u_ = 0, tex_v_ = 0, tex_uv_ = 0, tex_lut_ = 0, tex_lut_b_ = 0, tex_lut_post_ = 0, tex_b_ = 0;
+    unsigned tex_yb_ = 0, tex_ub_ = 0, tex_vb_ = 0, tex_aa_ = 0, tex_ab_ = 0;
+    unsigned mixed_yuv_program_ = 0;
     bool yuv_ = false;
     bool nv12_ = false;
     int yuv_w_ = 0, yuv_h_ = 0;
@@ -68,6 +74,12 @@ private:
     lve::FramePtr pending_;
     lve::FramePtr pending_before_;
     lve::FramePtr pending_b_;
+    lve::FramePtr pending_alpha_a_;
+    lve::FramePtr pending_alpha_b_;
+    double scanlines_ = 0;
+    bool chroma_on_ = false;
+    float chroma_rgb_[3] = {0, 1, 0};
+    float chroma_sim_ = 0.18f, chroma_blend_ = 0.08f, chroma_spill_ = 0.4f;
     bool compare_ = false;
     bool mixed_ = false;
     double split_ = 0.5;

@@ -525,10 +525,8 @@ std::uint64_t TimelineView::clip_body_sig(const Clip &c, const Track &t, double 
     } else {
         hsh = mix(hsh, 0);
     }
-    // Partial off-canvas clips draw a clipped filmstrip; include the window.
-    const double x0 = x_of(c.start);
-    hsh = mix(hsh, std::uint64_t(int(std::floor(x0))));
-    hsh = mix(hsh, std::uint64_t(canvas_.get_allocated_width()));
+    // Body cache is in clip-local coordinates; blit at x0. Horizontal drags
+    // reuse the same surface instead of rebuilding for every pixel.
     return hsh;
 }
 
@@ -572,6 +570,12 @@ void TimelineView::refresh() {
     rebuild_headers();
     sync_headers();
     update_scroll();
+    for (auto it = clip_bodies_.begin(); it != clip_bodies_.end();) {
+        if (!editor_.project.clip(it->first))
+            it = clip_bodies_.erase(it);
+        else
+            ++it;
+    }
     redraw();
 }
 
@@ -1458,8 +1462,12 @@ void TimelineView::draw_ruler(const Cairo::RefPtr<Cairo::Context> &cr, int w) {
             cr->line_to(xm, kRuler);
         }
         cr->stroke();
-        auto layout = canvas_.create_pango_layout(tick_label(s, p.fps()));
-        layout->set_font_description(fd);
+        const std::string tick = tick_label(s, p.fps());
+        auto &layout = ruler_layouts_[tick];
+        if (!layout) {
+            layout = canvas_.create_pango_layout(tick);
+            layout->set_font_description(fd);
+        }
         cr->move_to(x + 4, kRuler - 22);
         cr->set_source_rgb(0.72, 0.76, 0.82);
         layout->show_in_cairo_context(cr);
@@ -1469,8 +1477,11 @@ void TimelineView::draw_ruler(const Cairo::RefPtr<Cairo::Context> &cr, int w) {
     Pango::FontDescription mf("Sans Bold 7.5");
     for (const auto &m : p.markers) {
         const double x = std::floor(x_of(m.time));
-        auto layout = canvas_.create_pango_layout(m.name);
-        layout->set_font_description(mf);
+        auto &layout = marker_layouts_[m.name];
+        if (!layout) {
+            layout = canvas_.create_pango_layout(m.name);
+            layout->set_font_description(mf);
+        }
         int tw, th;
         layout->get_pixel_size(tw, th);
         const double fw = std::min(140, tw + 12);
@@ -1619,8 +1630,8 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
                                 cw - tw - 20);
                 }
             } else {
-                const double first = std::max(x0, 0.0);
-                const double last = std::min(x1, canvas_w);
+                const double first = x0;
+                const double last = x1;
                 const double k0 = std::max(0.0, std::floor((first - x0 - 1) / (tw + 1)));
                 const double alpha = thumb_alpha(c.path);
                 // One clip for the visible strip, then a repeating pattern

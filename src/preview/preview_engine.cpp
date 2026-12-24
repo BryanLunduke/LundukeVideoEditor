@@ -655,6 +655,8 @@ void PreviewEngine::run() {
                 out.lut_post = comp_->preview_lut_post();
                 out.layer_a = comp_->preview_layer_a();
                 out.layer_b = comp_->preview_layer_b();
+                out.alpha_a = comp_->preview_alpha_a();
+                out.alpha_b = comp_->preview_alpha_b();
                 out.mix = comp_->preview_mix();
             }
             comp_->set_keyframe_scrub(false);
