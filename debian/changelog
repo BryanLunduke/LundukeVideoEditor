@@ -4,6 +4,8 @@ lunduke-video-editor (0.6.0~perf-7a) UNRELEASED; urgency=medium
     - Mixed-grade GPU preview decodes and places each layer once, then
       uploads YUV for the mixed shader.
     - CPU / export LUT grading stays in YUV instead of a YUV-RGB-YUV trip.
+      The RGB look is baked once into a 33-point YUV grid and applied with
+      tetrahedral interpolation.
     - Loudness normalisation keeps smart-copy video and rewrites audio.
     - Chroma key and CRT scanlines use CPU / shader fast paths.
     - Auto export uses the 1-worker pipeline and reuses probe frames.

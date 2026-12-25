@@ -869,7 +869,151 @@ void grade_rgb8_pixel(std::uint8_t *px, const Lut3D &lut) {
     }
 }
 
-bool apply_lut_yuv420(AVFrame *f, const Lut3D &lut) {
+// Cached YUV-domain grade. The RGB LUT is baked once into a 33^3 YUV grid
+// (YUV→RGB→LUT→YUV at each node). The hot loop only tetra-interpolates
+// (Y, U, V) to (Y', U', V'), with one chroma sample per 2×2 luma block.
+struct YuvGradeLut {
+    const Lut3D *src = nullptr;
+    int size = 0;
+    bool full = false;
+    float stamp0 = 0, stamp1 = 0;
+    int n = 33;
+    std::vector<std::uint8_t> tab;  // n^3 * 3, Y fastest, then U, then V
+};
+
+thread_local YuvGradeLut g_yuv_lut;
+
+const std::uint8_t *yuv_lut_at(const YuvGradeLut &L, int y, int u, int v) {
+    return &L.tab[(std::size_t(v) * L.n * L.n + std::size_t(u) * L.n + y) * 3];
+}
+
+void bake_yuv_grade_lut(const Lut3D &lut, bool full, YuvGradeLut &out) {
+    const int n = 33;
+    out.src = &lut;
+    out.size = lut.size;
+    out.full = full;
+    out.stamp0 = lut.rgb.empty() ? 0.f : lut.rgb.front();
+    out.stamp1 = lut.rgb.empty() ? 0.f : lut.rgb.back();
+    out.n = n;
+    out.tab.assign(std::size_t(n) * n * n * 3, 0);
+    for (int vi = 0; vi < n; ++vi) {
+        for (int ui = 0; ui < n; ++ui) {
+            for (int yi = 0; yi < n; ++yi) {
+                const int Y = yi * 255 / (n - 1);
+                const int U = ui * 255 / (n - 1);
+                const int V = vi * 255 / (n - 1);
+                int r, g, b;
+                yuv_to_rgb8(Y, U, V, r, g, b, full);
+                std::uint8_t px[3] = {std::uint8_t(r), std::uint8_t(g), std::uint8_t(b)};
+                grade_rgb8_pixel(px, lut);
+                int Yo, Uo, Vo;
+                rgb_to_yuv8(px[0], px[1], px[2], Yo, Uo, Vo, full);
+                std::uint8_t *p = &out.tab[(std::size_t(vi) * n * n + std::size_t(ui) * n + yi) * 3];
+                p[0] = std::uint8_t(Yo);
+                p[1] = std::uint8_t(Uo);
+                p[2] = std::uint8_t(Vo);
+            }
+        }
+    }
+}
+
+const YuvGradeLut &cached_yuv_grade_lut(const Lut3D &lut, bool full) {
+    const float s0 = lut.rgb.empty() ? 0.f : lut.rgb.front();
+    const float s1 = lut.rgb.empty() ? 0.f : lut.rgb.back();
+    if (g_yuv_lut.src != &lut || g_yuv_lut.size != lut.size || g_yuv_lut.full != full || g_yuv_lut.stamp0 != s0 ||
+        g_yuv_lut.stamp1 != s1 || g_yuv_lut.tab.empty())
+        bake_yuv_grade_lut(lut, full, g_yuv_lut);
+    return g_yuv_lut;
+}
+
+void apply_yuv_grade_rows(AVFrame *f, const YuvGradeLut &L, bool nv12, int y0, int y1) {
+    const int n = L.n, w = f->width, h = f->height, scale = n - 1;
+    y0 &= ~1;
+    if (y1 < h)
+        y1 = (y1 + 1) & ~1;
+    y1 = std::min(y1, h);
+    for (int y = y0; y < y1; y += 2) {
+        for (int x = 0; x < w; x += 2) {
+            const int U = nv12 ? f->data[1][(y / 2) * f->linesize[1] + x] : f->data[1][(y / 2) * f->linesize[1] + x / 2];
+            const int V = nv12 ? f->data[1][(y / 2) * f->linesize[1] + x + 1]
+                               : f->data[2][(y / 2) * f->linesize[2] + x / 2];
+            const int us = U * scale, vs = V * scale;
+            const int u0 = std::min(n - 2, us / 255), v0 = std::min(n - 2, vs / 255);
+            const int du = us - u0 * 255, dv = vs - v0 * 255;
+            int su = 0, sv = 0, cnt = 0;
+            for (int dy = 0; dy < 2 && y + dy < h; ++dy) {
+                std::uint8_t *yp = f->data[0] + std::ptrdiff_t(y + dy) * f->linesize[0];
+                for (int dx = 0; dx < 2 && x + dx < w; ++dx) {
+                    const int Y = yp[x + dx];
+                    const int ys = Y * scale;
+                    const int yi = std::min(n - 2, ys / 255);
+                    const int dyf = ys - yi * 255;
+                    const std::uint8_t *c000 = yuv_lut_at(L, yi, u0, v0);
+                    const std::uint8_t *c111 = yuv_lut_at(L, yi + 1, u0 + 1, v0 + 1);
+                    const std::uint8_t *a, *b;
+                    int w1, w2, w3;
+                    if (dyf >= du) {
+                        if (du >= dv) {
+                            a = yuv_lut_at(L, yi + 1, u0, v0);
+                            b = yuv_lut_at(L, yi + 1, u0 + 1, v0);
+                            w1 = dyf;
+                            w2 = du;
+                            w3 = dv;
+                        } else if (dyf >= dv) {
+                            a = yuv_lut_at(L, yi + 1, u0, v0);
+                            b = yuv_lut_at(L, yi + 1, u0, v0 + 1);
+                            w1 = dyf;
+                            w2 = dv;
+                            w3 = du;
+                        } else {
+                            a = yuv_lut_at(L, yi, u0, v0 + 1);
+                            b = yuv_lut_at(L, yi + 1, u0, v0 + 1);
+                            w1 = dv;
+                            w2 = dyf;
+                            w3 = du;
+                        }
+                    } else if (dyf >= dv) {
+                        a = yuv_lut_at(L, yi, u0 + 1, v0);
+                        b = yuv_lut_at(L, yi + 1, u0 + 1, v0);
+                        w1 = du;
+                        w2 = dyf;
+                        w3 = dv;
+                    } else if (du >= dv) {
+                        a = yuv_lut_at(L, yi, u0 + 1, v0);
+                        b = yuv_lut_at(L, yi, u0 + 1, v0 + 1);
+                        w1 = du;
+                        w2 = dv;
+                        w3 = dyf;
+                    } else {
+                        a = yuv_lut_at(L, yi, u0, v0 + 1);
+                        b = yuv_lut_at(L, yi, u0 + 1, v0 + 1);
+                        w1 = dv;
+                        w2 = du;
+                        w3 = dyf;
+                    }
+                    const int o0 = c000[0] * 255 + w1 * (a[0] - c000[0]) + w2 * (b[0] - a[0]) + w3 * (c111[0] - b[0]);
+                    const int o1 = c000[1] * 255 + w1 * (a[1] - c000[1]) + w2 * (b[1] - a[1]) + w3 * (c111[1] - b[1]);
+                    const int o2 = c000[2] * 255 + w1 * (a[2] - c000[2]) + w2 * (b[2] - a[2]) + w3 * (c111[2] - b[2]);
+                    yp[x + dx] = std::uint8_t(clamp8((o0 + 127) / 255));
+                    su += clamp8((o1 + 127) / 255);
+                    sv += clamp8((o2 + 127) / 255);
+                    ++cnt;
+                }
+            }
+            const int Uo = (su + cnt / 2) / std::max(1, cnt);
+            const int Vo = (sv + cnt / 2) / std::max(1, cnt);
+            if (nv12) {
+                f->data[1][(y / 2) * f->linesize[1] + x] = std::uint8_t(Uo);
+                f->data[1][(y / 2) * f->linesize[1] + x + 1] = std::uint8_t(Vo);
+            } else {
+                f->data[1][(y / 2) * f->linesize[1] + x / 2] = std::uint8_t(Uo);
+                f->data[2][(y / 2) * f->linesize[2] + x / 2] = std::uint8_t(Vo);
+            }
+        }
+    }
+}
+
+bool apply_lut_yuv420_direct(AVFrame *f, const Lut3D &lut) {
     const bool nv12 = f->format == AV_PIX_FMT_NV12;
     const bool full = f->format == AV_PIX_FMT_YUVJ420P || f->color_range == AVCOL_RANGE_JPEG;
     const int w = f->width, h = f->height;
@@ -915,6 +1059,26 @@ bool apply_lut_yuv420(AVFrame *f, const Lut3D &lut) {
                 }
             }
         }
+    });
+    return true;
+}
+
+bool apply_lut_yuv420(AVFrame *f, const Lut3D &lut) {
+    const bool unit = lut.size1 < 2 && lut.size >= 2 && lut.dmin[0] == 0 && lut.dmax[0] == 1 && lut.dmin[1] == 0 &&
+                      lut.dmax[1] == 1 && lut.dmin[2] == 0 && lut.dmax[2] == 1 && !lut.rgb.empty();
+    if (!unit)
+        return apply_lut_yuv420_direct(f, lut);
+    const bool nv12 = f->format == AV_PIX_FMT_NV12;
+    const bool full = f->format == AV_PIX_FMT_YUVJ420P || f->color_range == AVCOL_RANGE_JPEG;
+    const YuvGradeLut &grid = cached_yuv_grade_lut(lut, full);
+    // Row bands stay on even lines so neighbouring workers never share a 2×2 chroma block.
+    parallel_rows(f->height, [&](int y0, int y1) {
+        if (y0 > 0)
+            y0 = (y0 + 1) & ~1;
+        if (y1 < f->height)
+            y1 &= ~1;
+        if (y0 < y1)
+            apply_yuv_grade_rows(f, grid, nv12, y0, y1);
     });
     return true;
 }
