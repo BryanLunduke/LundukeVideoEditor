@@ -14,7 +14,7 @@ extern "C" {
 #include <cstdio>
 
 #ifndef LVE_VERSION
-#define LVE_VERSION "0.1.0"
+#define LVE_VERSION "1.1.0"
 #endif
 
 namespace {
