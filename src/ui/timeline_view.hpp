@@ -60,6 +60,9 @@ public:
     bool peaks_cached(const std::string &path) const { return peaks_.count(path) != 0; }
     bool clip_body_cached(int clip_id) const;
     int clip_body_builds() const { return clip_body_builds_; }
+    int ruler_layout_count() const { return int(ruler_layouts_.size()); }
+    void drop_label_layouts() { invalidate_label_layouts(); }
+    int marker_layout_count() const { return int(marker_layouts_.size()); }
     int snap_rebuilds() const { return snap_rebuilds_; }
     // Tests: last painted heavy-cache colour for a clip (0 none, 1 missing, 2 running, 3 ready).
     int render_bar_state(int clip_id) const;
@@ -181,6 +184,8 @@ private:
     Glib::RefPtr<Pango::Layout> playhead_layout_;
     std::map<std::string, Glib::RefPtr<Pango::Layout>> ruler_layouts_;
     std::map<std::string, Glib::RefPtr<Pango::Layout>> marker_layouts_;
+    int layout_scale_ = 0;
+    void invalidate_label_layouts();
     std::string playhead_tc_;
     bool layer_dirty_ = true;
     bool shimmer_pending_ = false;

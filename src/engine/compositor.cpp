@@ -79,6 +79,28 @@ bool is_dip(TransitionType t) { return t == TransitionType::DipBlack || t == Tra
 
 }  // namespace
 
+bool Compositor::mixed_gpu_safe(const std::vector<Layer> &layers) const {
+    for (const auto &l : layers) {
+        if (!l.clip)
+            continue;
+        const Clip &c = *l.clip;
+        if (clip_chroma(c) || clip_crop(c).any() || clip_blurfill(c) || rotated(c) || c.moves())
+            return false;
+        for (const auto &e : c.effects) {
+            if (!e.enabled || e.type == "chroma" || e.type == "fade" || e.type == "crop")
+                continue;
+            if (e.type == "crt") {
+                if (effect_value(e, "curve") > 0.5 || effect_value(e, "glow") > 0.5)
+                    return false;
+                continue;
+            }
+            if (!video_filter(e, opt_.scale, cw_, ch_, &c, opt_.preview).empty())
+                return false;
+        }
+    }
+    return true;
+}
+
 Placement place_picture(const Project &p, const Clip &c, int sw, int sh, AVRational sar, double scale, bool media) {
     Placement pl;
     const int cw = even(p.width * scale), ch = even(p.height * scale);
@@ -1658,7 +1680,7 @@ bool Compositor::gpu_grade_frame(const std::vector<Layer> &layers, Micros t) {
         for (const auto &l : layers)
             if (l.clip && (l.clip->kind == ClipKind::Media || l.clip->kind == ClipKind::Image))
                 ++media_n;
-        mixed_gpu_ = media_n == 2;
+        mixed_gpu_ = media_n == 2 && mixed_gpu_safe(layers);
         preview_mix_ = 0.5;
         if (clip_b->transition > 0) {
             const double p = project_.transition_progress(*clip_b, t);
@@ -1818,7 +1840,7 @@ void Compositor::capture_mixed_layers(const std::vector<Layer> &layers, Micros t
         preview_layer_a_ = split_yuv(preview_layers_.front(), preview_alpha_a_);
     if (preview_layers_.size() >= 2 && preview_layers_[1])
         preview_layer_b_ = split_yuv(preview_layers_[1], preview_alpha_b_);
-    mixed_gpu_ = preview_layers_.size() == 2 && preview_layer_a_ && preview_layer_b_;
+    mixed_gpu_ = preview_layers_.size() == 2 && preview_layer_a_ && preview_layer_b_ && mixed_gpu_safe(layers);
     (void)composite;
 }
 
@@ -2179,7 +2201,7 @@ FramePtr Compositor::render(Micros t) {
     out->pts = t;
     if (!(opt_.gpu_grade && mixed_gpu_ && preview_layers_.size() >= 2)) {
         capture_mixed_layers(layers, t, out);
-        if (preview_layers_.size() >= 2) {
+        if (mixed_gpu_ && preview_layers_.size() >= 2) {
             if (FramePtr mixed = composite_graded_layers(preview_layers_, preview_layer_luts_, cw_, ch_,
                                                          preview_lut_post_.get())) {
                 mixed->pts = t;
@@ -2228,35 +2250,81 @@ FramePtr Compositor::try_fx(const std::vector<Layer> &layers, Micros t) {
         return {};
     if (!opt_.effects || opt_.depth != 8 || opt_.chroma != 420)
         return {};
-    const Clip *keyed = nullptr;
-    const Clip *back = nullptr;
-    int media_n = 0;
+    std::vector<const Layer *> media;
     for (const auto &l : layers) {
-        if (!l.clip || l.clip->kind != ClipKind::Media)
+        if (!l.clip)
             continue;
-        ++media_n;
-        if (clip_chroma(*l.clip))
-            keyed = l.clip;
-        else if (!back)
-            back = l.clip;
-    }
-    if (!keyed || media_n > 2)
-        return {};
-    for (const auto &e : keyed->effects)
-        if (e.enabled && e.type != "chroma" && e.type != "crt" &&
-            !video_filter(e, opt_.scale, cw_, ch_, keyed, opt_.preview).empty())
+        if (l.clip->kind != ClipKind::Media || l.outgoing)
             return {};
+        media.push_back(&l);
+    }
+    if (media.empty() || media.size() > 2)
+        return {};
+    const Clip *keyed = nullptr;
+    int keyed_i = -1;
+    for (int i = 0; i < int(media.size()); ++i) {
+        if (!clip_chroma(*media[std::size_t(i)]->clip))
+            continue;
+        if (keyed)
+            return {};
+        keyed = media[std::size_t(i)]->clip;
+        keyed_i = i;
+    }
+    // Only a top-layer key over at most one plain background stays on this path.
+    if (!keyed || keyed_i != int(media.size()) - 1)
+        return {};
+    const Clip *back = media.size() == 2 ? media[0]->clip : nullptr;
+    auto eligible = [&](const Clip &c, bool is_keyed) {
+        if (!c.fit || rotated(c) || c.moves() || c.transition > 0 || c.has_keys("scale") || c.has_keys("opacity"))
+            return false;
+        if (c.xf.opacity < 0.999 || clip_crop(c).any() || clip_blurfill(c) || !c.grade.identity())
+            return false;
+        if (const Track *tr = project_.track_of(c.id); tr && !tr->lut.empty())
+            return false;
+        for (const auto &e : c.effects) {
+            if (!e.enabled)
+                continue;
+            if (is_keyed && e.type == "chroma")
+                continue;
+            if (e.type == "crt") {
+                if (!is_keyed)
+                    return false;
+                if (effect_value(e, "curve") > 0.5 || effect_value(e, "glow") > 0.5)
+                    return false;
+                continue;
+            }
+            if (e.type == "fade" || e.type == "crop")
+                return false;
+            if (!video_filter(e, opt_.scale, cw_, ch_, &c, opt_.preview).empty())
+                return false;
+        }
+        return true;
+    };
+    if (!eligible(*keyed, true) || (back && !eligible(*back, false)))
+        return {};
     try {
+        auto fitted = [&](const Clip &c, AVPixelFormat fmt) -> FramePtr {
+            FrameSource &src = source(c);
+            const AVRational sar = src.sar();
+            if (sar.num > 0 && sar.den > 0 && sar.num != sar.den)
+                return {};
+            const Placement pl = place_picture(project_, c, src.width(), src.height(), sar, opt_.scale, true);
+            if (pl.w != cw_ || pl.h != ch_ || pl.x != 0 || pl.y != 0)
+                return {};
+            return conform(src.frame_at(c.source_time(t)), cw_, ch_, fmt);
+        };
         FramePtr under;
         const AVPixelFormat out_fmt = opt_.out_format == AV_PIX_FMT_RGBA ? AV_PIX_FMT_RGBA : AV_PIX_FMT_YUV420P;
         if (back) {
-            FrameSource &bs = source(*back);
-            under = conform(bs.frame_at(back->source_time(t)), cw_, ch_, out_fmt);
+            under = fitted(*back, out_fmt);
+            if (!under)
+                return {};
         } else {
             under = conform(black_.get(), cw_, ch_, out_fmt);
         }
-        FrameSource &ks = source(*keyed);
-        FramePtr yuv = conform(ks.frame_at(keyed->source_time(t)), cw_, ch_, AV_PIX_FMT_YUV420P);
+        FramePtr yuv = fitted(*keyed, AV_PIX_FMT_YUV420P);
+        if (!yuv)
+            return {};
         FramePtr yuva = make_frame();
         yuva->width = cw_;
         yuva->height = ch_;
@@ -2273,6 +2341,8 @@ FramePtr Compositor::try_fx(const std::vector<Layer> &layers, Micros t) {
         const Effect *ce = keyed->effect("chroma");
         if (!ce || !apply_chroma_yuva(yuva.get(), *ce))
             return {};
+        if (av_frame_make_writable(under.get()) < 0)
+            return {};
         if (out_fmt == AV_PIX_FMT_RGBA) {
             FramePtr over = make_frame();
             over->width = cw_;
@@ -2287,6 +2357,8 @@ FramePtr Compositor::try_fx(const std::vector<Layer> &layers, Micros t) {
             sws_scale(place_sws_, yuva->data, yuva->linesize, 0, ch_, over->data, over->linesize);
             if (under->format != AV_PIX_FMT_RGBA)
                 under = conform(under.get(), cw_, ch_, AV_PIX_FMT_RGBA);
+            if (av_frame_make_writable(under.get()) < 0)
+                return {};
             for (int y = 0; y < ch_; ++y) {
                 std::uint8_t *d = under->data[0] + std::ptrdiff_t(y) * under->linesize[0];
                 const std::uint8_t *s = over->data[0] + std::ptrdiff_t(y) * over->linesize[0];
@@ -2307,7 +2379,7 @@ FramePtr Compositor::try_fx(const std::vector<Layer> &layers, Micros t) {
         } else {
             for (int y = 0; y < ch_; ++y) {
                 std::uint8_t *dy = under->data[0] + std::ptrdiff_t(y) * under->linesize[0];
-                const std::uint8_t *sy = yuv->data[0] + std::ptrdiff_t(y) * yuv->linesize[0];
+                const std::uint8_t *sy = yuva->data[0] + std::ptrdiff_t(y) * yuva->linesize[0];
                 const std::uint8_t *sa = yuva->data[3] + std::ptrdiff_t(y) * yuva->linesize[3];
                 for (int x = 0; x < cw_; ++x) {
                     const int a = sa[x];

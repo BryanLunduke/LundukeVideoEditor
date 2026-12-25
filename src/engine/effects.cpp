@@ -202,28 +202,9 @@ bool apply_chroma_yuva(AVFrame *f, const Effect &e) {
         const int workers = height >= 240 ? int(std::min(hw, 8u)) : 1;
         auto key_rows = [&](int y0, int y1) {
         for (int y = y0; y < y1; ++y) {
-            std::uint8_t *Y = f->data[0] + std::ptrdiff_t(y) * f->linesize[0];
             std::uint8_t *A = f->data[3] + std::ptrdiff_t(y) * f->linesize[3];
-            const std::uint8_t *U = f->data[1] + std::ptrdiff_t(y / 2) * f->linesize[1];
-            const std::uint8_t *V = f->data[2] + std::ptrdiff_t(y / 2) * f->linesize[2];
-            for (int x = 0; x < f->width; ++x) {
-                int a = key_alpha_at(f, x, y);
-                A[x] = std::uint8_t(a);
-                if (spill > 0.01 && a > 0) {
-                    int r, g, b;
-                    const double yy = 1.1643 * (Y[x] / 255.0 - 0.062745);
-                    const double uu = U[x / 2] / 255.0 - 0.5;
-                    const double vv = V[x / 2] / 255.0 - 0.5;
-                    r = std::clamp(int(std::lround((yy + 1.7927 * vv) * 255.0)), 0, 255);
-                    g = std::clamp(int(std::lround((yy - 0.2132 * uu - 0.5329 * vv) * 255.0)), 0, 255);
-                    b = std::clamp(int(std::lround((yy + 2.1124 * uu) * 255.0)), 0, 255);
-                    const int g0 = g;
-                    despill(r, g, b);
-                    if (g != g0)
-                        Y[x] = std::uint8_t(std::clamp(
-                            int(std::lround(16 + (0.2126 * r + 0.7152 * g + 0.0722 * b) * 219.0 / 255.0)), 0, 255));
-                }
-            }
+            for (int x = 0; x < f->width; ++x)
+                A[x] = std::uint8_t(key_alpha_at(f, x, y));
         }
         };
         if (workers <= 1) {
@@ -234,6 +215,59 @@ bool apply_chroma_yuva(AVFrame *f, const Effect &e) {
                 pool.emplace_back(key_rows, height * w / workers, height * (w + 1) / workers);
             for (auto &th : pool)
                 th.join();
+        }
+        if (spill > 0.01) {
+            // Despill in RGB, then write Y plus averaged U/V for each 2×2 block.
+            const int pairs = (height + 1) / 2;
+            const int chroma_workers = height >= 240 ? int(std::min(hw, 8u)) : 1;
+            auto clamp8 = [](int v) { return std::clamp(v, 0, 255); };
+            auto despill_blocks = [&](int p0, int p1) {
+                for (int py = p0; py < p1; ++py) {
+                    const int y0 = py * 2;
+                    for (int x = 0; x < f->width; x += 2) {
+                        int su = 0, sv = 0, n = 0;
+                        bool changed = false;
+                        const int U0 = f->data[1][py * f->linesize[1] + x / 2];
+                        const int V0 = f->data[2][py * f->linesize[2] + x / 2];
+                        for (int dy = 0; dy < 2 && y0 + dy < height; ++dy) {
+                            std::uint8_t *Y = f->data[0] + std::ptrdiff_t(y0 + dy) * f->linesize[0];
+                            const std::uint8_t *A = f->data[3] + std::ptrdiff_t(y0 + dy) * f->linesize[3];
+                            for (int dx = 0; dx < 2 && x + dx < f->width; ++dx) {
+                                const int xx = x + dx;
+                                const int c = int(Y[xx]) - 16;
+                                const int d = U0 - 128;
+                                const int e = V0 - 128;
+                                int r = clamp8((298 * c + 459 * e + 128) >> 8);
+                                int g = clamp8((298 * c - 55 * d - 136 * e + 128) >> 8);
+                                int b = clamp8((298 * c + 541 * d + 128) >> 8);
+                                const int r0 = r, g0 = g, b0 = b;
+                                if (A[xx] > 0)
+                                    despill(r, g, b);
+                                if (r != r0 || g != g0 || b != b0) {
+                                    changed = true;
+                                    Y[xx] = std::uint8_t(clamp8(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16));
+                                }
+                                su += clamp8(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+                                sv += clamp8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+                                ++n;
+                            }
+                        }
+                        if (changed && n > 0) {
+                            f->data[1][py * f->linesize[1] + x / 2] = std::uint8_t((su + n / 2) / n);
+                            f->data[2][py * f->linesize[2] + x / 2] = std::uint8_t((sv + n / 2) / n);
+                        }
+                    }
+                }
+            };
+            if (chroma_workers <= 1) {
+                despill_blocks(0, pairs);
+            } else {
+                std::vector<std::thread> pool;
+                for (int w = 0; w < chroma_workers; ++w)
+                    pool.emplace_back(despill_blocks, pairs * w / chroma_workers, pairs * (w + 1) / chroma_workers);
+                for (auto &th : pool)
+                    th.join();
+            }
         }
         return true;
     }

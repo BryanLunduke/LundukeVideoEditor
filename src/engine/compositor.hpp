@@ -326,6 +326,7 @@ private:
     bool reverse_ = false;
     int layer_pool_jobs_ = 0;
     void capture_mixed_layers(const std::vector<Layer> &layers, Micros t, const FramePtr &composite);
+    bool mixed_gpu_safe(const std::vector<Layer> &layers) const;
     FramePtr place_layer_rgba(const Layer &layer, Micros t);
 
     // Persistent workers for layered decode (no per-frame thread spawn).

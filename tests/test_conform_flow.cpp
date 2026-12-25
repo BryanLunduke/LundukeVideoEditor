@@ -8,6 +8,7 @@
 #include "check.hpp"
 #include "film_util.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -148,13 +149,16 @@ int main() {
         bc.interp.motion = 1;  // blend
         const ConformPlan bp = conform_plan(bc, 0, 24, 30);
         CHECK(!bp.filters.empty() && conform_proxy_wanted(bp));
-        int notified = 0;
-        an.set_notify([&](const AnalyzeNotice &n) { notified += n.path == big; });
+        std::atomic<int> notified{0};
+        an.set_notify([&](const AnalyzeNotice &n) {
+            if (n.path == big)
+                notified.fetch_add(1);
+        });
         CHECK(an.conform_proxy_for(big, bp).empty());  // queued
         CHECK(an.wait_idle(120000));
         const std::string px = an.conform_proxy_for(big, bp);
-        std::printf("conform proxy: %s (notified %d)\n", px.c_str(), notified);
-        CHECK(!px.empty() && g_file_test(px.c_str(), G_FILE_TEST_EXISTS) && notified >= 1);
+        std::printf("conform proxy: %s (notified %d)\n", px.c_str(), notified.load());
+        CHECK(!px.empty() && g_file_test(px.c_str(), G_FILE_TEST_EXISTS) && notified.load() >= 1);
         CHECK(px.find("/proxies/conform-") != std::string::npos);
         CHECK(!g_file_test((px.substr(0, px.size() - 4) + ".part.mp4").c_str(), G_FILE_TEST_EXISTS));
         if (!px.empty()) {
