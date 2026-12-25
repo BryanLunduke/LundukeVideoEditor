@@ -4,9 +4,9 @@ Lunduke Video Editor is a simple, fast, non-linear video editor for LCOS, the Lu
 
 It is in the same family as Lunduke Paint and Lunduke Video: C++17, gtkmm-3 (GTK 3, X11 only, on the XLibre X server), Meson, and a Debian package. It does not use Qt. The engine is FFmpeg's own libraries (libavformat, libavcodec, libavfilter, libswscale, libswresample, libavdevice) with our own timeline, so it adds nothing to the LCOS image: those libraries are already on it.
 
-**Status: v0.1 (in development, not released).** The window is Layout A (Classic): media on the left, preview in the middle, inspector on the right, timeline across the bottom. The plan and the mockups are in [docs/PROPOSAL.md](docs/PROPOSAL.md); the engine spike and its measurements are in [docs/SPIKE.md](docs/SPIKE.md).
+**Status: v1.1.0.** The window is Layout A (Classic): media on the left, preview in the middle, inspector on the right, timeline across the bottom. The plan and the mockups are in [docs/PROPOSAL.md](docs/PROPOSAL.md); the engine spike and its measurements are in [docs/SPIKE.md](docs/SPIKE.md).
 
-## What v0.1 does
+## What it does
 
 - **Projects:** `.lve` files (plain XML, media paths stored absolute and relative to the project), save and save as, recent files, autosave every minute, crash recovery at the next start, and undo/redo for every edit (300 steps).
 - **Media:** import from the dialog, by dragging files onto the window or the timeline, or with the `+` button; a media bin with thumbnails, search, folders, colour labels, favourites, list view and sorting; Titles and Transitions tabs.
