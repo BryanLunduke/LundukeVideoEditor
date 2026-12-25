@@ -109,6 +109,8 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
     canvas_.signal_scroll_event().connect(sigc::mem_fun(*this, &TimelineView::on_scroll));
     canvas_.signal_leave_notify_event().connect(sigc::mem_fun(*this, &TimelineView::on_leave));
     canvas_.signal_size_allocate().connect([this](Gtk::Allocation &) { update_scroll(); });
+    canvas_.signal_style_updated().connect([this] { invalidate_label_layouts(); });
+    canvas_.signal_screen_changed().connect([this](const Glib::RefPtr<Gdk::Screen> &) { invalidate_label_layouts(); });
 
     std::vector<Gtk::TargetEntry> targets = {Gtk::TargetEntry(kMediaTarget, Gtk::TARGET_SAME_APP, 1),
                                              Gtk::TargetEntry("text/uri-list", Gtk::TargetFlags(0), 2)};
@@ -1423,7 +1425,15 @@ void TimelineView::draw_empty(const Cairo::RefPtr<Cairo::Context> &cr, int w, in
                 0.62, 0.67, 0.73, 1, 'c');
 }
 
+void TimelineView::invalidate_label_layouts() {
+    ruler_layouts_.clear();
+    marker_layouts_.clear();
+    layout_scale_ = canvas_.get_scale_factor();
+}
+
 void TimelineView::draw_ruler(const Cairo::RefPtr<Cairo::Context> &cr, int w) {
+    if (layout_scale_ != canvas_.get_scale_factor())
+        invalidate_label_layouts();
     const Project &p = editor_.project;
     const Rgb rb = mix(theme::kTimelineBg, {0, 0, 0}, 0.25);
     cr->set_source_rgb(rb.r, rb.g, rb.b);
@@ -1577,20 +1587,27 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
         cr->paint();
     } else {
         ++clip_body_builds_;
+        const int sx = int(std::floor(x0)) - 1;
+        const int sy = int(std::floor(y)) - 1;
+        const int sw = std::max(2, int(std::ceil(cw)) + 4);
+        const int sh = std::max(2, int(std::ceil(h)) + 6);
+        auto body_surf = Cairo::ImageSurface::create(Cairo::FORMAT_ARGB32, sw, sh);
+        auto dc_ref = Cairo::Context::create(body_surf);
+        dc_ref->translate(-sx, -sy);
 
     // Soft drop shadow.
-    rounded_rect(cr, x0 + 0.5, y + 1.5, cw - 1, h - 1, 5);
-    cr->set_source_rgba(0, 0, 0, 0.35);
-    cr->fill();
-    cr->save();
-    rounded_rect(cr, x0, y, cw, h, 5);
-    cr->clip_preserve();
+    rounded_rect(dc_ref, x0 + 0.5, y + 1.5, cw - 1, h - 1, 5);
+    dc_ref->set_source_rgba(0, 0, 0, 0.35);
+    dc_ref->fill();
+    dc_ref->save();
+    rounded_rect(dc_ref, x0, y, cw, h, 5);
+    dc_ref->clip_preserve();
     auto grad = Cairo::LinearGradient::create(0, y, 0, y + h);
     const Rgb top = mix(base, {1, 1, 1}, 0.10), bot = mix(base, {0, 0, 0}, 0.22);
     grad->add_color_stop_rgb(0, top.r, top.g, top.b);
     grad->add_color_stop_rgb(1, bot.r, bot.g, bot.b);
-    cr->set_source(grad);
-    cr->fill();
+    dc_ref->set_source(grad);
+    dc_ref->fill();
 
     const double hh = text || h < 34 ? 0 : kLabel;  // label strip height
     // On a short overlay row the name sits beside the thumbnail, not on it.
@@ -1605,17 +1622,17 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
             const double tw = info.w * s;
             if (overlay_pic) {
                 // One thumbnail and a size note.
-                cr->set_source_rgba(0, 0, 0, 0.22);
-                cr->rectangle(x0, y + hh, cw, h - hh);
-                cr->fill();
-                cr->save();
-                cr->rectangle(x0 + 6, y + hh + 1.5, tw, th);
-                cr->clip();
-                cr->translate(x0 + 6, y + hh + 1.5);
-                cr->scale(s, s);
-                cr->set_source(pb, 0, 0);
-                cr->paint_with_alpha(thumb_alpha(c.path));
-                cr->restore();
+                dc_ref->set_source_rgba(0, 0, 0, 0.22);
+                dc_ref->rectangle(x0, y + hh, cw, h - hh);
+                dc_ref->fill();
+                dc_ref->save();
+                dc_ref->rectangle(x0 + 6, y + hh + 1.5, tw, th);
+                dc_ref->clip();
+                dc_ref->translate(x0 + 6, y + hh + 1.5);
+                dc_ref->scale(s, s);
+                dc_ref->set_source(pb, 0, 0);
+                dc_ref->paint_with_alpha(thumb_alpha(c.path));
+                dc_ref->restore();
                 if (hh == 0)
                     name_skip = tw + 8;
                 // Review-1 V2: the size note only when there's a row of its
@@ -1626,7 +1643,7 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
                         std::snprintf(note, sizeof note, c.fill ? "Fills the frame" : "Fits the frame");
                     else
                         std::snprintf(note, sizeof note, "%d %% size", int(std::lround(c.xf.scale * 100)));
-                    theme::text(cr, canvas_, x0 + tw + 14, y + hh + (h - hh) / 2, note, 7.5, false, 1, 1, 1, 0.8, 'l',
+                    theme::text(dc_ref, canvas_, x0 + tw + 14, y + hh + (h - hh) / 2, note, 7.5, false, 1, 1, 1, 0.8, 'l',
                                 cw - tw - 20);
                 }
             } else {
@@ -1636,9 +1653,9 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
                 const double alpha = thumb_alpha(c.path);
                 // One clip for the visible strip, then a repeating pattern
                 // per tile instead of save/clip/translate/scale/paint.
-                cr->save();
-                cr->rectangle(first, y + hh + 1.5, std::max(0.0, last - first), th);
-                cr->clip();
+                dc_ref->save();
+                dc_ref->rectangle(first, y + hh + 1.5, std::max(0.0, last - first), th);
+                dc_ref->clip();
                 auto pat = Cairo::SurfacePattern::create(pb);
                 pat->set_filter(Cairo::FILTER_GOOD);
                 for (double k = k0; x0 + 1 + k * (tw + 1) < last; k += 1) {
@@ -1652,14 +1669,14 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
                     m.translate(tx - idx * tw, y + hh + 1.5);
                     m.scale(s, s);
                     pat->set_matrix(m);
-                    cr->set_source(pat);
-                    cr->rectangle(tx, y + hh + 1.5, tw, th);
-                    cr->paint_with_alpha(alpha);
+                    dc_ref->set_source(pat);
+                    dc_ref->rectangle(tx, y + hh + 1.5, tw, th);
+                    dc_ref->paint_with_alpha(alpha);
                 }
-                cr->restore();
-                cr->set_source_rgba(0, 0, 0, 0.10);
-                cr->rectangle(x0, y + hh, cw, h - hh);
-                cr->fill();
+                dc_ref->restore();
+                dc_ref->set_source_rgba(0, 0, 0, 0.10);
+                dc_ref->rectangle(x0, y + hh, cw, h - hh);
+                dc_ref->fill();
             }
         } else if (h > 24 && !offline) {
             // Thumbnails not ready yet: a soft shimmer.
@@ -1668,9 +1685,9 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
             sh->add_color_stop_rgba(0, 1, 1, 1, 0);
             sh->add_color_stop_rgba(0.5, 1, 1, 1, 0.10);
             sh->add_color_stop_rgba(1, 1, 1, 1, 0);
-            cr->set_source(sh);
-            cr->rectangle(x0, y + hh, cw, h - hh);
-            cr->fill();
+            dc_ref->set_source(sh);
+            dc_ref->rectangle(x0, y + hh, cw, h - hh);
+            dc_ref->fill();
             // One pending repaint for all shimmering clips, not one per
             // clip per draw.
             if (!shimmer_pending_) {
@@ -1692,22 +1709,22 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
         const auto &pk = it->second;
         const double wtop = y + hh, wh = h - hh;
         const double mid = wtop + wh / 2 + 0.5;
-        cr->set_source_rgba(0, 0, 0, 0.16);
-        cr->rectangle(x0, wtop, cw, wh);
-        cr->fill();
+        dc_ref->set_source_rgba(0, 0, 0, 0.16);
+        dc_ref->rectangle(x0, wtop, cw, wh);
+        dc_ref->fill();
         if (pk && !pk->empty()) {
-            const double first = std::max(x0, 0.0);
-            const double last = std::min(x1, canvas_w);
+            const double first = x0;
+            const double last = x1;
             const double vol = std::min(1.5, c.volume) * std::pow(10.0, audio_gain_db(c) / 20.0);
             const Rgb tint = mix(base, {1, 1, 1}, 0.72);
-            cr->set_source_rgba(tint.r, tint.g, tint.b, 0.95);
+            dc_ref->set_source_rgba(tint.r, tint.g, tint.b, 0.95);
             const double amp_max = wh / 2 - 3;
             const double start = x0 + 2 + std::floor(std::max(0.0, first - x0 - 2) / 3) * 3;
             // One path for the whole waveform; peaks are walked once with a
             // running max for the current 3 px zoom bucket.
             std::size_t cursor = 0;
             int run = 0;
-            cr->begin_new_path();
+            dc_ref->begin_new_path();
             for (double x = start; x < last - 1; x += 3) {
                 const Micros a = c.in + c.source_span(Micros((x - x0) / pps_ * kSecond));
                 const Micros b = c.in + c.source_span(Micros((x + 3 - x0) / pps_ * kSecond));
@@ -1724,19 +1741,19 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
                     ++cursor;
                 }
                 const double bh = std::max(0.8, std::min(1.0, run / 255.0 * vol) * amp_max);
-                rounded_rect(cr, x, mid - bh, 2, bh * 2, 1);
+                rounded_rect(dc_ref, x, mid - bh, 2, bh * 2, 1);
                 run = 0;
             }
-            cr->fill();
+            dc_ref->fill();
         }
         // Volume line: centre of the clip is 100 %, top is 200 %. With
         // volume points it follows them (and the fades) exactly as it plays.
         auto line_y = [&](double v) { return wtop + wh * (1 - std::clamp(v, 0.0, 2.0) / 2); };
-        cr->set_source_rgba(1, 0.85, 0.35, 0.85);
-        cr->set_line_width(1.2);
+        dc_ref->set_source_rgba(1, 0.85, 0.35, 0.85);
+        dc_ref->set_line_width(1.2);
         if (c.has_keys("volume")) {
             const bool fades = c.effect("afade") != nullptr;
-            const double a = std::max(x0, 0.0), b = std::min(x1, canvas_w);
+            const double a = x0, b = x1;
             bool first = true;
             for (double x = a; x <= b + 1.9; x += 2) {
                 const double xx = std::min(x, b);
@@ -1745,22 +1762,22 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
                 if (fades)
                     v *= audio_fade_gain(c, tt - c.start);
                 if (first)
-                    cr->move_to(xx, line_y(v));
+                    dc_ref->move_to(xx, line_y(v));
                 else
-                    cr->line_to(xx, line_y(v));
+                    dc_ref->line_to(xx, line_y(v));
                 first = false;
             }
-            cr->stroke();
+            dc_ref->stroke();
             for (const Key &k : c.keys.at("volume")) {
                 const Micros kt = c.key_to_timeline(k.t);
                 if (kt < c.start || kt > c.end())
                     continue;
-                cr->arc(x_of(kt), line_y(k.v), 3.5, 0, 2 * M_PI);
-                cr->set_source_rgba(1, 0.85, 0.35, 1);
-                cr->fill_preserve();
-                cr->set_source_rgba(0.1, 0.08, 0.02, 0.9);
-                cr->set_line_width(1);
-                cr->stroke();
+                dc_ref->arc(x_of(kt), line_y(k.v), 3.5, 0, 2 * M_PI);
+                dc_ref->set_source_rgba(1, 0.85, 0.35, 1);
+                dc_ref->fill_preserve();
+                dc_ref->set_source_rgba(0.1, 0.08, 0.02, 0.9);
+                dc_ref->set_line_width(1);
+                dc_ref->stroke();
             }
         } else {
             const double vy = line_y(c.volume);
@@ -1769,11 +1786,11 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
                 fin = effect_value(*f, "in") * pps_;
                 fout = effect_value(*f, "out") * pps_;
             }
-            cr->move_to(x0, fin > 0 ? wtop + wh : vy);
-            cr->line_to(x0 + fin, vy);
-            cr->line_to(x1 - fout, vy);
-            cr->line_to(x1, fout > 0 ? wtop + wh : vy);
-            cr->stroke();
+            dc_ref->move_to(x0, fin > 0 ? wtop + wh : vy);
+            dc_ref->line_to(x0 + fin, vy);
+            dc_ref->line_to(x1 - fout, vy);
+            dc_ref->line_to(x1, fout > 0 ? wtop + wh : vy);
+            dc_ref->stroke();
         }
     }
     // Keyframe diamonds for picture properties, along the bottom edge.
@@ -1790,79 +1807,79 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
             const bool picked = key_clip_ == c.id && std::llabs(key_time_ - kt) <= p.frame_time(1) / 2;
             const bool hot = hover_key_clip_ == c.id && std::fabs(x_of(pointer_time_) - kx) < 8;
             const double s = picked ? 5.5 : 4;
-            cr->move_to(kx, ky - s);
-            cr->line_to(kx + s, ky);
-            cr->line_to(kx, ky + s);
-            cr->line_to(kx - s, ky);
-            cr->close_path();
+            dc_ref->move_to(kx, ky - s);
+            dc_ref->line_to(kx + s, ky);
+            dc_ref->line_to(kx, ky + s);
+            dc_ref->line_to(kx - s, ky);
+            dc_ref->close_path();
             if (picked) {
-                cr->set_source_rgba(0.22, 0.95, 0.45, 1);
-                cr->fill_preserve();
-                cr->set_source_rgba(1, 1, 1, 0.95);
-                cr->set_line_width(1.6);
+                dc_ref->set_source_rgba(0.22, 0.95, 0.45, 1);
+                dc_ref->fill_preserve();
+                dc_ref->set_source_rgba(1, 1, 1, 0.95);
+                dc_ref->set_line_width(1.6);
             } else {
-                cr->set_source_rgba(1, 0.85, 0.35, hot ? 1 : 0.95);
-                cr->fill_preserve();
-                cr->set_source_rgba(0.1, 0.08, 0.02, 0.9);
-                cr->set_line_width(hot ? 1.4 : 1);
+                dc_ref->set_source_rgba(1, 0.85, 0.35, hot ? 1 : 0.95);
+                dc_ref->fill_preserve();
+                dc_ref->set_source_rgba(0.1, 0.08, 0.02, 0.9);
+                dc_ref->set_line_width(hot ? 1.4 : 1);
             }
-            cr->stroke();
+            dc_ref->stroke();
         }
     }
     // Fade shapes for picture fades.
     if (!audio)
         if (const Effect *f = c.effect("fade")) {
             const double fin = effect_value(*f, "in") * pps_, fout = effect_value(*f, "out") * pps_;
-            cr->set_source_rgba(0, 0, 0, 0.35);
+            dc_ref->set_source_rgba(0, 0, 0, 0.35);
             if (fin > 1) {
-                cr->move_to(x0, y + hh);
-                cr->line_to(x0 + fin, y + hh);
-                cr->line_to(x0, y + h);
-                cr->close_path();
-                cr->fill();
+                dc_ref->move_to(x0, y + hh);
+                dc_ref->line_to(x0 + fin, y + hh);
+                dc_ref->line_to(x0, y + h);
+                dc_ref->close_path();
+                dc_ref->fill();
             }
             if (fout > 1) {
-                cr->move_to(x1, y + hh);
-                cr->line_to(x1 - fout, y + hh);
-                cr->line_to(x1, y + h);
-                cr->close_path();
-                cr->fill();
+                dc_ref->move_to(x1, y + hh);
+                dc_ref->line_to(x1 - fout, y + hh);
+                dc_ref->line_to(x1, y + h);
+                dc_ref->close_path();
+                dc_ref->fill();
             }
         }
     // Transition in: a light wedge with its kind.
     if (c.transition > 0 && p.previous_adjacent(c.id)) {
         const double tw = c.transition / double(kSecond) * pps_;
         const Micros lead = p.transition_lead(c);
-        cr->set_source_rgba(1, 1, 1, 0.20);
+        dc_ref->set_source_rgba(1, 1, 1, 0.20);
         if (lead > 0) {
             // Played before the cut (the clip before has no media to spare):
             // the wedge sits on the end of the clip before.
-            cr->save();
-            cr->reset_clip();
+            dc_ref->save();
+            dc_ref->reset_clip();
             const double lx = x_of(c.start - lead);
-            cr->move_to(lx, y + h);
-            cr->line_to(x0, y + hh);
-            cr->line_to(x0, y + h);
-            cr->close_path();
-            cr->fill();
-            cr->restore();
+            dc_ref->move_to(lx, y + h);
+            dc_ref->line_to(x0, y + hh);
+            dc_ref->line_to(x0, y + h);
+            dc_ref->close_path();
+            dc_ref->fill();
+            dc_ref->restore();
         } else {
-            cr->move_to(x0, y + hh);
-            cr->line_to(x0 + tw, y + hh);
-            cr->line_to(x0, y + h);
-            cr->close_path();
-            cr->fill();
+            dc_ref->move_to(x0, y + hh);
+            dc_ref->line_to(x0 + tw, y + hh);
+            dc_ref->line_to(x0, y + h);
+            dc_ref->close_path();
+            dc_ref->fill();
         }
         if (tw > 34 && h > 30) {
             static const char *kShort[] = {"Fade", "Dip", "Dip", "Wipe", "Slide"};
             const int ti = std::clamp(int(c.transition_type), 0, kTransitionTypes - 1);
-            theme::text(cr, canvas_, x0 + 4, y + h - 9, kShort[ti], 7, true, 1, 1, 1, 0.9, 'l', tw - 6);
+            theme::text(dc_ref, canvas_, x0 + 4, y + h - 9, kShort[ti], 7, true, 1, 1, 1, 0.9, 'l', tw - 6);
         }
     }
     if (offline) {
-        cr->set_source_rgba(0.75, 0.15, 0.15, 0.55);
-        cr->rectangle(x0, y, cw + 1, h);
-        cr->fill();
+        dc_ref->set_source_rgba(0.75, 0.15, 0.15, 0.55);
+        dc_ref->rectangle(x0, y, cw + 1, h);
+        dc_ref->fill();
     }
     // Name: label strip on media, the title's own text on text clips.
     std::string name = c.name;
@@ -1873,84 +1890,75 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
         std::snprintf(op, sizeof op, "  \u00b7 %d %%", int(std::lround(c.xf.opacity * 100)));
         name += op;
     }
-    const double lx0 = std::max(x0, 0.0);
+    const double lx0 = x0;
     if (hh > 0) {
-        cr->set_source_rgba(0, 0, 0, 0.34);
-        cr->rectangle(x0, y, cw, hh);
-        cr->fill();
+        dc_ref->set_source_rgba(0, 0, 0, 0.34);
+        dc_ref->rectangle(x0, y, cw, hh);
+        dc_ref->fill();
         double lx = lx0 + 7;
         if (audio && cw > 30) {
-            cr->save();
-            cr->translate(lx - 1, y + 2.5);
-            cr->set_source_rgba(1, 1, 1, 0.85);
-            glyph::draw(cr, audio_index == 1 ? "music" : "speaker", 12);
-            cr->restore();
+            dc_ref->save();
+            dc_ref->translate(lx - 1, y + 2.5);
+            dc_ref->set_source_rgba(1, 1, 1, 0.85);
+            glyph::draw(dc_ref, audio_index == 1 ? "music" : "speaker", 12);
+            dc_ref->restore();
             lx += 15;
         }
         double right = 8;
         if (c.link && cw > 40) {
-            cr->save();
-            cr->translate(x0 + cw - 18, y + 2.5);
-            cr->set_source_rgba(1, 1, 1, 0.85);
-            glyph::draw(cr, "link", 13);
-            cr->restore();
+            dc_ref->save();
+            dc_ref->translate(x0 + cw - 18, y + 2.5);
+            dc_ref->set_source_rgba(1, 1, 1, 0.85);
+            glyph::draw(dc_ref, "link", 13);
+            dc_ref->restore();
             right += 16;
         }
         if (!c.effects.empty() && !audio && cw > 60) {
-            cr->save();
-            cr->translate(x0 + cw - right - 12, y + 3);
-            cr->set_source_rgba(1, 1, 1, 0.85);
-            glyph::draw(cr, "sparkle", 11);
-            cr->restore();
+            dc_ref->save();
+            dc_ref->translate(x0 + cw - right - 12, y + 3);
+            dc_ref->set_source_rgba(1, 1, 1, 0.85);
+            glyph::draw(dc_ref, "sparkle", 11);
+            dc_ref->restore();
             right += 14;
         }
         const double avail = x0 + cw - right - lx;
         if (avail > 8)
-            theme::text(cr, canvas_, lx, y + hh / 2 + 0.5, name, 8, true, 1, 1, 1, 0.98, 'l', avail);
+            theme::text(dc_ref, canvas_, lx, y + hh / 2 + 0.5, name, 8, true, 1, 1, 1, 0.98, 'l', avail);
     } else if (text) {
         // Title clips show their text.
         std::string line = c.text.text.substr(0, c.text.text.find('\n'));
         if (line.empty())
             line = c.name;
         if (cw > 26) {
-            cr->save();
-            cr->translate(lx0 + 6, y + h / 2 - 7);
-            cr->set_source_rgba(0.2, 0.13, 0, 0.9);
-            glyph::draw(cr, "title", 14);
-            cr->restore();
-            theme::text(cr, canvas_, lx0 + 24, y + h / 2 + 0.5, line, 8.5, true, 0.18, 0.11, 0, 1, 'l',
+            dc_ref->save();
+            dc_ref->translate(lx0 + 6, y + h / 2 - 7);
+            dc_ref->set_source_rgba(0.2, 0.13, 0, 0.9);
+            glyph::draw(dc_ref, "title", 14);
+            dc_ref->restore();
+            theme::text(dc_ref, canvas_, lx0 + 24, y + h / 2 + 0.5, line, 8.5, true, 0.18, 0.11, 0, 1, 'l',
                         std::max(4.0, x0 + cw - lx0 - 30));
         }
     } else if (cw > 16) {
         const double nx = std::max(lx0, x0 + name_skip) + 5;
         const double avail = x0 + cw - nx - 3;
         if (avail > 12)
-            theme::text(cr, canvas_, nx, y + h / 2, name, 7.5, true, 1, 1, 1, 0.95, 'l', avail);
+            theme::text(dc_ref, canvas_, nx, y + h / 2, name, 7.5, true, 1, 1, 1, 0.95, 'l', avail);
     }
-    cr->restore();
+    dc_ref->restore();
     // Rim.
-    rounded_rect(cr, x0 + 0.5, y + 0.5, cw - 1, h - 1, 5);
-    cr->set_line_width(1);
-    cr->set_source_rgba(1, 1, 1, 0.16);
-    cr->stroke();
-    {
-        const int sx = int(std::floor(x0)) - 1;
-        const int sy = int(std::floor(y)) - 1;
-        const int sw = std::max(2, int(std::ceil(cw)) + 4);
-        const int sh = std::max(2, int(std::ceil(h)) + 6);
-        auto surf = Cairo::ImageSurface::create(Cairo::FORMAT_ARGB32, sw, sh);
-        auto gc = Cairo::Context::create(surf);
-        cr->get_target()->flush();
-        gc->set_source(cr->get_target(), -sx, -sy);
-        gc->paint();
-        body.surface = surf;
+    rounded_rect(dc_ref, x0 + 0.5, y + 0.5, cw - 1, h - 1, 5);
+    dc_ref->set_line_width(1);
+    dc_ref->set_source_rgba(1, 1, 1, 0.16);
+    dc_ref->stroke();
+        body.surface = body_surf;
         body.pps = pps_;
         body.cw = cw;
         body.h = h;
         body.sig = sig;
         body.alpha_q = alpha_q;
         body.ready = true;
-    }
+        cr->set_source(body.surface, sx, sy);
+        cr->paint();
     }
 
     // Fade handles: knobs on the top corners of the selected or hovered

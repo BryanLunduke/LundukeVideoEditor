@@ -1151,7 +1151,10 @@ bool try_smart_copy(const Project &project, const ExportSettings &s, Micros star
                     throw AvError("smart copy: AAC packet boundary");
                 }
             } else if (mux.encoding_audio()) {
-                encode_mixed_audio(mux, project, start, end, smart_loudness_post(project, s, start, end, r));
+                const std::string post = smart_loudness_post(project, s, start, end, r);
+                encode_mixed_audio(mux, project, start, end, post);
+                if (s.audio && (s.loudnorm || s.loudness_target != 0) && r.loudness_before.valid)
+                    r.loudness_after = measure_project(project, start, end, {}, post);
             }
         }
         mux.finish();
@@ -1166,7 +1169,7 @@ bool try_smart_copy(const Project &project, const ExportSettings &s, Micros star
     r.smart_copy = true;
     r.partial_smart = partial;
     r.audio_copy = audio.copy;
-    if (s.audio && (s.loudnorm || s.loudness_target != 0) && r.loudness_before.valid)
+    if (s.audio && (s.loudnorm || s.loudness_target != 0) && r.loudness_before.valid && !r.loudness_after.valid)
         r.loudness_after = measure_project(project, start, end, {},
                                            loudness_filter(r.loudness_before,
                                                            s.loudness_target != 0 ? s.loudness_target : -14.0,
@@ -1570,7 +1573,10 @@ bool try_segment_smart(const Project &project, const ExportSettings &s, Micros s
                 if (!copy_aac_range(mux, audio, start, end, adts))
                     throw AvError("segment smart: AAC packet boundary");
             } else if (mux.encoding_audio()) {
-                encode_mixed_audio(mux, project, start, end, smart_loudness_post(project, s, start, end, r));
+                const std::string post = smart_loudness_post(project, s, start, end, r);
+                encode_mixed_audio(mux, project, start, end, post);
+                if (s.audio && (s.loudnorm || s.loudness_target != 0) && r.loudness_before.valid)
+                    r.loudness_after = measure_project(project, start, end, {}, post);
             }
         }
         mux.finish();
@@ -1587,7 +1593,7 @@ bool try_segment_smart(const Project &project, const ExportSettings &s, Micros s
     r.smart_copy = true;
     r.partial_smart = true;
     r.audio_copy = audio.copy;
-    if (s.audio && (s.loudnorm || s.loudness_target != 0) && r.loudness_before.valid)
+    if (s.audio && (s.loudnorm || s.loudness_target != 0) && r.loudness_before.valid && !r.loudness_after.valid)
         r.loudness_after = measure_project(project, start, end, {},
                                            loudness_filter(r.loudness_before,
                                                            s.loudness_target != 0 ? s.loudness_target : -14.0,
@@ -1974,6 +1980,10 @@ ExportResult export_project(const Project &project, const ExportSettings &settin
                 const std::int64_t probe = std::min<std::int64_t>(count, 9);
                 auto t0 = std::chrono::steady_clock::now();
                 for (std::int64_t k = 0; k < probe; ++k) {
+                    if (!progress(0.0)) {
+                        r.cancelled = true;
+                        throw AvError("cancelled");
+                    }
                     if (k == 3)
                         t0 = std::chrono::steady_clock::now();
                     FramePtr f = comp->render(time_of(k));

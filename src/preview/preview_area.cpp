@@ -294,6 +294,8 @@ uniform float mixv;
 uniform sampler3D lut_post;
 uniform int lut_post_on;
 uniform float lut_post_size;
+uniform float scanlines;
+uniform vec2 tex_size;
 )") + R"(
 vec3 yuv_to_rgb(float y, float u, float v) {
     y = 1.1643 * (y - 0.062745);
@@ -354,6 +356,11 @@ void main() {
     vec3 rgb = a * aa;
     rgb = b * ab + rgb * (1.0 - ab);
     rgb = apply_lut_n(rgb, lut_post, lut_post_on, lut_post_size);
+    if (scanlines > 0.01) {
+        float k = 0.18 + scanlines * 0.42;
+        if (mod(floor(v_uv.y * tex_size.y), 2.0) > 0.5)
+            rgb *= (1.0 - k);
+    }
     color = vec4(rgb, 1.0);
 }
 )";
@@ -859,6 +866,8 @@ bool PreviewArea::on_render(const Glib::RefPtr<Gdk::GLContext> &) {
         glUniform1i(glGetUniformLocation(prog, "lut_post_on"), lut_post_size_ >= 2 ? 1 : 0);
         glUniform1f(glGetUniformLocation(prog, "lut_post_size"), float(std::max(2, lut_post_size_)));
         glUniform1f(glGetUniformLocation(prog, "mixv"), float(mix_));
+        glUniform1f(glGetUniformLocation(prog, "scanlines"), float(scanlines_));
+        glUniform2f(glGetUniformLocation(prog, "tex_size"), float(tex_w_), float(tex_h_));
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         glBindVertexArray(0);
         if (fresh) {

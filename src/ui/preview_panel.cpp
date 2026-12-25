@@ -593,13 +593,12 @@ void PreviewPanel::on_frame() {
             cspill = effect_value(*e, "spill") / 100.0;
         }
     }
-    // Shader scanlines / single-clip chroma; CPU compositor covers export and
-    // the no-shader fallback (and chroma over a background).
+    // Shader scanlines; the compositor already keys chroma on the CPU / graph
+    // path, so the preview shader must not key a second time.
     area_.set_scanlines(area_.shaders_ok() ? scan : 0);
-    // Compositor already keys chroma (CPU fast path). Shader chroma stays
-    // available for a single unkeyed layer; leave it off on composited frames
-    // so the key is not applied twice.
-    area_.set_chroma(false && area_.shaders_ok() && chroma && media_n == 1, cr, cg, cb, csim, cblend, cspill);
+    area_.set_chroma(false, cr, cg, cb, csim, cblend, cspill);
+    (void)chroma;
+    (void)media_n;
     if (!area_.shaders_ok() && scan > 0.01 && f.frame)
         apply_crt_scanlines(f.frame.get(), scan);
     area_.set_lut(area_.shaders_ok() && !f.mixed_grade ? f.lut : nullptr);

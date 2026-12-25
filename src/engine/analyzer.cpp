@@ -362,12 +362,15 @@ void Analyzer::run_cache() {
                 sort_queues();
             }
             --cache_busy_;
+        }
+        if (what)
+            notify(m.path, what);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
             if (queue_.empty() && conform_queue_.empty() && busy_ == 0 && peaks_queue_.empty() && peaks_busy_ == 0 &&
                 cache_queue_.empty() && cache_busy_ == 0)
                 idle_cv_.notify_all();
         }
-        if (what)
-            notify(m.path, what);
         if (!cached)
             cv_.notify_all();
     }
@@ -580,10 +583,13 @@ void Analyzer::run() {
                 --busy_;
                 if (busy_ == 0)
                     current_.clear();
+            }
+            notify(job.path, AnalyzeConform);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
                 if (queue_.empty() && conform_queue_.empty() && busy_ == 0 && cache_queue_.empty() && cache_busy_ == 0)
                     idle_cv_.notify_all();  // wait_idle() also checks the peaks lane
             }
-            notify(job.path, AnalyzeConform);
             continue;
         }
         try {
@@ -597,8 +603,6 @@ void Analyzer::run() {
             --busy_;
             if (busy_ == 0)
                 current_.clear();
-            if (queue_.empty() && conform_queue_.empty() && busy_ == 0 && cache_queue_.empty() && cache_busy_ == 0)
-                idle_cv_.notify_all();  // wait_idle() also checks the peaks lane
         }
         unsigned what = AnalyzeNone;
         {
@@ -614,6 +618,11 @@ void Analyzer::run() {
         if (!what)
             what = AnalyzeThumbnails;
         notify(item.path, what);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (queue_.empty() && conform_queue_.empty() && busy_ == 0 && cache_queue_.empty() && cache_busy_ == 0)
+                idle_cv_.notify_all();  // wait_idle() also checks the peaks lane
+        }
     }
 }
 
@@ -643,12 +652,15 @@ void Analyzer::run_peaks() {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             --peaks_busy_;
+        }
+        if (made)
+            notify(m.path, AnalyzePeaks);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
             if (queue_.empty() && conform_queue_.empty() && busy_ == 0 && peaks_queue_.empty() && peaks_busy_ == 0 &&
                 cache_queue_.empty() && cache_busy_ == 0)
                 idle_cv_.notify_all();
         }
-        if (made)
-            notify(m.path, AnalyzePeaks);
     }
 }
 

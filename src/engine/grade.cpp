@@ -750,6 +750,30 @@ void parallel_rows(int height, const std::function<void(int, int)> &fn) {
         th.join();
 }
 
+// Split 4:2:0 work by chroma-row pairs so every even luma pair belongs to
+// exactly one worker, with no gaps and no overlapping chroma writes.
+void parallel_chroma_rows(int height, const std::function<void(int, int)> &fn) {
+    const int pairs = std::max(1, (height + 1) / 2);
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const int workers = height >= 240 ? int(std::clamp(hw, 1u, 8u)) : 1;
+    if (workers <= 1) {
+        fn(0, height);
+        return;
+    }
+    std::vector<std::thread> pool;
+    pool.reserve(std::size_t(workers));
+    for (int w = 0; w < workers; ++w) {
+        const int p0 = pairs * w / workers;
+        const int p1 = pairs * (w + 1) / workers;
+        const int y0 = p0 * 2;
+        const int y1 = std::min(height, p1 * 2);
+        if (y0 < y1)
+            pool.emplace_back([=, &fn] { fn(y0, y1); });
+    }
+    for (auto &th : pool)
+        th.join();
+}
+
 struct LutSws {
     SwsContext *to_rgb = nullptr;
     SwsContext *to_src = nullptr;
@@ -873,13 +897,36 @@ void grade_rgb8_pixel(std::uint8_t *px, const Lut3D &lut) {
 // (YUV→RGB→LUT→YUV at each node). The hot loop only tetra-interpolates
 // (Y, U, V) to (Y', U', V'), with one chroma sample per 2×2 luma block.
 struct YuvGradeLut {
-    const Lut3D *src = nullptr;
-    int size = 0;
+    std::uint64_t key = 0;
     bool full = false;
-    float stamp0 = 0, stamp1 = 0;
     int n = 33;
     std::vector<std::uint8_t> tab;  // n^3 * 3, Y fastest, then U, then V
 };
+
+std::uint64_t lut_content_key(const Lut3D &lut, bool full) {
+    std::uint64_t h = 1469598103934665603ull;
+    auto mix = [&](std::uint64_t v) {
+        h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    };
+    mix(std::uint64_t(lut.size));
+    mix(std::uint64_t(lut.size1));
+    mix(full ? 1 : 0);
+    for (int c = 0; c < 3; ++c) {
+        mix(std::uint64_t(std::llround(double(lut.dmin[c]) * 1000000.0)));
+        mix(std::uint64_t(std::llround(double(lut.dmax[c]) * 1000000.0)));
+    }
+    for (float v : lut.rgb) {
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof bits);
+        mix(bits);
+    }
+    for (float v : lut.table1) {
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof bits);
+        mix(bits);
+    }
+    return h;
+}
 
 thread_local YuvGradeLut g_yuv_lut;
 
@@ -889,11 +936,8 @@ const std::uint8_t *yuv_lut_at(const YuvGradeLut &L, int y, int u, int v) {
 
 void bake_yuv_grade_lut(const Lut3D &lut, bool full, YuvGradeLut &out) {
     const int n = 33;
-    out.src = &lut;
-    out.size = lut.size;
+    out.key = lut_content_key(lut, full);
     out.full = full;
-    out.stamp0 = lut.rgb.empty() ? 0.f : lut.rgb.front();
-    out.stamp1 = lut.rgb.empty() ? 0.f : lut.rgb.back();
     out.n = n;
     out.tab.assign(std::size_t(n) * n * n * 3, 0);
     for (int vi = 0; vi < n; ++vi) {
@@ -918,10 +962,8 @@ void bake_yuv_grade_lut(const Lut3D &lut, bool full, YuvGradeLut &out) {
 }
 
 const YuvGradeLut &cached_yuv_grade_lut(const Lut3D &lut, bool full) {
-    const float s0 = lut.rgb.empty() ? 0.f : lut.rgb.front();
-    const float s1 = lut.rgb.empty() ? 0.f : lut.rgb.back();
-    if (g_yuv_lut.src != &lut || g_yuv_lut.size != lut.size || g_yuv_lut.full != full || g_yuv_lut.stamp0 != s0 ||
-        g_yuv_lut.stamp1 != s1 || g_yuv_lut.tab.empty())
+    const std::uint64_t key = lut_content_key(lut, full);
+    if (g_yuv_lut.key != key || g_yuv_lut.full != full || g_yuv_lut.tab.empty())
         bake_yuv_grade_lut(lut, full, g_yuv_lut);
     return g_yuv_lut;
 }
@@ -1017,11 +1059,7 @@ bool apply_lut_yuv420_direct(AVFrame *f, const Lut3D &lut) {
     const bool nv12 = f->format == AV_PIX_FMT_NV12;
     const bool full = f->format == AV_PIX_FMT_YUVJ420P || f->color_range == AVCOL_RANGE_JPEG;
     const int w = f->width, h = f->height;
-    parallel_rows(h, [&](int y0, int y1) {
-        y0 &= ~1;
-        if (y1 < h)
-            y1 = (y1 + 1) & ~1;
-        y1 = std::min(y1, h);
+    parallel_chroma_rows(h, [&](int y0, int y1) {
         for (int y = y0; y < y1; y += 2) {
             std::uint8_t *y0p = f->data[0] + std::ptrdiff_t(y) * f->linesize[0];
             std::uint8_t *y1p = y + 1 < h ? f->data[0] + std::ptrdiff_t(y + 1) * f->linesize[0] : y0p;
@@ -1072,14 +1110,7 @@ bool apply_lut_yuv420(AVFrame *f, const Lut3D &lut) {
     const bool full = f->format == AV_PIX_FMT_YUVJ420P || f->color_range == AVCOL_RANGE_JPEG;
     const YuvGradeLut &grid = cached_yuv_grade_lut(lut, full);
     // Row bands stay on even lines so neighbouring workers never share a 2×2 chroma block.
-    parallel_rows(f->height, [&](int y0, int y1) {
-        if (y0 > 0)
-            y0 = (y0 + 1) & ~1;
-        if (y1 < f->height)
-            y1 &= ~1;
-        if (y0 < y1)
-            apply_yuv_grade_rows(f, grid, nv12, y0, y1);
-    });
+    parallel_chroma_rows(f->height, [&](int y0, int y1) { apply_yuv_grade_rows(f, grid, nv12, y0, y1); });
     return true;
 }
 
@@ -1087,11 +1118,7 @@ bool apply_lut_yuv420p10(AVFrame *f, const Lut3D &lut) {
     const bool full = f->color_range == AVCOL_RANGE_JPEG;
     const int w = f->width, h = f->height;
     const int maxv = 1023;
-    parallel_rows(h, [&](int y0, int y1) {
-        y0 &= ~1;
-        if (y1 < h)
-            y1 = (y1 + 1) & ~1;
-        y1 = std::min(y1, h);
+    parallel_chroma_rows(h, [&](int y0, int y1) {
         for (int y = y0; y < y1; y += 2) {
             auto *y0p = reinterpret_cast<std::uint16_t *>(f->data[0] + std::ptrdiff_t(y) * f->linesize[0]);
             auto *y1p = y + 1 < h ? reinterpret_cast<std::uint16_t *>(f->data[0] + std::ptrdiff_t(y + 1) * f->linesize[0])
