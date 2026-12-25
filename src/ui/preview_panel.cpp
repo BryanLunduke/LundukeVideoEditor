@@ -92,9 +92,9 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
         return true;
     });
     start_screen_.pack_start(*start_mark_, Gtk::PACK_SHRINK);
-    auto *st = Gtk::manage(new Gtk::Label("Start a new video"));
-    st->get_style_context()->add_class("big-title");
-    start_screen_.pack_start(*st, Gtk::PACK_SHRINK);
+    start_title_ = Gtk::manage(new Gtk::Label("Start a new video"));
+    start_title_->get_style_context()->add_class("big-title");
+    start_screen_.pack_start(*start_title_, Gtk::PACK_SHRINK);
     start_help_ = Gtk::manage(new Gtk::Label("Import clips, music and pictures, then drag them onto the timeline."));
     start_help_->get_style_context()->add_class("dim");
     start_help_->set_line_wrap(true);
@@ -328,7 +328,10 @@ void PreviewPanel::apply_start_density() {
         start_open_->set_visible(!short_preview_);
     if (start_sample_)
         start_sample_->set_visible(!short_preview_ && !compact_preview_);
+    recent_box_.set_visible(!short_preview_);
     start_screen_.set_spacing(short_preview_ ? 4 : 10);
+    if (start_title_)
+        start_title_->set_margin_top(short_preview_ ? 0 : 0);
 }
 
 void PreviewPanel::set_short(bool on) {

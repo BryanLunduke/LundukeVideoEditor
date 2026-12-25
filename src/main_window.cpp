@@ -4201,11 +4201,16 @@ void MainWindow::set_focus_mode(bool on) {
 
 void MainWindow::clamp_panes() {
     const int w = std::max(1, get_allocated_width());
-    const int bin = std::clamp(top_left_.get_position(), 80, std::max(80, w - 220));
+    // Use the window width, not a stale paned allocation: after a shrink from
+    // 1440 to 800 the old preview divider would otherwise crush the inspector.
+    const int inspector_min = w < 1000 ? 220 : 180;
+    const int preview_min = 120;
+    const int bin_max = std::max(80, w - preview_min - inspector_min);
+    const int bin = std::clamp(top_left_.get_position(), 80, bin_max);
     if (bin != top_left_.get_position())
         top_left_.set_position(bin);
-    const int right_w = std::max(1, top_right_.get_allocated_width());
-    const int preview = std::clamp(top_right_.get_position(), 120, std::max(120, right_w - 140));
+    const int right_w = std::max(1, w - bin);
+    const int preview = std::clamp(top_right_.get_position(), preview_min, std::max(preview_min, right_w - inspector_min));
     if (preview != top_right_.get_position())
         top_right_.set_position(preview);
     const int vh = std::max(1, vertical_.get_allocated_height());
@@ -4216,11 +4221,13 @@ void MainWindow::clamp_panes() {
 
 void MainWindow::restore_layout() {
     const int w = get_allocated_width(), h = get_allocated_height();
-    const int bin = std::clamp(app_settings::get_int("bin-width", 250), 80, std::max(80, w - 220));
+    const int inspector_min = w < 1000 ? 220 : 180;
+    const int bin = std::clamp(app_settings::get_int("bin-width", w < 900 ? 168 : 250), 80,
+                               std::max(80, w - 120 - inspector_min));
     top_left_.set_position(bin);
-    const int preview_fallback = std::max(120, w - bin - 280);
+    const int preview_fallback = std::max(120, w - bin - inspector_min);
     top_right_.set_position(std::clamp(app_settings::get_int("preview-width", preview_fallback), 120,
-                                       std::max(120, w - bin - 140)));
+                                       std::max(120, w - bin - inspector_min)));
     const int saved_top = app_settings::get_int("top-height", -1);
     use_default_split_ = saved_top < 0;
     place_vertical_split(std::clamp(saved_top >= 0 ? saved_top : (h < 700 ? default_top_height(std::max(h, 1)) : int(h * 0.52)),

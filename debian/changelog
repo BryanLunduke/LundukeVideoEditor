@@ -1,3 +1,12 @@
+lunduke-video-editor (1.1.0-2) unstable; urgency=medium
+
+  * Keep titles and captions on mixed-grade preview, stop timeline
+    clip-body caches from exceeding Cairo's surface limit, refresh
+    replaced .cube LUTs, and keep wait_idle from returning during notify.
+  * Give the 800×600 layout a usable inspector and an unclipped start title.
+
+ -- LCOS <lcos@lunduke.com>  Fri, 25 Dec 2026 16:30:00 +0000
+
 lunduke-video-editor (1.1.0-1) unstable; urgency=medium
 
   * Version 1.1.0, matching LCOS.
