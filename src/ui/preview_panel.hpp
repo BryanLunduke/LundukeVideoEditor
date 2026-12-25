@@ -139,6 +139,7 @@ private:
     // Start screen and busy note, over the picture.
     Gtk::Box start_screen_{Gtk::ORIENTATION_VERTICAL, 10};
     Gtk::DrawingArea *start_mark_ = nullptr;
+    Gtk::Label *start_title_ = nullptr;
     Gtk::Label *start_help_ = nullptr;
     Gtk::Box *start_buttons_ = nullptr;
     Gtk::Button *start_open_ = nullptr;

@@ -361,12 +361,12 @@ void Analyzer::run_cache() {
                 queue_.push_back(m);
                 sort_queues();
             }
-            --cache_busy_;
         }
         if (what)
             notify(m.path, what);
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            --cache_busy_;
             if (queue_.empty() && conform_queue_.empty() && busy_ == 0 && peaks_queue_.empty() && peaks_busy_ == 0 &&
                 cache_queue_.empty() && cache_busy_ == 0)
                 idle_cv_.notify_all();
@@ -463,9 +463,9 @@ AnalyzerStatus Analyzer::status() const {
     std::lock_guard<std::mutex> lock(mutex_);
     AnalyzerStatus s;
     s.queued = int(queue_.size()) + busy_;
+    s.current = current_;
     if (s.current.empty() && peaks_busy_)
         s.current = "waveforms";
-    s.current = current_;
     s.progress = progress_;
     const StabilizeStatus st = stabilize_status();
     s.stabilize = st.running;
@@ -578,15 +578,12 @@ void Analyzer::run() {
                                       &err, [this](double v) { progress_ = v; }) &&
                 err != "cancelled")
                 std::fprintf(stderr, "lunduke-video-editor: conform proxy for %s: %s\n", job.path.c_str(), err.c_str());
+            notify(job.path, AnalyzeConform);
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 --busy_;
                 if (busy_ == 0)
                     current_.clear();
-            }
-            notify(job.path, AnalyzeConform);
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
                 if (queue_.empty() && conform_queue_.empty() && busy_ == 0 && cache_queue_.empty() && cache_busy_ == 0)
                     idle_cv_.notify_all();  // wait_idle() also checks the peaks lane
             }
@@ -596,13 +593,6 @@ void Analyzer::run() {
             work(item);
         } catch (const std::exception &e) {
             std::fprintf(stderr, "lunduke-video-editor: analysing %s: %s\n", item.path.c_str(), e.what());
-        }
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            working_.erase(item.path);
-            --busy_;
-            if (busy_ == 0)
-                current_.clear();
         }
         unsigned what = AnalyzeNone;
         {
@@ -620,6 +610,10 @@ void Analyzer::run() {
         notify(item.path, what);
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            working_.erase(item.path);
+            --busy_;
+            if (busy_ == 0)
+                current_.clear();
             if (queue_.empty() && conform_queue_.empty() && busy_ == 0 && cache_queue_.empty() && cache_busy_ == 0)
                 idle_cv_.notify_all();  // wait_idle() also checks the peaks lane
         }
@@ -649,14 +643,11 @@ void Analyzer::run_peaks() {
         } catch (const std::exception &e) {
             std::fprintf(stderr, "lunduke-video-editor: waveform of %s: %s\n", m.path.c_str(), e.what());
         }
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            --peaks_busy_;
-        }
         if (made)
             notify(m.path, AnalyzePeaks);
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            --peaks_busy_;
             if (queue_.empty() && conform_queue_.empty() && busy_ == 0 && peaks_queue_.empty() && peaks_busy_ == 0 &&
                 cache_queue_.empty() && cache_busy_ == 0)
                 idle_cv_.notify_all();

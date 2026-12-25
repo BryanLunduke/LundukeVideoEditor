@@ -603,7 +603,11 @@ std::shared_ptr<const Lut3D> cube_lut_ram(const std::string &path, std::string *
         return nullptr;
     if (src->size == kGradeLutSize && src->size1 == 0 && src->dmin[0] == 0 && src->dmax[0] == 1)
         return src;
-    const std::string key = "cube|" + path + "|" + std::to_string(src->size) + "|" + std::to_string(src->size1);
+    struct stat st {};
+    ::stat(path.c_str(), &st);
+    const std::string key = "cube|" + path + "|" + std::to_string((long long)st.st_mtime) + "|" +
+                            std::to_string((long long)st.st_size) + "|" + std::to_string(src->size) + "|" +
+                            std::to_string(src->size1);
     {
         std::lock_guard<std::mutex> lock(g_ram_mutex);
         auto it = g_ram_luts.find(key);

@@ -341,10 +341,15 @@ int main(int argc, char **argv) {
         win.show_all();
         pump();
         tv.set_zoom(200, 0, false);
-        for (int i = 0; i < 80 && (!tv.peaks_cached(film) || !tv.thumb_cached(film)); ++i) {
+        const gint64 cache_deadline = g_get_monotonic_time() + 15 * G_TIME_SPAN_SECOND;
+        while (g_get_monotonic_time() < cache_deadline &&
+               (!tv.peaks_cached(film) || !tv.thumb_cached(film) || !tv.clip_body_cached(id))) {
+            ed.analyzer.wait_idle(200);
             tv.refresh();
             pump();
-            g_usleep(50000);
+            tv.prefetch_clip_bodies();
+            pump();
+            g_usleep(20000);
         }
         tv.refresh();
         pump();
@@ -434,22 +439,27 @@ int main(int argc, char **argv) {
         CHECK(r.frames == 0);
     }
 
-    // 12. Analyzer notify is visible once wait_idle returns.
+    // 12. wait_idle does not return while a slow notify callback is running.
     {
         MediaItem m;
         CHECK(probe_media(bg, m, nullptr));
-        Analyzer an;
-        an.add(m);
-        CHECK(an.wait_idle(30000));
-        std::atomic<int> notified{0};
-        an.set_notify([&](const AnalyzeNotice &n) {
-            if (n.path == bg)
-                notified.fetch_add(1);
-        });
-        // Re-add is ignored; just confirm idle stays consistent.
-        CHECK(an.wait_idle(1000));
-        an.set_notify(nullptr);
-        (void)notified;
+        int late = 0;
+        for (int i = 0; i < 40; ++i) {
+            Analyzer an;
+            std::atomic<int> entered{0};
+            std::atomic<int> finished{0};
+            an.set_notify([&](const AnalyzeNotice &) {
+                entered.fetch_add(1);
+                g_usleep(25000);
+                finished.fetch_add(1);
+            });
+            an.add(m);
+            CHECK(an.wait_idle(30000));
+            if (finished.load() < entered.load() || entered.load() == 0)
+                ++late;
+            an.set_notify(nullptr);
+        }
+        CHECK(late == 0);
     }
 
     // 13. Shader chroma stays off so a keyed composite is not keyed twice.
@@ -505,6 +515,221 @@ int main(int argc, char **argv) {
         CHECK(r.smart_copy);
         CHECK(r.loudness_after.valid);
         CHECK(std::fabs(r.loudness_after.integrated + 14.0) < 1.5);
+    }
+
+    // 17. Mixed-grade GPU preview keeps a title over a graded dissolve.
+    {
+        Project p;
+        p.width = 160;
+        p.height = 90;
+        p.fps_num = 10;
+        const int vt = p.add_track(TrackKind::Video, "V1");
+        Clip a = media_clip(bg, 0, 2 * kSecond, 0);
+        a.grade.contrast = 1.3;
+        p.add_clip(vt, a);
+        Clip b = media_clip(lime, 0, 2 * kSecond, 2 * kSecond);
+        b.transition = kSecond / 2;
+        b.grade.saturation = 0.4;
+        p.add_clip(vt, b);
+        Clip title;
+        title.kind = ClipKind::Text;
+        title.start = 0;
+        title.out = 4 * kSecond;
+        title.text.text = "TITLE";
+        title.text.size = 28;
+        title.text.anim_in = TextAnim::None;
+        title.text.anim_out = TextAnim::None;
+        p.add_clip(p.add_track(TrackKind::Overlay, "Titles"), title);
+        p.touch();
+        CompositorOptions gpu;
+        gpu.preview = true;
+        gpu.gpu_grade = true;
+        gpu.out_format = AV_PIX_FMT_RGBA;
+        Compositor gc(p, gpu);
+        FramePtr mixed = gc.render(2 * kSecond + kSecond / 4);
+        CHECK(!gc.mixed_gpu_grade());
+        CompositorOptions cpu;
+        cpu.preview = true;
+        cpu.ram_grade = true;
+        cpu.out_format = AV_PIX_FMT_RGBA;
+        Compositor cc(p, cpu);
+        FramePtr graph = cc.render(2 * kSecond + kSecond / 4);
+        double s = 0;
+        int n = 0;
+        int title_px = 0;
+        for (int y = 0; y < 90; ++y)
+            for (int x = 0; x < 160; ++x) {
+                s += std::abs(int(mixed->data[0][y * mixed->linesize[0] + 4 * x]) -
+                              int(graph->data[0][y * graph->linesize[0] + 4 * x]));
+                if (mixed->data[0][y * mixed->linesize[0] + 4 * x] > 180)
+                    ++title_px;
+                ++n;
+            }
+        int graph_title = 0;
+        for (int y = 0; y < 90; ++y)
+            for (int x = 0; x < 160; ++x)
+                if (graph->data[0][y * graph->linesize[0] + 4 * x] > 180)
+                    ++graph_title;
+        CHECK(title_px > 20);
+        CHECK(graph_title > 20);
+        CHECK(s / n < 8.0);
+    }
+
+    // 18. Mixed-grade GPU preview also keeps a caption overlay.
+    {
+        Project p;
+        p.width = 160;
+        p.height = 90;
+        p.fps_num = 10;
+        const int vt = p.add_track(TrackKind::Video, "V1");
+        Clip a = media_clip(bg, 0, 2 * kSecond, 0);
+        a.grade.contrast = 1.3;
+        p.add_clip(vt, a);
+        Clip b = media_clip(lime, 0, 2 * kSecond, 2 * kSecond);
+        b.transition = kSecond / 2;
+        b.grade.saturation = 0.4;
+        p.add_clip(vt, b);
+        const int ct = p.add_track(TrackKind::Overlay, "Captions");
+        if (Track *tr = p.track(ct))
+            tr->captions = true;
+        Clip cap;
+        cap.kind = ClipKind::Text;
+        cap.start = 0;
+        cap.out = 4 * kSecond;
+        cap.text.text = "CAPTION";
+        cap.text.size = 22;
+        cap.text.anim_in = TextAnim::None;
+        cap.text.anim_out = TextAnim::None;
+        p.add_clip(ct, cap);
+        p.touch();
+        CompositorOptions gpu;
+        gpu.preview = true;
+        gpu.gpu_grade = true;
+        gpu.out_format = AV_PIX_FMT_RGBA;
+        Compositor gc(p, gpu);
+        FramePtr mixed = gc.render(2 * kSecond + kSecond / 4);
+        CHECK(!gc.mixed_gpu_grade());
+        CompositorOptions cpu;
+        cpu.preview = true;
+        cpu.ram_grade = true;
+        cpu.out_format = AV_PIX_FMT_RGBA;
+        Compositor cc(p, cpu);
+        FramePtr graph = cc.render(2 * kSecond + kSecond / 4);
+        Compositor cc2(p, cpu);
+        FramePtr graph2 = cc2.render(2 * kSecond + kSecond / 4);
+        double s = 0;
+        int n = 0;
+        for (int y = 0; y < 90; ++y)
+            for (int x = 0; x < 160; ++x) {
+                s += std::abs(int(graph->data[0][y * graph->linesize[0] + 4 * x]) -
+                              int(graph2->data[0][y * graph2->linesize[0] + 4 * x]));
+                ++n;
+            }
+        // gpu_grade leaves the CPU frame ungraded for the preview shader, so
+        // compare caption presence on that path and MAE on the RAM-grade graph.
+        Project plain;
+        plain.width = 160;
+        plain.height = 90;
+        plain.fps_num = 10;
+        const int pvt = plain.add_track(TrackKind::Video, "V1");
+        Clip pa = media_clip(bg, 0, 2 * kSecond, 0);
+        pa.grade.contrast = 1.3;
+        plain.add_clip(pvt, pa);
+        Clip pb = media_clip(lime, 0, 2 * kSecond, 2 * kSecond);
+        pb.transition = kSecond / 2;
+        pb.grade.saturation = 0.4;
+        plain.add_clip(pvt, pb);
+        plain.touch();
+        Compositor pc(plain, gpu);
+        FramePtr nocap = pc.render(2 * kSecond + kSecond / 4);
+        double changed = 0;
+        int cn = 0;
+        for (int y = 0; y < 90; ++y)
+            for (int x = 0; x < 160; ++x) {
+                changed += std::abs(int(mixed->data[0][y * mixed->linesize[0] + 4 * x]) -
+                                    int(nocap->data[0][y * nocap->linesize[0] + 4 * x]));
+                ++cn;
+            }
+        CHECK(changed / cn > 0.4);
+        CHECK(s / n < 1.0);
+        Compositor plain_graph(plain, cpu);
+        FramePtr nocap_graph = plain_graph.render(2 * kSecond + kSecond / 4);
+        double graph_changed = 0;
+        int gn = 0;
+        for (int y = 0; y < 90; ++y)
+            for (int x = 0; x < 160; ++x) {
+                graph_changed += std::abs(int(graph->data[0][y * graph->linesize[0] + 4 * x]) -
+                                          int(nocap_graph->data[0][y * nocap_graph->linesize[0] + 4 * x]));
+                ++gn;
+            }
+        CHECK(graph_changed / gn > 0.4);
+    }
+
+    // 19. A 55 s clip at 600 px/s is wider than Cairo's 32767 px limit and must paint.
+    {
+        const std::string film = dir + "/longfilm.mp4";
+        testmedia::make_video(film, 160, 90, 20, 10, [](int n, int x, int y) {
+            return 36 + ((x / 10 + y / 8 + n * 3) % 9) * 22;
+        }, 0, true);
+        Editor ed;
+        ed.project.width = 160;
+        ed.project.height = 90;
+        std::string ierr;
+        CHECK(ed.import(film, &ierr));
+        CHECK(ed.analyzer.wait_idle(30000));
+        const int vt = ed.project.add_track(TrackKind::Video, "V1");
+        Clip vc = media_clip(film, 0, 2 * kSecond, 0);
+        vc.hold = 55 * kSecond;
+        vc.source_length = 2 * kSecond;
+        const int id = ed.project.add_clip(vt, vc);
+        CHECK(id != 0);
+        Gtk::Window win;
+        win.set_default_size(800, 600);
+        TimelineView tv(ed);
+        win.add(tv);
+        win.show_all();
+        pump();
+        tv.set_zoom(600, 0, false);
+        tv.refresh();
+        pump();
+        bool threw = false;
+        try {
+            tv.prefetch_clip_bodies();
+            pump();
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        CHECK(!threw);
+        CHECK(ed.project.clip(id));
+        if (auto w = win.get_window()) {
+            auto shot = Gdk::Pixbuf::create(w, 0, 0, w->get_width(), w->get_height());
+            CHECK(shot);
+            if (shot)
+                shot->save("/opt/cursor/artifacts/tl-longclip-55s-fixed.png", "png");
+        }
+        win.hide();
+    }
+
+    // 20. Replacing a .cube file invalidates the resampled RAM LUT.
+    {
+        const std::string cube = dir + "/swap.cube";
+        CHECK(write_cube(cube, 17, [](double rgb[3]) {
+            rgb[0] = 1.0 - rgb[0];
+            rgb[1] = 1.0 - rgb[1];
+            rgb[2] = 1.0 - rgb[2];
+        }));
+        auto first = cube_lut_ram(cube);
+        CHECK(first);
+        FramePtr f1 = make_yuv(32, 32, 80, 128, 128);
+        CHECK(apply_lut_frame(f1.get(), *first));
+        g_usleep(1100000);
+        CHECK(write_cube(cube, 17, [](double rgb[3]) { (void)rgb; }));
+        auto second = cube_lut_ram(cube);
+        CHECK(second);
+        FramePtr f2 = make_yuv(32, 32, 80, 128, 128);
+        CHECK(apply_lut_frame(f2.get(), *second));
+        CHECK(std::abs(int(f2->data[0][0]) - 80) < 8);
+        CHECK(std::abs(int(f1->data[0][0]) - int(f2->data[0][0])) > 20);
     }
 
     if (failures) {

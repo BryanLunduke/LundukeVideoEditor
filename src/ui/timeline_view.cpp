@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <exception>
 #include <set>
 
 using namespace lve;
@@ -1591,9 +1592,31 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
         const int sy = int(std::floor(y)) - 1;
         const int sw = std::max(2, int(std::ceil(cw)) + 4);
         const int sh = std::max(2, int(std::ceil(h)) + 6);
-        auto body_surf = Cairo::ImageSurface::create(Cairo::FORMAT_ARGB32, sw, sh);
-        auto dc_ref = Cairo::Context::create(body_surf);
-        dc_ref->translate(-sx, -sy);
+        // Cairo image surfaces cannot exceed 32767 px. Very long clips at
+        // max zoom paint straight onto the canvas instead of a giant cache.
+        constexpr int kMaxClipBody = 16384;
+        Cairo::RefPtr<Cairo::ImageSurface> body_surf;
+        Cairo::RefPtr<Cairo::Context> dc_ref;
+        bool caching = false;
+        if (sw <= kMaxClipBody && sh <= kMaxClipBody) {
+            try {
+                body_surf = Cairo::ImageSurface::create(Cairo::FORMAT_ARGB32, sw, sh);
+                if (body_surf && cairo_surface_status(body_surf->cobj()) == CAIRO_STATUS_SUCCESS) {
+                    dc_ref = Cairo::Context::create(body_surf);
+                    dc_ref->translate(-sx, -sy);
+                    caching = true;
+                }
+            } catch (const std::exception &) {
+                caching = false;
+                body_surf.clear();
+                dc_ref.clear();
+            }
+        }
+        if (!caching) {
+            dc_ref = cr;
+            body.ready = false;
+            body.surface.clear();
+        }
 
     // Soft drop shadow.
     rounded_rect(dc_ref, x0 + 0.5, y + 1.5, cw - 1, h - 1, 5);
@@ -1950,15 +1973,17 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
     dc_ref->set_line_width(1);
     dc_ref->set_source_rgba(1, 1, 1, 0.16);
     dc_ref->stroke();
-        body.surface = body_surf;
-        body.pps = pps_;
-        body.cw = cw;
-        body.h = h;
-        body.sig = sig;
-        body.alpha_q = alpha_q;
-        body.ready = true;
-        cr->set_source(body.surface, sx, sy);
-        cr->paint();
+        if (caching) {
+            body.surface = body_surf;
+            body.pps = pps_;
+            body.cw = cw;
+            body.h = h;
+            body.sig = sig;
+            body.alpha_q = alpha_q;
+            body.ready = true;
+            cr->set_source(body.surface, sx, sy);
+            cr->paint();
+        }
     }
 
     // Fade handles: knobs on the top corners of the selected or hovered

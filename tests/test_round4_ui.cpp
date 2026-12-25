@@ -223,8 +223,16 @@ int main(int argc, char **argv) {
         CHECK(win.get_allocated_height() == 600);
         CHECK(widget_onscreen(find_label(win, "Export"), win));
         CHECK(widget_onscreen(find_label(win, "Nothing selected"), win));
+        if (Gtk::Widget *ins = find_label(win, "Nothing selected"))
+            CHECK(ins->get_allocated_width() >= 80);
         CHECK(find_label(win, "Start a new video"));
         CHECK(widget_onscreen(find_label(win, "Start a new video"), win));
+        if (Gtk::Widget *st = find_label(win, "Start a new video")) {
+            int x = 0, y = 0;
+            st->translate_coordinates(win, 0, 0, x, y);
+            CHECK(y >= 0);
+            CHECK(y + st->get_allocated_height() <= win.get_allocated_height());
+        }
         CHECK(find_label(win, "Titles"));
         CHECK(find_label(win, "Video 1"));
         CHECK(find_label(win, "Video 2"));

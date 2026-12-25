@@ -469,6 +469,8 @@ void Inspector::build_clip_tab() {
     ei->set_color(0.6, 0.65, 0.72);
     clip_empty_.pack_start(*ei, Gtk::PACK_SHRINK);
     auto *eh = Gtk::manage(new Gtk::Label("Nothing selected"));
+    eh->set_ellipsize(Pango::ELLIPSIZE_END);
+    eh->set_max_width_chars(16);
     eh->get_style_context()->add_class("h2");
     clip_empty_.pack_start(*eh, Gtk::PACK_SHRINK);
     auto *ed = dim_text("Click a clip on the timeline to change its size, sound and how it starts.", true);

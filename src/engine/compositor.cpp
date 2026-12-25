@@ -84,6 +84,10 @@ bool Compositor::mixed_gpu_safe(const std::vector<Layer> &layers) const {
         if (!l.clip)
             continue;
         const Clip &c = *l.clip;
+        // Mixed GPU only composites two Media/Image layers. Titles, captions
+        // and other picture kinds have to stay on the graph so they match export.
+        if (c.kind != ClipKind::Media && c.kind != ClipKind::Image && c.kind != ClipKind::Adjust)
+            return false;
         if (clip_chroma(c) || clip_crop(c).any() || clip_blurfill(c) || rotated(c) || c.moves())
             return false;
         for (const auto &e : c.effects) {
