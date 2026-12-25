@@ -15,6 +15,7 @@
 #include <map>
 #include <mutex>
 #include <sys/stat.h>
+#include <thread>
 #include <vector>
 
 namespace lve {
@@ -110,6 +111,136 @@ bool filter_available(const char *name) { return name && avfilter_get_by_name(na
 bool clip_chroma(const Clip &c) {
     const Effect *e = c.effect("chroma");
     return e && e->enabled;
+}
+
+double clip_crt_scan(const Clip &c) {
+    const Effect *e = c.effect("crt");
+    if (!e || !e->enabled)
+        return 0;
+    return std::clamp(effect_value(*e, "scanlines") / 100.0, 0.0, 1.0);
+}
+
+void apply_crt_scanlines(AVFrame *f, double scan) {
+    if (!f || scan < 0.01)
+        return;
+    if (av_frame_make_writable(f) < 0)
+        return;
+    const double k = 0.18 + scan * 0.42;
+    const int keep = std::clamp(int(std::lround((1.0 - k) * 256.0)), 0, 256);
+    if (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P || f->format == AV_PIX_FMT_NV12) {
+        for (int y = 1; y < f->height; y += 2) {
+            std::uint8_t *row = f->data[0] + std::ptrdiff_t(y) * f->linesize[0];
+            for (int x = 0; x < f->width; ++x)
+                row[x] = std::uint8_t(16 + ((int(row[x]) - 16) * keep + 128) / 256);
+        }
+        return;
+    }
+    if (f->format == AV_PIX_FMT_RGBA || f->format == AV_PIX_FMT_BGRA) {
+        for (int y = 1; y < f->height; y += 2) {
+            std::uint8_t *row = f->data[0] + std::ptrdiff_t(y) * f->linesize[0];
+            for (int x = 0; x < f->width; ++x) {
+                row[4 * x + 0] = std::uint8_t((int(row[4 * x + 0]) * keep + 128) / 256);
+                row[4 * x + 1] = std::uint8_t((int(row[4 * x + 1]) * keep + 128) / 256);
+                row[4 * x + 2] = std::uint8_t((int(row[4 * x + 2]) * keep + 128) / 256);
+            }
+        }
+    }
+}
+
+bool apply_chroma_yuva(AVFrame *f, const Effect &e) {
+    if (!f || !e.enabled)
+        return false;
+    if (av_frame_make_writable(f) < 0)
+        return false;
+    const int kr = std::clamp(int(std::lround(effect_value(e, "r"))), 0, 255);
+    const int kg = std::clamp(int(std::lround(effect_value(e, "g"))), 0, 255);
+    const int kb = std::clamp(int(std::lround(effect_value(e, "b"))), 0, 255);
+    const double sim = std::clamp(effect_value(e, "similarity") / 100.0, 0.01, 1.0);
+    const double blend = std::clamp(effect_value(e, "blend") / 100.0, 0.0, 1.0);
+    const double spill = std::clamp(effect_value(e, "spill") / 100.0, 0.0, 1.0);
+    // Match FFmpeg chromakey: RGB→UV and a 3×3 neighbourhood distance.
+    const auto fix = [](double x) { return int(std::lrint(x * 1024.0)); };
+    const int rgb[3] = {kr, kg, kb};
+    const int keyu = ((-fix(0.16874) * rgb[0] - fix(0.33126) * rgb[1] + fix(0.50000) * rgb[2] + (1 << 9) - 1) >> 10) + 128;
+    const int keyv = ((fix(0.50000) * rgb[0] - fix(0.41869) * rgb[1] - fix(0.08131) * rgb[2] + (1 << 9) - 1) >> 10) + 128;
+    auto sample_uv = [&](const AVFrame *fr, int x, int y, int &u, int &v) {
+        x = std::clamp(x, 0, fr->width - 1) / 2;
+        y = std::clamp(y, 0, fr->height - 1) / 2;
+        u = fr->data[1][y * fr->linesize[1] + x];
+        v = fr->data[2][y * fr->linesize[2] + x];
+    };
+    auto key_alpha_at = [&](const AVFrame *fr, int x, int y) {
+        double diff = 0;
+        for (int yo = -1; yo <= 1; ++yo)
+            for (int xo = -1; xo <= 1; ++xo) {
+                int u = keyu, v = keyv;
+                sample_uv(fr, x + xo, y + yo, u, v);
+                const int du = u - keyu, dv = v - keyv;
+                diff += std::sqrt((du * du + dv * dv) / (255.0 * 255.0 * 2.0));
+            }
+        diff /= 9.0;
+        if (blend > 0.0001)
+            return int(std::lround(std::clamp((diff - sim) / blend, 0.0, 1.0) * 255.0));
+        return diff > sim ? 255 : 0;
+    };
+    auto despill = [&](int &r, int &g, int &b) {
+        if (spill < 0.01)
+            return;
+        if (kg >= kr && kg >= kb) {
+            const int m = std::max(r, b);
+            if (g > m)
+                g = int(std::lround(g - spill * (g - m)));
+        } else if (kb >= kr && kb >= kg) {
+            const int m = std::max(r, g);
+            if (b > m)
+                b = int(std::lround(b - spill * (b - m)));
+        }
+    };
+    if (f->format == AV_PIX_FMT_YUVA420P) {
+        const int height = f->height;
+        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+        const int workers = height >= 240 ? int(std::min(hw, 8u)) : 1;
+        auto key_rows = [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            std::uint8_t *Y = f->data[0] + std::ptrdiff_t(y) * f->linesize[0];
+            std::uint8_t *A = f->data[3] + std::ptrdiff_t(y) * f->linesize[3];
+            const std::uint8_t *U = f->data[1] + std::ptrdiff_t(y / 2) * f->linesize[1];
+            const std::uint8_t *V = f->data[2] + std::ptrdiff_t(y / 2) * f->linesize[2];
+            for (int x = 0; x < f->width; ++x) {
+                int a = key_alpha_at(f, x, y);
+                A[x] = std::uint8_t(a);
+                if (spill > 0.01 && a > 0) {
+                    int r, g, b;
+                    const double yy = 1.1643 * (Y[x] / 255.0 - 0.062745);
+                    const double uu = U[x / 2] / 255.0 - 0.5;
+                    const double vv = V[x / 2] / 255.0 - 0.5;
+                    r = std::clamp(int(std::lround((yy + 1.7927 * vv) * 255.0)), 0, 255);
+                    g = std::clamp(int(std::lround((yy - 0.2132 * uu - 0.5329 * vv) * 255.0)), 0, 255);
+                    b = std::clamp(int(std::lround((yy + 2.1124 * uu) * 255.0)), 0, 255);
+                    const int g0 = g;
+                    despill(r, g, b);
+                    if (g != g0)
+                        Y[x] = std::uint8_t(std::clamp(
+                            int(std::lround(16 + (0.2126 * r + 0.7152 * g + 0.0722 * b) * 219.0 / 255.0)), 0, 255));
+                }
+            }
+        }
+        };
+        if (workers <= 1) {
+            key_rows(0, height);
+        } else {
+            std::vector<std::thread> pool;
+            for (int w = 0; w < workers; ++w)
+                pool.emplace_back(key_rows, height * w / workers, height * (w + 1) / workers);
+            for (auto &th : pool)
+                th.join();
+        }
+        return true;
+    }
+    if (f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P)
+        return false;
+    // Promote in place is not possible; caller should convert to YUVA first.
+    return false;
 }
 
 bool clip_blurfill(const Clip &c) {
@@ -295,11 +426,8 @@ std::string video_filter(const Effect &e, double scale, int w, int h, const Clip
         if (scan < 0.01 && curve < 0.01 && glow < 0.01)
             return {};
         std::string f;
-        if (scan > 0.01) {
-            const double k = 0.18 + scan * 0.42;
-            std::snprintf(buf, sizeof buf, "geq=lum='lum(X,Y)*(1-%.3f*mod(Y,2))':cb='cb(X,Y)':cr='cr(X,Y)'", k);
-            f = buf;
-        }
+        // Scanlines are a row mask after the graph (perf round 7A), not geq.
+        (void)scan;
         if (curve > 0.01 && filter_available("lenscorrection")) {
             std::snprintf(buf, sizeof buf, "lenscorrection=cx=0.5:cy=0.5:k1=%.4f:k2=%.4f", -0.04 - curve * 0.18,
                           -curve * 0.04);

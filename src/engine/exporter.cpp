@@ -913,8 +913,28 @@ bool copy_aac_range(CopyMuxer &mux, const AudioCopyPlan &plan, Micros start, Mic
     return true;
 }
 
-void encode_mixed_audio(CopyMuxer &mux, const Project &project, Micros start, Micros end) {
-    AudioMixer mix(project, mux.audio_format(), mux.audio_frame_size());
+std::string smart_loudness_post(const Project &project, const ExportSettings &s, Micros start, Micros end,
+                               ExportResult &r) {
+    const double target = s.loudness_target != 0 ? s.loudness_target : s.loudnorm ? -14.0 : 0.0;
+    if (!s.audio || target == 0)
+        return {};
+    r.loudness_before = measure_project(project, start, end, s.progress);
+    if (!r.loudness_before.valid)
+        return {};
+    std::string post = loudness_filter(r.loudness_before, target, s.true_peak);
+    double extra = 0;
+    for (int pass = 0; pass < 2 && post.find("alimiter") != std::string::npos; ++pass) {
+        const Loudness got = measure_project(project, start, end, s.progress, post);
+        if (!got.valid || std::fabs(got.integrated - target) < 0.3)
+            break;
+        extra += target - got.integrated;
+        post = loudness_filter(r.loudness_before, target, s.true_peak, extra);
+    }
+    return post;
+}
+
+void encode_mixed_audio(CopyMuxer &mux, const Project &project, Micros start, Micros end, const std::string &post = {}) {
+    AudioMixer mix(project, mux.audio_format(), mux.audio_frame_size(), post);
     mix.seek(start);
     const std::int64_t total = av_rescale(end - start, 48000, kSecond);
     std::int64_t done = 0;
@@ -938,8 +958,7 @@ bool try_smart_copy(const Project &project, const ExportSettings &s, Micros star
     const AVCodecID want = codec_id_for_export(s.video_codec);
     if (want != AV_CODEC_ID_H264 && want != AV_CODEC_ID_HEVC && want != AV_CODEC_ID_PRORES)
         return false;
-    if (s.loudnorm || s.loudness_target != 0)
-        return false;
+    // Loudness rewrites audio only; video can still stream-copy.
     if (!s.lut.empty() || (s.lut_from_project && !project.output_lut.empty()))
         return false;
     if (project.precision > 8 && want == AV_CODEC_ID_H264)
@@ -1132,18 +1151,26 @@ bool try_smart_copy(const Project &project, const ExportSettings &s, Micros star
                     throw AvError("smart copy: AAC packet boundary");
                 }
             } else if (mux.encoding_audio()) {
-                encode_mixed_audio(mux, project, start, end);
+                encode_mixed_audio(mux, project, start, end, smart_loudness_post(project, s, start, end, r));
             }
         }
         mux.finish();
-    } catch (...) {
+    } catch (const AvError &) {
         g_unlink(tmp.c_str());
         return false;
+    } catch (...) {
+        g_unlink(tmp.c_str());
+        throw;
     }
     r.frames = long(frames);
     r.smart_copy = true;
     r.partial_smart = partial;
     r.audio_copy = audio.copy;
+    if (s.audio && (s.loudnorm || s.loudness_target != 0) && r.loudness_before.valid)
+        r.loudness_after = measure_project(project, start, end, {},
+                                           loudness_filter(r.loudness_before,
+                                                           s.loudness_target != 0 ? s.loudness_target : -14.0,
+                                                           s.true_peak));
     r.video_codec = partial ? (want == AV_CODEC_ID_HEVC ? "partial-hevc" : want == AV_CODEC_ID_PRORES ? "partial-prores"
                                                                                                    : "partial-h264")
                             : copy_codec_label(want);
@@ -1323,8 +1350,7 @@ bool try_segment_smart(const Project &project, const ExportSettings &s, Micros s
     const AVCodecID want = codec_id_for_export(s.video_codec);
     if (want != AV_CODEC_ID_H264 && want != AV_CODEC_ID_HEVC && want != AV_CODEC_ID_PRORES)
         return false;
-    if (s.loudnorm || s.loudness_target != 0)
-        return false;
+    // Loudness rewrites audio only; video can still stream-copy.
     if (!s.lut.empty() || (s.lut_from_project && !project.output_lut.empty()))
         return false;
     if (project.precision > 8 && want == AV_CODEC_ID_H264)
@@ -1544,20 +1570,28 @@ bool try_segment_smart(const Project &project, const ExportSettings &s, Micros s
                 if (!copy_aac_range(mux, audio, start, end, adts))
                     throw AvError("segment smart: AAC packet boundary");
             } else if (mux.encoding_audio()) {
-                encode_mixed_audio(mux, project, start, end);
+                encode_mixed_audio(mux, project, start, end, smart_loudness_post(project, s, start, end, r));
             }
         }
         mux.finish();
-    } catch (const std::exception &e) {
+    } catch (const AvError &e) {
         if (std::getenv("LVE_EXPORT_DEBUG"))
             std::fprintf(stderr, "segment smart: %s\n", e.what());
         g_unlink(tmp.c_str());
         return false;
+    } catch (...) {
+        g_unlink(tmp.c_str());
+        throw;
     }
     r.frames = long(frames);
     r.smart_copy = true;
     r.partial_smart = true;
     r.audio_copy = audio.copy;
+    if (s.audio && (s.loudnorm || s.loudness_target != 0) && r.loudness_before.valid)
+        r.loudness_after = measure_project(project, start, end, {},
+                                           loudness_filter(r.loudness_before,
+                                                           s.loudness_target != 0 ? s.loudness_target : -14.0,
+                                                           s.true_peak));
     r.video_codec = want == AV_CODEC_ID_HEVC ? "segment-hevc" : want == AV_CODEC_ID_PRORES ? "segment-prores" : "segment-h264";
     r.width = project.width;
     r.height = project.height;
@@ -1930,17 +1964,21 @@ ExportResult export_project(const Project &project, const ExportSettings &settin
             auto time_of = [&](std::int64_t k) { return start + av_rescale(k, kSecond * fps_den, fps_num); };
             int workers = export_render_threads(s, count);
             const bool automatic = workers < 0;
+            std::deque<FramePtr> probed;
             if (automatic) {
                 // The encoder and the filters already use every core; a
                 // second compositor only pays when each frame takes long to
                 // render (heavy effects). Time frames 3..8 (the first ones
-                // open the files and build the graphs).
+                // open the files and build the graphs). Keep frames 0..8 so
+                // the export can reuse them instead of rendering twice.
                 const std::int64_t probe = std::min<std::int64_t>(count, 9);
                 auto t0 = std::chrono::steady_clock::now();
                 for (std::int64_t k = 0; k < probe; ++k) {
                     if (k == 3)
                         t0 = std::chrono::steady_clock::now();
-                    comp->render(time_of(k));
+                    FramePtr f = comp->render(time_of(k));
+                    f->pts = k;
+                    probed.push_back(std::move(f));
                 }
                 const double ms =
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() /
@@ -1955,7 +1993,7 @@ ExportResult export_project(const Project &project, const ExportSettings &settin
                 if (std::getenv("LVE_EXPORT_DEBUG"))
                     std::fprintf(stderr, "export: %.1f ms a frame, %d render worker(s)\n", ms, workers);
             }
-            if (workers <= 1 && !automatic) {
+            if (workers <= 1) {
                 // Round 3: composite frame N+1 while the encoder writes N.
                 std::mutex mu;
                 std::condition_variable cv;
@@ -1971,7 +2009,11 @@ ExportResult export_project(const Project &project, const ExportSettings &settin
                                 if (stop)
                                     return;
                             }
-                            FramePtr f = comp->render(time_of(k));
+                            FramePtr f;
+                            if (k < std::int64_t(probed.size()))
+                                f = std::move(probed[std::size_t(k)]);
+                            else
+                                f = comp->render(time_of(k));
                             f->pts = k;
                             std::lock_guard<std::mutex> lock(mu);
                             ready.push_back(std::move(f));

@@ -35,6 +35,7 @@ struct PreviewFrame {
     std::shared_ptr<const Lut3D> lut_b;  // second layer look on a mixed-grade transition
     std::shared_ptr<const Lut3D> lut_post;  // adjustment + output LUT after the mixed composite
     FramePtr layer_a, layer_b;           // ungraded placed layers for the GPU mix
+    FramePtr alpha_a, alpha_b;           // placed alpha planes for wipe / fade
     double mix = 0;                      // 0 = layer A, 1 = layer B
     bool mixed_grade = false;
     double compare_split = 0.5;

@@ -1,7 +1,7 @@
 project(
   'lunduke-video-editor',
   'cpp',
-  version: '0.6.0~fix-3',
+  version: '0.6.0~perf-7a',
   license: 'GPL-3.0-or-later',
   meson_version: '>=0.56.0',
   default_options: [
@@ -650,6 +650,33 @@ test_perf_round6c = executable(
 test('perf_round6c', find_program('xvfb-run'),
   args: ['-a', '-s', '-screen 0 1600x1000x24', test_perf_round6c.full_path()],
   depends: test_perf_round6c, timeout: 240)
+
+# Perf round 7A: mixed-grade single decode, YUV LUT, loudness smart-copy,
+# chroma/CRT fast paths, auto 1-worker probe reuse, timeline body cache.
+test_perf_round7a = executable(
+  'test_perf_round7a',
+  files(
+    'tests/test_perf_round7a.cpp',
+    'src/editor.cpp',
+    'src/preview/audio_output.cpp',
+    'src/preview/preview_engine.cpp',
+    'src/preview/preview_area.cpp',
+    'src/ui/timeline_view.cpp',
+    'src/ui/media_bin.cpp',
+    'src/ui/inspector.cpp',
+    'src/ui/colour_panel.cpp',
+    'src/ui/preview_panel.cpp',
+    'src/ui/widgets.cpp',
+    'src/ui/glyphs.cpp',
+    'src/ui/theme.cpp',
+    'src/ui/render_util.cpp',
+  ),
+  dependencies: [gtkmm_dep, gdk_x11_dep, engine_dep, avdevice_dep, epoxy_dep, thread_dep],
+  install: false,
+)
+test('perf_round7a', find_program('xvfb-run'),
+  args: ['-a', '-s', '-screen 0 1600x1000x24', test_perf_round7a.full_path()],
+  depends: test_perf_round7a, timeout: 240)
 
 bench_perf_round5c = executable(
   'bench_perf_round5c',

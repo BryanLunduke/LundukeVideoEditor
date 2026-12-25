@@ -7,6 +7,7 @@
 #include "../engine/scopes.hpp"
 
 #include "../engine/compositor.hpp"
+#include "../engine/effects.hpp"
 #include "../engine/grade.hpp"
 #include "../engine/media.hpp"
 #include "../engine/overlay_render.hpp"
@@ -571,9 +572,40 @@ void PreviewPanel::on_frame() {
     }
     const int phase = engine_->playing() ? (zebra_phase_ += 2) : 0;
     area_.set_overlay(overlay_mode_, zebra_ire_, phase);
+    double scan = 0;
+    bool chroma = false;
+    int cr = 0, cg = 255, cb = 0;
+    double csim = 0.18, cblend = 0.08, cspill = 0.4;
+    int media_n = 0;
+    for (const auto &layer : editor_.project.layers_at(f.time)) {
+        if (!layer.clip)
+            continue;
+        scan = std::max(scan, clip_crt_scan(*layer.clip));
+        if (layer.clip->kind == ClipKind::Media)
+            ++media_n;
+        if (const Effect *e = layer.clip->effect("chroma"); e && e->enabled) {
+            chroma = true;
+            cr = int(std::lround(effect_value(*e, "r")));
+            cg = int(std::lround(effect_value(*e, "g")));
+            cb = int(std::lround(effect_value(*e, "b")));
+            csim = effect_value(*e, "similarity") / 100.0;
+            cblend = effect_value(*e, "blend") / 100.0;
+            cspill = effect_value(*e, "spill") / 100.0;
+        }
+    }
+    // Shader scanlines / single-clip chroma; CPU compositor covers export and
+    // the no-shader fallback (and chroma over a background).
+    area_.set_scanlines(area_.shaders_ok() ? scan : 0);
+    // Compositor already keys chroma (CPU fast path). Shader chroma stays
+    // available for a single unkeyed layer; leave it off on composited frames
+    // so the key is not applied twice.
+    area_.set_chroma(false && area_.shaders_ok() && chroma && media_n == 1, cr, cg, cb, csim, cblend, cspill);
+    if (!area_.shaders_ok() && scan > 0.01 && f.frame)
+        apply_crt_scanlines(f.frame.get(), scan);
     area_.set_lut(area_.shaders_ok() && !f.mixed_grade ? f.lut : nullptr);
     if (f.mixed_grade && area_.shaders_ok() && f.layer_a && f.layer_b) {
         area_.show_mixed(std::move(f.layer_a), std::move(f.layer_b), f.lut, f.lut_b, f.mix, f.lut_post);
+        area_.show_mixed_alpha(std::move(f.alpha_a), std::move(f.alpha_b));
     } else if (!area_.shaders_ok() || (f.frame && f.frame->format != AV_PIX_FMT_RGBA && !area_.shaders_ok())) {
         grade_copy(f.frame);
         if (f.frame && f.frame->format != AV_PIX_FMT_RGBA) {
