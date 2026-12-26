@@ -94,7 +94,9 @@ bool Compositor::mixed_gpu_safe(const std::vector<Layer> &layers) const {
             if (!e.enabled || e.type == "chroma" || e.type == "fade" || e.type == "crop")
                 continue;
             if (e.type == "crt") {
-                if (effect_value(e, "curve") > 0.5 || effect_value(e, "glow") > 0.5)
+                // Mixed GPU only applies scanlines. Curve and glow are 0..100
+                // and stay on the graph, so any non-zero value leaves this path.
+                if (effect_value(e, "curve") > 0.0 || effect_value(e, "glow") > 0.0)
                     return false;
                 continue;
             }
@@ -544,7 +546,8 @@ void Compositor::preroll(Micros t, Micros ahead) {
 bool Compositor::graph_cached_for(Micros t) {
     now_ = t;
     const auto layers = usable(with_views(project_.layers_at(t)));
-    std::string key = "L";
+    gpu_grade_frame(layers, t);
+    std::string key = skip_grade_ ? "Lsg1" : "Lsg0";
     for (const auto &l : layers)
         key += "|" + std::to_string(l.clip->id) + (l.outgoing ? "o" : "");
     for (const auto &g : graphs_)
@@ -1528,7 +1531,7 @@ Compositor::Graph *Compositor::graph_for(const std::vector<Layer> &layers) {
     // Perf round 1 (item 4): keyed by the layers, not the project revision;
     // after an edit the graph is checked against its new description and
     // kept (with filter commands for changed values) when it still fits.
-    std::string key = "L";
+    std::string key = skip_grade_ ? "Lsg1" : "Lsg0";
     for (const auto &l : layers)
         key += "|" + std::to_string(l.clip->id) + (l.outgoing ? "o" : "");
     const std::uint64_t rev = project_.revision();
@@ -1690,6 +1693,16 @@ bool Compositor::gpu_grade_frame(const std::vector<Layer> &layers, Micros t) {
             const double p = project_.transition_progress(*clip_b, t);
             if (p >= 0)
                 preview_mix_ = p;
+        }
+        if (!mixed_gpu_) {
+            // Titles, captions, chroma, CRT curve/glow and other fallbacks
+            // cannot use the two-layer GPU mix. Grade each clip in the graph
+            // and leave the preview LUTs empty so the panel does not apply
+            // clip A's look to the whole composited frame.
+            preview_lut_.reset();
+            preview_lut_b_.reset();
+            preview_lut_post_.reset();
+            skip_grade_ = false;
         }
         return true;
     }

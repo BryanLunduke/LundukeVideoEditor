@@ -1617,6 +1617,11 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
             body.ready = false;
             body.surface.clear();
         }
+        // Cached bodies store the whole clip. The uncached path paints onto
+        // the canvas, so decorations only need the visible span.
+        const double vis_pad = 8.0;
+        const double vis0 = caching ? x0 : std::max(x0, -vis_pad);
+        const double vis1 = caching ? x1 : std::min(x1, canvas_w + vis_pad);
 
     // Soft drop shadow.
     rounded_rect(dc_ref, x0 + 0.5, y + 1.5, cw - 1, h - 1, 5);
@@ -1670,8 +1675,8 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
                                 cw - tw - 20);
                 }
             } else {
-                const double first = x0;
-                const double last = x1;
+                const double first = vis0;
+                const double last = vis1;
                 const double k0 = std::max(0.0, std::floor((first - x0 - 1) / (tw + 1)));
                 const double alpha = thumb_alpha(c.path);
                 // One clip for the visible strip, then a repeating pattern
@@ -1736,8 +1741,8 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
         dc_ref->rectangle(x0, wtop, cw, wh);
         dc_ref->fill();
         if (pk && !pk->empty()) {
-            const double first = x0;
-            const double last = x1;
+            const double first = vis0;
+            const double last = vis1;
             const double vol = std::min(1.5, c.volume) * std::pow(10.0, audio_gain_db(c) / 20.0);
             const Rgb tint = mix(base, {1, 1, 1}, 0.72);
             dc_ref->set_source_rgba(tint.r, tint.g, tint.b, 0.95);
@@ -1776,7 +1781,7 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
         dc_ref->set_line_width(1.2);
         if (c.has_keys("volume")) {
             const bool fades = c.effect("afade") != nullptr;
-            const double a = x0, b = x1;
+            const double a = vis0, b = vis1;
             bool first = true;
             for (double x = a; x <= b + 1.9; x += 2) {
                 const double xx = std::min(x, b);

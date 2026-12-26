@@ -240,6 +240,16 @@ std::mutex g_cube_mutex;
 std::map<std::string, CubeEntry> g_cubes;
 std::uint64_t g_cube_tick = 0;
 
+// Same-second replacements keep st_mtime; include nsec, inode and device so
+// an overwrite or atomic rename invalidates cached_cube / cube_lut_ram.
+std::string cube_stat_stamp(const struct stat &st) {
+    return std::to_string(static_cast<long long>(st.st_mtim.tv_sec)) + "|" +
+           std::to_string(static_cast<long long>(st.st_mtim.tv_nsec)) + "|" +
+           std::to_string(static_cast<long long>(st.st_size)) + "|" +
+           std::to_string(static_cast<unsigned long long>(st.st_dev)) + "|" +
+           std::to_string(static_cast<unsigned long long>(st.st_ino));
+}
+
 }  // namespace
 
 std::size_t cube_cache_entries() {
@@ -256,7 +266,7 @@ std::shared_ptr<const Lut3D> cached_cube(const std::string &path, std::string *e
             *error = "cannot find " + path;
         return nullptr;
     }
-    const std::string stamp = std::to_string((long long)st.st_mtime) + "|" + std::to_string((long long)st.st_size);
+    const std::string stamp = cube_stat_stamp(st);
     std::lock_guard<std::mutex> lock(m);
     auto it = cache.find(path);
     if (it != cache.end() && it->second.stamp == stamp) {
@@ -413,7 +423,7 @@ std::string bake_grade(const Grade &g, std::string *error) {
         // A missing LUT leaves the rest of the grade working.
         struct stat st {};
         ::stat(g.lut.c_str(), &st);
-        id += g.lut + "|" + std::to_string((long long)st.st_mtime) + "|";
+        id += g.lut + "|" + cube_stat_stamp(st) + "|";
     }
     char buf[512];
     std::snprintf(buf, sizeof buf, "%.6f|%.6f %.6f %.6f %.6f|%.6f %.6f %.6f %.6f|%.6f %.6f %.6f %.6f|%.4f %.4f %.4f %.4f %.4f",
@@ -502,7 +512,7 @@ std::string grade_ram_key(const Grade &g) {
     if (!g.lut.empty() && g.lut_mix > 0) {
         struct stat st {};
         ::stat(g.lut.c_str(), &st);
-        id += g.lut + "|" + std::to_string((long long)st.st_mtime) + "|";
+        id += g.lut + "|" + cube_stat_stamp(st) + "|";
     }
     char buf[512];
     std::snprintf(buf, sizeof buf, "%.6f|%.6f %.6f %.6f %.6f|%.6f %.6f %.6f %.6f|%.6f %.6f %.6f %.6f|%.4f %.4f %.4f %.4f %.4f",
@@ -604,9 +614,12 @@ std::shared_ptr<const Lut3D> cube_lut_ram(const std::string &path, std::string *
     if (src->size == kGradeLutSize && src->size1 == 0 && src->dmin[0] == 0 && src->dmax[0] == 1)
         return src;
     struct stat st {};
-    ::stat(path.c_str(), &st);
-    const std::string key = "cube|" + path + "|" + std::to_string((long long)st.st_mtime) + "|" +
-                            std::to_string((long long)st.st_size) + "|" + std::to_string(src->size) + "|" +
+    if (::stat(path.c_str(), &st) != 0) {
+        if (error)
+            *error = "cannot find " + path;
+        return nullptr;
+    }
+    const std::string key = "cube|" + path + "|" + cube_stat_stamp(st) + "|" + std::to_string(src->size) + "|" +
                             std::to_string(src->size1);
     {
         std::lock_guard<std::mutex> lock(g_ram_mutex);
