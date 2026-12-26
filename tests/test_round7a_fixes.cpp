@@ -12,6 +12,7 @@
 
 #include <gtkmm.h>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -118,6 +119,66 @@ static int unchanged_rows(const AVFrame *f, int Y) {
         n += same;
     }
     return n;
+}
+
+static FramePtr as_rgba(const FramePtr &src) {
+    if (!src)
+        return {};
+    if (src->format == AV_PIX_FMT_RGBA) {
+        FramePtr out = make_frame();
+        av_frame_ref(out.get(), src.get());
+        return out;
+    }
+    FramePtr dst = make_frame();
+    dst->width = src->width;
+    dst->height = src->height;
+    dst->format = AV_PIX_FMT_RGBA;
+    av_frame_get_buffer(dst.get(), 32);
+    SwsContext *sws = sws_getContext(src->width, src->height, AVPixelFormat(src->format), dst->width, dst->height,
+                                     AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+    if (!sws)
+        return {};
+    sws_scale(sws, src->data, src->linesize, 0, src->height, dst->data, dst->linesize);
+    sws_freeContext(sws);
+    return dst;
+}
+
+static double mae_rgba(const FramePtr &a0, const FramePtr &b0) {
+    FramePtr a = as_rgba(a0), b = as_rgba(b0);
+    if (!a || !b || a->width != b->width || a->height != b->height)
+        return 1e9;
+    double s = 0;
+    int n = 0;
+    for (int y = 0; y < a->height; ++y)
+        for (int x = 0; x < a->width; ++x)
+            for (int c = 0; c < 3; ++c) {
+                s += std::abs(int(a->data[0][y * a->linesize[0] + 4 * x + c]) -
+                              int(b->data[0][y * b->linesize[0] + 4 * x + c]));
+                ++n;
+            }
+    return n ? s / n : 1e9;
+}
+
+// The preview panel applies preview_lut() unless mixed GPU is on, then the
+// CRT scanline shader. Match that path before comparing with export.
+static FramePtr preview_pipeline(Compositor &gc, const Project &p, Micros t) {
+    FramePtr raw = gc.render(t);
+    FramePtr rgba = as_rgba(raw);
+    if (!rgba)
+        return {};
+    if (!gc.mixed_gpu_grade() && gc.preview_lut()) {
+        av_frame_make_writable(rgba.get());
+        apply_lut_frame(rgba.get(), *gc.preview_lut());
+    }
+    double scan = 0;
+    for (const auto &layer : p.layers_at(t))
+        if (layer.clip)
+            scan = std::max(scan, clip_crt_scan(*layer.clip));
+    if (scan > 0.01) {
+        av_frame_make_writable(rgba.get());
+        apply_crt_scanlines(rgba.get(), scan);
+    }
+    return rgba;
 }
 
 static double mae_y(const AVFrame *a, const AVFrame *b) {
@@ -730,6 +791,163 @@ int main(int argc, char **argv) {
         CHECK(apply_lut_frame(f2.get(), *second));
         CHECK(std::abs(int(f2->data[0][0]) - 80) < 8);
         CHECK(std::abs(int(f1->data[0][0]) - int(f2->data[0][0])) > 20);
+    }
+
+    // 21. Mixed-grade fallback grades in the graph; preview_lut stays empty.
+    {
+        auto mixed_project = [&](bool title, bool caption, bool chroma, bool crt) {
+            Project p;
+            p.width = 160;
+            p.height = 90;
+            p.fps_num = 10;
+            const int vt = p.add_track(TrackKind::Video, "V1");
+            Clip a = media_clip(bg, 0, 2 * kSecond, 0);
+            a.grade.contrast = 1.3;
+            if (chroma) {
+                Effect e = make_effect("chroma");
+                e.enabled = true;
+                a.effects.push_back(e);
+            }
+            if (crt) {
+                Effect e = make_effect("crt");
+                e.enabled = true;
+                a.effects.push_back(e);
+            }
+            p.add_clip(vt, a);
+            Clip b = media_clip(lime, 0, 2 * kSecond, 2 * kSecond);
+            b.transition = kSecond / 2;
+            b.grade.saturation = 0.4;
+            p.add_clip(vt, b);
+            if (title || caption) {
+                const int ct = p.add_track(TrackKind::Overlay, caption ? "Captions" : "Titles");
+                if (caption)
+                    if (Track *tr = p.track(ct))
+                        tr->captions = true;
+                Clip cap;
+                cap.kind = ClipKind::Text;
+                cap.start = 0;
+                cap.out = 4 * kSecond;
+                cap.text.text = caption ? "CAPTION" : "TITLE";
+                cap.text.size = 28;
+                cap.text.anim_in = TextAnim::None;
+                cap.text.anim_out = TextAnim::None;
+                p.add_clip(ct, cap);
+            }
+            p.touch();
+            return p;
+        };
+        const Micros t = 2 * kSecond + kSecond / 4;
+        auto check_case = [&](const char *name, Project p, bool expect_mixed) {
+            CompositorOptions gpu;
+            gpu.preview = true;
+            gpu.gpu_grade = true;
+            gpu.out_format = AV_PIX_FMT_RGBA;
+            Compositor gc(p, gpu);
+            FramePtr shown = preview_pipeline(gc, p, t);
+            CompositorOptions exp;
+            exp.ram_grade = true;
+            exp.out_format = AV_PIX_FMT_RGBA;
+            Compositor ec(p, exp);
+            FramePtr exported = ec.render(t);
+            CompositorOptions ram;
+            ram.preview = true;
+            ram.ram_grade = true;
+            ram.out_format = AV_PIX_FMT_RGBA;
+            Compositor rc(p, ram);
+            FramePtr graph = rc.render(t);
+            const double mae_export = mae_rgba(shown, exported);
+            const double mae_graph = mae_rgba(shown, graph);
+            std::printf("preview-export %s mixed=%d lut=%d mae_export=%.3f mae_ram=%.3f\n", name,
+                        int(gc.mixed_gpu_grade()), int(bool(gc.preview_lut())), mae_export, mae_graph);
+            CHECK(gc.mixed_gpu_grade() == expect_mixed);
+            if (expect_mixed) {
+                CHECK(mae_graph < 16.0);
+            } else {
+                CHECK(!gc.preview_lut());
+                CHECK(mae_export < 6.0);
+            }
+        };
+        check_case("plain", mixed_project(false, false, false, false), true);
+        check_case("title", mixed_project(true, false, false, false), false);
+        check_case("caption", mixed_project(false, true, false, false), false);
+        check_case("chroma", mixed_project(false, false, true, false), false);
+        check_case("crt", mixed_project(false, false, false, true), false);
+    }
+
+    // 22. Same-second, same-size .cube overwrite invalidates both caches.
+    {
+        const std::string cube = dir + "/same-second.cube";
+        CHECK(write_cube(cube, 17, [](double rgb[3]) {
+            rgb[0] = 1.0 - rgb[0];
+            rgb[1] = 1.0 - rgb[1];
+            rgb[2] = 1.0 - rgb[2];
+        }));
+        auto src1 = cached_cube(cube);
+        auto ram1 = cube_lut_ram(cube);
+        CHECK(src1);
+        CHECK(ram1);
+        FramePtr f1 = make_yuv(16, 16, 80, 128, 128);
+        CHECK(apply_lut_frame(f1.get(), *ram1));
+        CHECK(write_cube(cube, 17, [](double rgb[3]) { (void)rgb; }));
+        auto src2 = cached_cube(cube);
+        auto ram2 = cube_lut_ram(cube);
+        CHECK(src2);
+        CHECK(ram2);
+        FramePtr f2 = make_yuv(16, 16, 80, 128, 128);
+        CHECK(apply_lut_frame(f2.get(), *ram2));
+        CHECK(std::abs(int(f2->data[0][0]) - 80) < 8);
+        CHECK(std::abs(int(f1->data[0][0]) - int(f2->data[0][0])) > 20);
+        CHECK(src1.get() != src2.get());
+    }
+
+    // 23. 10 min and 1 hr audio clips at 600 px/s paint in a few milliseconds.
+    {
+        const std::string film = dir + "/long-audio.mp4";
+        testmedia::make_video(film, 160, 90, 20, 10, [](int, int x, int y) { return 40 + (x + y) % 80; }, 0, true);
+        auto paint_audio = [&](double seconds) {
+            Editor ed;
+            ed.project.width = 160;
+            ed.project.height = 90;
+            std::string ierr;
+            CHECK(ed.import(film, &ierr));
+            CHECK(ed.analyzer.wait_idle(30000));
+            const int at = ed.project.add_track(TrackKind::Audio, "AX");
+            Clip ac = media_clip(film, 0, 2 * kSecond, 0);
+            ac.hold = Micros(seconds * kSecond);
+            ac.source_length = 2 * kSecond;
+            const int id = ed.project.add_clip(at, ac);
+            CHECK(id != 0);
+            ed.project.touch();
+            Gtk::Window win;
+            win.set_default_size(800, 600);
+            TimelineView tv(ed);
+            win.add(tv);
+            win.show_all();
+            pump();
+            tv.set_zoom(600, 0, false);
+            tv.refresh();
+            pump();
+            auto t0 = std::chrono::steady_clock::now();
+            tv.prefetch_clip_bodies();
+            pump();
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::printf("audio %.0fs start paint_ms=%.1f cached=%d\n", seconds, ms, int(tv.clip_body_cached(id)));
+            CHECK(ms < 250.0);
+            CHECK(!tv.clip_body_cached(id));
+            ed.set_playhead(Micros(seconds * kSecond * 0.95));
+            tv.ensure_visible(ed.playhead());
+            tv.refresh();
+            pump();
+            t0 = std::chrono::steady_clock::now();
+            tv.prefetch_clip_bodies();
+            pump();
+            const double ms2 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::printf("audio %.0fs scrolled paint_ms=%.1f\n", seconds, ms2);
+            CHECK(ms2 < 250.0);
+            win.hide();
+        };
+        paint_audio(600);
+        paint_audio(3600);
     }
 
     if (failures) {

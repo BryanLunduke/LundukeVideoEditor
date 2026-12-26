@@ -1,3 +1,11 @@
+lunduke-video-editor (1.1.0-3) unstable; urgency=medium
+
+  * Grade mixed-look preview fallbacks in the graph, paint long audio
+    waveforms only across the visible timeline, and refresh .cube caches
+    on same-second replacements.
+
+ -- LCOS <lcos@lunduke.com>  Sat, 26 Dec 2026 00:20:00 +0000
+
 lunduke-video-editor (1.1.0-2) unstable; urgency=medium
 
   * Keep titles and captions on mixed-grade preview, stop timeline
