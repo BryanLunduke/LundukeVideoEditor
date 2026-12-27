@@ -132,21 +132,11 @@ Geometry measure(const TextStyle &style, double scale) {
     setup_layout(layout, style, g);
     pango_layout_get_pixel_size(layout, &g.tw, &g.th);
     if (g.wrap > 0) {
-        // Wrapped text is laid out in the whole wrap width; shrink the
-        // layout to the widest line so centring stays inside the picture.
-        PangoRectangle ink, logical;
-        pango_layout_get_pixel_extents(layout, &ink, &logical);
-        g.tw = std::max(1, logical.width);
-        int widest = 1;
-        for (GSList *l = pango_layout_get_lines_readonly(layout); l; l = l->next) {
-            PangoRectangle li, ll;
-            pango_layout_line_get_pixel_extents(static_cast<PangoLayoutLine *>(l->data), &li, &ll);
-            widest = std::max(widest, ll.width);
-        }
-        g.wrap = widest + 1;
-        g.tw = widest;
-        setup_layout(layout, style, g);
-        pango_layout_get_pixel_size(layout, nullptr, &g.th);
+        // Keep the layout wrap width. Shrinking it to the widest line plus
+        // one pixel reflows the text onto extra lines, and a long title then
+        // grows taller than the frame. Size the bitmap to the wrap width so
+        // centred lines stay inside the picture.
+        g.tw = std::max(g.tw, g.wrap);
     }
     g_object_unref(layout);
     cairo_destroy(pcr);
@@ -191,6 +181,24 @@ void text_size(const TextStyle &style, double scale, int &w, int &h) {
     w = g.w;
     h = g.h;
     pango_font_description_free(g.desc);
+}
+
+TextStyle framed_text(const TextStyle &style, int frame_width) {
+    TextStyle s = style;
+    if (s.even_lines || frame_width <= 0)
+        return s;
+    // Leave room for the box, accent bar, outline and shadow so the drawn
+    // title stays inside the frame. A saved wrap is kept unless it would
+    // push the box past the picture edge.
+    const int chrome = (s.box ? s.padding * 2 + (s.accent ? 8 : 0) : 0) +
+                       int(std::ceil(std::max(0.0, s.outline_width) + (s.shadow ? 2.0 : 0.0))) * 2 + 8;
+    const int fit = std::max(32, frame_width - std::max(8, chrome));
+    const int preferred = std::max(32, int(std::lround(frame_width * 0.90)));
+    if (s.wrap <= 0)
+        s.wrap = std::min(fit, preferred);
+    else
+        s.wrap = std::min(s.wrap, fit);
+    return s;
 }
 
 namespace {

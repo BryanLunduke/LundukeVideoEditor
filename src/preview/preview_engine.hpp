@@ -123,6 +123,7 @@ private:
     std::unique_ptr<Compositor> comp_;
     std::unique_ptr<Compositor> before_;
     int comp_depth_ = 8;
+    int comp_w_ = 0, comp_h_ = 0;
     std::string comp_lut_;
 
     std::mutex mutex_;

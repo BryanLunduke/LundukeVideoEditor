@@ -28,8 +28,13 @@ av_deps = [
 pangocairo_dep = dependency('pangocairo')
 glib_dep = dependency('glib-2.0')
 # Sound output for the preview goes through libavdevice's PulseAudio output
-# (PipeWire's pulse server on LCOS).
-avdevice_dep = dependency('libavdevice')
+# (PipeWire's pulse server on LCOS). libavdevice also pulls in system shared
+# libraries whose own unresolved symbols must not fail a --no-undefined link
+# of our objects.
+avdevice_dep = declare_dependency(
+  dependencies: dependency('libavdevice'),
+  link_args: ['-Wl,--allow-shlib-undefined'],
+)
 epoxy_dep = dependency('epoxy')
 thread_dep = dependency('threads')
 
@@ -494,6 +499,15 @@ test_graph_commands = executable(
   install: false,
 )
 test('graph_commands', test_graph_commands, timeout: 120)
+
+# Confirmed 1.1.0 test-pass regressions.
+test_audit_pass = executable(
+  'test_audit_pass',
+  files('tests/test_audit_pass.cpp', 'src/editor.cpp'),
+  dependencies: [gtkmm_dep, engine_dep],
+  install: false,
+)
+test('audit_pass', test_audit_pass, timeout: 180)
 
 # Perf round 1 (item 15): hardware encode preset and its x264 fallback.
 test_hw_encode = executable(

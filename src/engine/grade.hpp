@@ -34,6 +34,8 @@ struct Lut3D {
 
 // Parse an Adobe/Resolve .cube file (3D or 1D). False with a reason.
 bool load_cube(const std::string &path, Lut3D &out, std::string *error);
+// True when `path` is a readable .cube LUT. Empty path is treated as none.
+bool lut_readable(const std::string &path, std::string *error = nullptr);
 // A loaded LUT, cached by path and modification time (thread safe).
 std::shared_ptr<const Lut3D> cached_cube(const std::string &path, std::string *error = nullptr);
 // The LUTs held by cached_cube: the most recently used few (review-1 M3).

@@ -272,7 +272,8 @@ std::string project_to_xml(const Project &p, const std::string &base) {
                      attr("outline", hex(s.outline)) + attr("outline-width", s.outline_width) +
                      attr_i("shadow", s.shadow) + attr_i("box", s.box) + attr("box-color", hex(s.box_color)) +
                      attr("accent", hex(s.accent)) + attr_i("padding", s.padding) +
-                     attr_i("anim-in", int(s.anim_in)) + attr_i("anim-out", int(s.anim_out)) + ">" + esc(s.text) +
+                     attr_i("anim-in", int(s.anim_in)) + attr_i("anim-out", int(s.anim_out)) +
+                     (s.wrap > 0 ? attr_i("wrap", s.wrap) : std::string()) + ">" + esc(s.text) +
                      "</text>\n";
             }
             const Grade &gd = c.grade;
@@ -572,6 +573,7 @@ void on_start(GMarkupParseContext *, const gchar *el, const gchar **n, const gch
         s.padding = int(std::clamp<long long>(get_i(n, v, "padding", s.padding), 0, 200));
         s.anim_in = TextAnim(std::clamp<long long>(get_i(n, v, "anim-in", 1), 0, 4));
         s.anim_out = TextAnim(std::clamp<long long>(get_i(n, v, "anim-out", 1), 0, 4));
+        s.wrap = int(std::clamp<long long>(get_i(n, v, "wrap", 0), 0, 8192));
         s.text.clear();
         st.in_text = true;
     } else if (std::strcmp(el, "effect") == 0 && st.clip) {

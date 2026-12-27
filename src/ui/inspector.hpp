@@ -46,6 +46,7 @@ public:
 
 private:
     void show_page(const std::string &id);
+    void reveal_page();
     void sync();
     void sync_effects();
     void sync_gallery();

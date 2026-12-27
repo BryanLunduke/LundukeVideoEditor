@@ -42,10 +42,20 @@ public:
     bool list_view() const { return list_; }
     std::string sort_key() const { return sort_; }
 
+protected:
+    void get_preferred_height_vfunc(int &minimum_height, int &natural_height) const override;
+    void get_preferred_height_for_width_vfunc(int width, int &minimum_height, int &natural_height) const override;
+    void on_size_allocate(Gtk::Allocation &allocation) override;
+
 private:
     void rebuild();
     void rebuild_full();
     void rebuild_incremental();
+    void show_media_view(bool empty);
+    void attach_media_child(Gtk::Widget &child);
+    void reveal_stack_page();
+    void apply_tile_density();
+    void fit_stack_in_bin();
     void drop_tile(const std::string &path);
     void remember_tile(const std::string &path, Gtk::Widget *w);
     void rebuild_folders();
@@ -73,6 +83,7 @@ private:
     Gtk::SearchEntry search_;
     Gtk::Box tools_{Gtk::ORIENTATION_HORIZONTAL, 4};
     Gtk::Box folders_{Gtk::ORIENTATION_HORIZONTAL, 4};
+    Gtk::Box *filters_ = nullptr;
     Gtk::ComboBoxText sort_box_;
     Gtk::ComboBoxText filter_box_;
     Gtk::ToggleButton *fav_btn_ = nullptr;
@@ -81,6 +92,7 @@ private:
     Gtk::Button *up_btn_ = nullptr;
     Gtk::Label crumb_;
     Gtk::Label *empty_hint_ = nullptr;
+    Gtk::Widget *empty_icon_ = nullptr;
     std::string signature_;    // rebuild tiles only when the media list changes
     std::string selected_;     // path of the selected tile
     LruCache<std::string, std::pair<Glib::RefPtr<Gdk::Pixbuf>, lve::ThumbStrip>> strips_{0, std::size_t(32) << 20};
@@ -99,4 +111,5 @@ private:
     int label_filter_ = 0;
     std::string sort_ = "name";
     bool compact_ = false;
+    bool media_view_idle_ = false;
 };

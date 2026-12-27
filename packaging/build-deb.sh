@@ -53,7 +53,10 @@ export DEB_BUILD_MAINT_OPTIONS="hardening=+all"
 export CFLAGS="$(dpkg-buildflags --get CFLAGS) -fno-ident"
 export CXXFLAGS="$(dpkg-buildflags --get CXXFLAGS) -fno-ident"
 export CPPFLAGS="$(dpkg-buildflags --get CPPFLAGS)"
-export LDFLAGS="$(dpkg-buildflags --get LDFLAGS)"
+# --no-undefined catches missing symbols in our objects. Transitive system
+# libraries pulled in by libavdevice (libcaca and friends) may still have
+# unresolved ncurses symbols, so allow those shared-library leftovers.
+export LDFLAGS="$(dpkg-buildflags --get LDFLAGS) -Wl,--no-undefined -Wl,--allow-shlib-undefined"
 
 meson setup "$BUILD" --prefix=/usr --buildtype=release -Dstrip=true
 meson compile -C "$BUILD"

@@ -2,6 +2,7 @@
 #include "export_dialog.hpp"
 
 #include "../engine/export_queue.hpp"
+#include "../engine/grade.hpp"
 #include "../engine/history.hpp"
 #include "../engine/writer.hpp"
 #include "glyphs.hpp"
@@ -12,9 +13,11 @@
 
 #include <glib/gstdio.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <iomanip>
+#include <memory>
 #include <mutex>
 
 using namespace lve;
@@ -134,23 +137,56 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
     set_transient_for(parent);
     set_type_hint(Gdk::WINDOW_TYPE_HINT_DIALOG);
     set_position(Gtk::WIN_POS_CENTER_ON_PARENT);
-    set_default_size(820, 540);
-    // Never taller than the screen's work area (U1).
-    signal_realize().connect([this] {
-        auto win = get_window();
+    set_default_size(760, 520);
+    // Fit inside the screen's work area, including 800×600 (U1). The natural
+    // width can exceed the default size, so clamp again after the first map
+    // and whenever an allocation grows past the screen.
+    auto fitting = std::make_shared<bool>(false);
+    auto fit_to_workarea = [this, fitting] {
+        if (*fitting)
+            return;
         auto display = get_display();
-        if (!win || !display)
+        if (!display)
             return;
         Gdk::Rectangle wa;
-        if (auto mon = display->get_monitor_at_window(win))
+        auto win = get_window();
+        if (win) {
+            if (auto mon = display->get_monitor_at_window(win))
+                mon->get_workarea(wa);
+        } else if (auto mon = display->get_primary_monitor()) {
             mon->get_workarea(wa);
-        if (wa.get_height() > 0) {
-            int w = 0, h = 0;
-            get_size(w, h);
-            if (h > wa.get_height() - 40)
-                resize(w, std::max(360, wa.get_height() - 40));
         }
+        if (wa.get_width() <= 0 || wa.get_height() <= 0)
+            return;
+        const int max_w = std::max(480, wa.get_width() - 16);
+        const int max_h = std::max(360, wa.get_height() - 36);
+        int w = 0, h = 0;
+        get_size(w, h);
+        if (w <= 0)
+            w = 760;
+        if (h <= 0)
+            h = 520;
+        const int nw = std::min(w, max_w);
+        const int nh = std::min(h, max_h);
+        if (nw != w || nh != h) {
+            *fitting = true;
+            resize(nw, nh);
+            *fitting = false;
+        }
+        int x = 0, y = 0;
+        get_position(x, y);
+        const int nx = std::clamp(x, wa.get_x(), std::max(wa.get_x(), wa.get_x() + wa.get_width() - nw));
+        const int ny = std::clamp(y, wa.get_y(), std::max(wa.get_y(), wa.get_y() + wa.get_height() - nh));
+        if (nx != x || ny != y)
+            move(nx, ny);
+        set_size_request(std::min(480, max_w), std::min(360, max_h));
+    };
+    signal_realize().connect(fit_to_workarea);
+    signal_map().connect([fit_to_workarea] {
+        fit_to_workarea();
+        Glib::signal_idle().connect_once(fit_to_workarea);
     });
+    signal_size_allocate().connect([fit_to_workarea](Gtk::Allocation &) { fit_to_workarea(); });
     get_style_context()->add_class("lve-export");
     thumb_dispatch_.connect(sigc::mem_fun(*this, &ExportDialog::thumb_ready));
     start_thumb();
@@ -174,8 +210,13 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
         auto *n = Gtk::manage(new Gtk::Label());
         n->set_markup("<b>" + Glib::Markup::escape_text(p.name) + "</b>");
         n->set_xalign(0);
+        n->set_ellipsize(Pango::ELLIPSIZE_END);
+        n->set_max_width_chars(22);
         col->pack_start(*n, Gtk::PACK_SHRINK);
-        col->pack_start(*dim_text(p.detail), Gtk::PACK_SHRINK);
+        auto *detail = dim_text(p.detail);
+        detail->set_ellipsize(Pango::ELLIPSIZE_END);
+        detail->set_max_width_chars(28);
+        col->pack_start(*detail, Gtk::PACK_SHRINK);
         row->pack_start(*col, Gtk::PACK_EXPAND_WIDGET);
         auto *sz = Gtk::manage(new Gtk::Label());
         sz->get_style_context()->add_class("chip");
@@ -222,7 +263,7 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
         rebuild_user_presets();
     });
     left->pack_start(*savep, Gtk::PACK_SHRINK);
-    left->set_size_request(330, -1);
+    left->set_size_request(220, -1);
     setup->pack_start(*left, Gtk::PACK_SHRINK);
 
     // The settings scroll (U1: with Advanced open the dialog was 791 px tall
@@ -236,7 +277,7 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
     rsc->set_propagate_natural_height(true);
     rsc->add(*settings);
     right->pack_start(*rsc, Gtk::PACK_EXPAND_WIDGET);
-    settings->pack_start(*make_thumb(320, 180), Gtk::PACK_SHRINK);
+    settings->pack_start(*make_thumb(240, 135), Gtk::PACK_SHRINK);
     std::string base = editor_.path().empty() ? "Untitled" : Glib::path_get_basename(editor_.path());
     if (base.size() > 4 && base.substr(base.size() - 4) == ".lve")
         base = base.substr(0, base.size() - 4);
@@ -307,9 +348,12 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
     grid_.attach(*label("Loudness"), 0, r);
     grid_.attach(loudness_, 1, r++);
     // PW1: a LUT on the whole picture.
+    std::string lut_error;
+    const bool lut_ok = snapshot_.output_lut.empty() || lut_readable(snapshot_.output_lut, &lut_error);
     look_.append("project", snapshot_.output_lut.empty()
                                 ? std::string("None")
-                                : "Project LUT (" + Glib::path_get_basename(snapshot_.output_lut) + ")");
+                                : lut_ok ? "Project LUT (" + Glib::path_get_basename(snapshot_.output_lut) + ")"
+                                         : "Project LUT missing (" + Glib::path_get_basename(snapshot_.output_lut) + ")");
     if (!snapshot_.output_lut.empty())
         look_.append("none", "None");
     look_.set_active_id("project");
@@ -388,12 +432,12 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
     prog->get_style_context()->add_class("card");
     auto *pin = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 10));
     pin->set_border_width(20);
-    pin->pack_start(*make_thumb(320, 180), Gtk::PACK_SHRINK);
+    pin->pack_start(*make_thumb(280, 158), Gtk::PACK_SHRINK);
     progress_title_.get_style_context()->add_class("h1");
     progress_title_.set_xalign(0);
     progress_title_.set_ellipsize(Pango::ELLIPSIZE_MIDDLE);
     pin->pack_start(progress_title_, Gtk::PACK_SHRINK);
-    progress_.set_size_request(380, -1);
+    progress_.set_size_request(280, -1);
     pin->pack_start(progress_, Gtk::PACK_SHRINK);
     progress_text_.set_xalign(0);
     progress_text_.get_style_context()->add_class("num");
@@ -487,6 +531,7 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
     for (auto *w : std::initializer_list<Gtk::ComboBoxText *>{&format_, &size_, &fps_, &quality_, &speed_, &audio_, &range_})
         w->signal_changed().connect([this] { update_estimate(); });
     loudness_.signal_changed().connect([this] { update_estimate(); });
+    look_.signal_changed().connect([this] { update_estimate(); });
     format_.signal_changed().connect([this] { on_format(); });
     name_.signal_changed().connect([this] { update_estimate(); });
     name_.signal_activate().connect([this] { start(); });
@@ -784,6 +829,13 @@ void ExportDialog::update_estimate() {
     } else {
         status_.set_text("Saves as " + Glib::path_get_basename(s.path));
     }
+    if (s.lut_from_project && !snapshot_.output_lut.empty()) {
+        std::string lut_error;
+        if (!lut_readable(snapshot_.output_lut, &lut_error))
+            status_.set_text("The project output LUT cannot be read: " + snapshot_.output_lut +
+                             (lut_error.empty() ? std::string() : " (" + lut_error + ")") +
+                             ". Choose None, or put the .cube file back, before exporting.");
+    }
 }
 
 void ExportDialog::start() {
@@ -802,6 +854,15 @@ void ExportDialog::start() {
     if (!Glib::file_test(Glib::path_get_dirname(s.path), Glib::FILE_TEST_IS_DIR)) {
         status_.set_text("The folder does not exist.");
         return;
+    }
+    if (s.lut_from_project && !snapshot_.output_lut.empty()) {
+        std::string lut_error;
+        if (!lut_readable(snapshot_.output_lut, &lut_error)) {
+            status_.set_text("The project output LUT cannot be read: " + snapshot_.output_lut +
+                             (lut_error.empty() ? std::string() : " (" + lut_error + ")") +
+                             ". Choose None, or put the .cube file back, before exporting.");
+            return;
+        }
     }
     std::string probe_path = s.path;
     if (s.video && is_sequence_codec(s.video_codec)) {

@@ -104,6 +104,7 @@ Clip title_preset(const std::string &preset, const Project &p, Micros t, double 
     }
     if (text_scale != 1.0)
         s.size = std::max(1.0, std::round(s.size * text_scale));
+    s = framed_text(s, p.width);
     c.name = s.text.substr(0, s.text.find('\n'));
     int w = 0, h = 0;
     text_size(s, 1.0, w, h);

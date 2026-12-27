@@ -257,6 +257,12 @@ std::size_t cube_cache_entries() {
     return g_cubes.size();
 }
 
+bool lut_readable(const std::string &path, std::string *error) {
+    if (path.empty())
+        return true;
+    return bool(cached_cube(path, error));
+}
+
 std::shared_ptr<const Lut3D> cached_cube(const std::string &path, std::string *error) {
     auto &m = g_cube_mutex;
     auto &cache = g_cubes;

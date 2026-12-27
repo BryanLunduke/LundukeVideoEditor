@@ -94,18 +94,6 @@ static int pixbuf_sum(const Glib::RefPtr<Gdk::Pixbuf> &pb) {
     return s;
 }
 
-static Gtk::ScrolledWindow *find_vscroll(Gtk::Widget &root) {
-    if (auto *sc = dynamic_cast<Gtk::ScrolledWindow *>(&root)) {
-        if (sc->get_vadjustment() && sc->get_vadjustment()->get_upper() > sc->get_vadjustment()->get_page_size() + 1)
-            return sc;
-    }
-    if (auto *box = dynamic_cast<Gtk::Container *>(&root)) {
-        for (auto *ch : box->get_children())
-            if (Gtk::ScrolledWindow *f = find_vscroll(*ch))
-                return f;
-    }
-    return nullptr;
-}
 
 int main(int argc, char **argv) {
     Gtk::Main kit(argc, argv);
@@ -239,10 +227,16 @@ int main(int argc, char **argv) {
         CHECK(find_label(win, "Audio 1"));
         CHECK(widget_onscreen(find_label(win, "Audio 1"), win));
         CHECK(find_label(win, "Audio 2"));
-        Gtk::ScrolledWindow *sc = find_vscroll(win);
-        std::printf("800x600 vscroll=%d audio2_on=%d\n", int(sc != nullptr),
-                    int(widget_onscreen(find_label(win, "Audio 2"), win)));
-        if (!widget_onscreen(find_label(win, "Audio 2"), win)) {
+        Gtk::Widget *audio2 = find_label(win, "Audio 2");
+        Gtk::ScrolledWindow *sc = nullptr;
+        for (Gtk::Widget *p = audio2 ? audio2->get_parent() : nullptr; p; p = p->get_parent()) {
+            if (auto *found = dynamic_cast<Gtk::ScrolledWindow *>(p)) {
+                sc = found;
+                break;
+            }
+        }
+        std::printf("800x600 vscroll=%d audio2_on=%d\n", int(sc != nullptr), int(widget_onscreen(audio2, win)));
+        if (!widget_onscreen(audio2, win)) {
             CHECK(sc);
             if (sc) {
                 auto adj = sc->get_vadjustment();
@@ -324,7 +318,14 @@ int main(int argc, char **argv) {
         CHECK(widget_onscreen(find_label(win, "Audio 1"), win));
         CHECK(find_label(win, "Audio 2"));
         if (!widget_onscreen(find_label(win, "Audio 2"), win)) {
-            Gtk::ScrolledWindow *sc = find_vscroll(win);
+            Gtk::Widget *audio2 = find_label(win, "Audio 2");
+            Gtk::ScrolledWindow *sc = nullptr;
+            for (Gtk::Widget *p = audio2 ? audio2->get_parent() : nullptr; p; p = p->get_parent()) {
+                if (auto *found = dynamic_cast<Gtk::ScrolledWindow *>(p)) {
+                    sc = found;
+                    break;
+                }
+            }
             CHECK(sc);
             if (sc) {
                 auto adj = sc->get_vadjustment();
@@ -333,6 +334,65 @@ int main(int argc, char **argv) {
             }
         }
         CHECK(widget_onscreen(find_label(win, "Audio 2"), win));
+        win.hide();
+    }
+
+    // Live import must allocate the media tile, not leave a painted 1x1
+    // event box that ignores clicks.
+    {
+        const std::string dir = testmedia::temp_dir("lve-round4-import-XXXXXX");
+        g_setenv("LVE_CACHE_DIR", (dir + "/cache").c_str(), TRUE);
+        g_setenv("XDG_CACHE_HOME", (dir + "/xdg").c_str(), TRUE);
+        g_setenv("XDG_CONFIG_HOME", (dir + "/config").c_str(), TRUE);
+        g_mkdir_with_parents((dir + "/config").c_str(), 0755);
+        const std::string path = dir + "/clip.mp4";
+        testmedia::make_video(path, 160, 90, 15, 30, [](int n, int x, int) { return 40 + n + (x & 7); });
+
+        WindowOptions opt;
+        opt.no_recovery = true;
+        MainWindow win(opt);
+        win.set_default_size(1440, 900);
+        win.show_all();
+        pump_ms(400);
+        win.resize(1440, 900);
+        pump_ms(800);
+        win.editor().import_async(path);
+        pump_until(
+            [&] {
+                Gtk::Widget *lab = find_label(win, "clip.mp4");
+                return lab && lab->get_mapped() && lab->get_allocated_width() > 8;
+            },
+            8000);
+        Gtk::Widget *lab = find_label(win, "clip.mp4");
+        Gtk::Widget *tile = lab;
+        while (tile && !dynamic_cast<Gtk::EventBox *>(tile))
+            tile = tile->get_parent();
+        std::printf("live import tile mapped=%d alloc=%dx%d\n", tile ? int(tile->get_mapped()) : 0,
+                    tile ? tile->get_allocated_width() : -1, tile ? tile->get_allocated_height() : -1);
+        CHECK(lab);
+        CHECK(tile);
+        CHECK(tile && tile->get_mapped());
+        CHECK(tile && tile->get_allocated_width() > 40);
+        CHECK(tile && tile->get_allocated_height() > 40);
+        CHECK(widget_onscreen(tile, win));
+        const int placed = win.editor().place(path, 0);
+        CHECK(placed > 0);
+        win.editor().select(placed);
+        pump_until(
+            [&] {
+                Gtk::Widget *kind = find_label(win, "VIDEO  ·  Video 1");
+                return kind && kind->get_mapped() && kind->get_allocated_width() > 40;
+            },
+            4000);
+        Gtk::Widget *kind = find_label(win, "VIDEO  ·  Video 1");
+        Gtk::Widget *empty = find_label(win, "Nothing selected");
+        std::printf("inspector kind mapped=%d alloc=%dx%d empty_mapped=%d\n", kind ? int(kind->get_mapped()) : 0,
+                    kind ? kind->get_allocated_width() : -1, kind ? kind->get_allocated_height() : -1,
+                    empty ? int(empty->get_mapped()) : 0);
+        CHECK(kind);
+        CHECK(kind && kind->get_mapped());
+        CHECK(kind && kind->get_allocated_width() > 40);
+        CHECK(!empty || !empty->get_mapped());
         win.hide();
     }
 

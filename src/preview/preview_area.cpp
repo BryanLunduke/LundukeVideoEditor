@@ -452,6 +452,8 @@ PreviewArea::PreviewArea() {
     set_has_alpha(false);
     set_hexpand(true);
     set_vexpand(true);
+    set_halign(Gtk::ALIGN_FILL);
+    set_valign(Gtk::ALIGN_FILL);
     set_size_request(160, 72);
 }
 

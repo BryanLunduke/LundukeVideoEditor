@@ -374,6 +374,30 @@ void Inspector::show_page(const std::string &id) {
         return;
     tabs_.set_active(id);
     stack_.set_visible_child(id);
+    reveal_page();
+}
+
+void Inspector::reveal_page() {
+    // GtkStack / no-show-all cards can stay 1x1 after a clip is selected, so
+    // the inspector looks empty even though the clip details are visible.
+    Gtk::Widget *page = stack_.get_visible_child();
+    if (!page)
+        return;
+    page->show();
+    for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{&clip_head_, &size_card_, &sound_card_, &start_card_,
+                                                              &speed_card_, &anim_card_}) {
+        if (w->get_visible())
+            w->show();
+    }
+    page->queue_resize();
+    stack_.queue_resize();
+    queue_resize();
+    if (get_realized()) {
+        if (clip_head_.get_realized())
+            clip_head_.check_resize();
+        stack_.check_resize();
+        check_resize();
+    }
 }
 
 Gtk::SpinButton *Inspector::spin(double lo, double hi, double step, int digits) {
@@ -977,7 +1001,7 @@ void Inspector::build_text_tab() {
             return;
         change("Text position", [id](Project &p, Clip &c) {
             int w = 0, h = 0;
-            text_size(c.text, c.xf.scale, w, h);
+            text_size(framed_text(c.text, p.width), c.xf.scale, w, h);
             const double m = p.height * 0.06;
             if (id == "lower") {
                 c.xf.x = p.width * 0.06;
@@ -1260,6 +1284,7 @@ void Inspector::sync() {
     sync_effects();
     syncing_ = false;
     sync_gallery();
+    reveal_page();
 }
 
 void Inspector::sync_gallery() {
