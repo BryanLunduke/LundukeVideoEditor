@@ -60,6 +60,10 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
     two_up_dispatch_.connect(sigc::mem_fun(*this, &PreviewPanel::two_up_ready));
     area_.on_drawn = [this] { on_drawn(); };
     area_.set_size_request(160, 72);
+    area_.set_hexpand(true);
+    area_.set_vexpand(true);
+    area_.set_halign(Gtk::ALIGN_FILL);
+    area_.set_valign(Gtk::ALIGN_FILL);
 
     handles_.add_events(Gdk::BUTTON_PRESS_MASK | Gdk::BUTTON_RELEASE_MASK | Gdk::POINTER_MOTION_MASK);
     handles_.signal_draw().connect(sigc::mem_fun(*this, &PreviewPanel::on_overlay_draw));
@@ -68,6 +72,10 @@ PreviewPanel::PreviewPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL,
     handles_.signal_button_release_event().connect(sigc::mem_fun(*this, &PreviewPanel::on_release));
     handles_.set_can_focus(true);
     handles_.add_events(Gdk::KEY_PRESS_MASK);
+    handles_.set_hexpand(true);
+    handles_.set_vexpand(true);
+    overlay_.set_hexpand(true);
+    overlay_.set_vexpand(true);
     overlay_.add(area_);
     overlay_.add_overlay(handles_);
     // A dark rounded monitor: the picture sits inset in the panel.
@@ -339,6 +347,15 @@ void PreviewPanel::set_short(bool on) {
         return;
     short_preview_ = on;
     apply_start_density();
+    // Keep the welcome heading readable in a short pane: wrap it instead of
+    // letting the start card clip against the preview edges.
+    if (start_title_) {
+        start_title_->set_line_wrap(true);
+        start_title_->set_justify(Gtk::JUSTIFY_CENTER);
+        start_title_->set_max_width_chars(on ? 18 : 28);
+    }
+    if (start_help_)
+        start_help_->set_visible(true);
     repaint();
 }
 
@@ -772,7 +789,7 @@ bool PreviewPanel::clip_box(const Clip &c0, Box &out) {
     const Clip c = ct && ct->captions && c0.kind == ClipKind::Text ? caption_view(p, *ct, c0) : c0;
     if (c.kind == ClipKind::Text) {
         int w = 0, h = 0;
-        text_size(c.text, c.xf.scale, w, h);
+        text_size(framed_text(c.text, p.width), c.xf.scale, w, h);
         out = {c.xf.x, c.xf.y, double(w), double(h)};
         return w > 0;
     }

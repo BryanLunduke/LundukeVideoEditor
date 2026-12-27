@@ -82,7 +82,6 @@ int main() {
     set("bw", "amount", 10);
     tr.clips.push_back(c);
     p.touch();
-    Clip *clip = &p.tracks.front().clips.front();
 
     CompositorOptions o;
     o.out_format = AV_PIX_FMT_YUV420P;

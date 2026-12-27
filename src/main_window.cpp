@@ -96,6 +96,18 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     set_title("Lunduke Video Editor");
     set_default_size(1440, 900);
     set_icon_name("org.lunduke.LundukeVideoEditor");
+    // A fresh window prefers 1440×900, but an 800×600 screen must still get
+    // a fully on-screen editor rather than a clipped larger default. Leave
+    // room for the title bar: set_default_size is the client area.
+    if (auto display = Gdk::Display::get_default()) {
+        if (auto mon = display->get_primary_monitor()) {
+            Gdk::Rectangle wa;
+            mon->get_workarea(wa);
+            if (wa.get_width() > 0 && wa.get_height() > 0)
+                set_default_size(std::min(1440, std::max(640, wa.get_width() - 2)),
+                                 std::min(900, std::max(480, wa.get_height() - 28)));
+        }
+    }
 
     if (opt_.open.empty())
         editor_.reset();
@@ -123,7 +135,7 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     toolbar_scroll_.add(toolbar_);
     toolbar_row_.pack_start(toolbar_scroll_, Gtk::PACK_EXPAND_WIDGET);
     root_.pack_start(toolbar_row_, Gtk::PACK_SHRINK);
-    bin_->set_size_request(120, -1);
+    bin_->set_size_request(200, -1);
     bin_->set_compact(true);
     // FW6: the source monitor sits left of the timeline's viewer, hidden
     // until a file is opened in it.
@@ -163,8 +175,8 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     inspector_scroll_.set_propagate_natural_height(false);
     inspector_scroll_.add(*inspector_);
     top_right_.pack2(inspector_scroll_, true, true);
-    bin_scroll_.set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
-    bin_scroll_.set_min_content_width(120);
+    bin_scroll_.set_policy(Gtk::POLICY_NEVER, Gtk::POLICY_AUTOMATIC);
+    bin_scroll_.set_min_content_width(200);
     bin_scroll_.set_min_content_height(80);
     bin_scroll_.set_propagate_natural_width(false);
     bin_scroll_.set_propagate_natural_height(false);
@@ -327,6 +339,50 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     update_title();
     update_actions();
     update_status();
+    // After the WM adds decorations, shrink the client so the whole window
+    // stays inside an 800×600 work area and the status bar remains visible.
+    auto fit_on_screen = [this] {
+        auto gdkwin = get_window();
+        auto display = get_display();
+        if (!gdkwin || !display)
+            return;
+        auto mon = display->get_monitor_at_window(gdkwin);
+        if (!mon)
+            mon = display->get_primary_monitor();
+        if (!mon)
+            return;
+        Gdk::Rectangle wa, frame;
+        mon->get_workarea(wa);
+        gdkwin->get_frame_extents(frame);
+        if (wa.get_width() <= 0 || wa.get_height() <= 0)
+            return;
+        int w = 0, h = 0;
+        get_size(w, h);
+        const int overflow_w = std::max(0, frame.get_x() + frame.get_width() - (wa.get_x() + wa.get_width())) +
+                               std::max(0, wa.get_x() - frame.get_x());
+        const int overflow_h = std::max(0, frame.get_y() + frame.get_height() - (wa.get_y() + wa.get_height())) +
+                               std::max(0, wa.get_y() - frame.get_y());
+        if (overflow_w > 0 || overflow_h > 0)
+            resize(std::max(480, w - overflow_w), std::max(360, h - overflow_h));
+        int x = 0, y = 0;
+        get_position(x, y);
+        gdkwin->get_frame_extents(frame);
+        int nx = x, ny = y;
+        if (frame.get_x() < wa.get_x())
+            nx += wa.get_x() - frame.get_x();
+        if (frame.get_y() < wa.get_y())
+            ny += wa.get_y() - frame.get_y();
+        if (frame.get_x() + frame.get_width() > wa.get_x() + wa.get_width())
+            nx -= (frame.get_x() + frame.get_width()) - (wa.get_x() + wa.get_width());
+        if (frame.get_y() + frame.get_height() > wa.get_y() + wa.get_height())
+            ny -= (frame.get_y() + frame.get_height()) - (wa.get_y() + wa.get_height());
+        if (nx != x || ny != y)
+            move(nx, ny);
+    };
+    signal_map().connect([fit_on_screen] {
+        Glib::signal_idle().connect_once(fit_on_screen);
+        Glib::signal_timeout().connect_once(fit_on_screen, 80);
+    });
     // Pane sizes follow the window the first time it is laid out.
     signal_size_allocate().connect([this](Gtk::Allocation &a) {
         apply_compact_layout(a.get_width());
@@ -340,12 +396,13 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
                 clamp_panes();
         }
         last_layout_width_ = a.get_width();
-        // Short windows: keep Titles + Video 1 + Audio 1 on screen.
-        status_.set_visible(a.get_height() >= 620);
+        // 800×600 keeps the status bar; shorter windows still hide it so the
+        // first tracks stay on screen.
+        status_.set_visible(a.get_height() >= 560);
         if (preview_)
-            preview_->set_short(a.get_height() < 700);
+            preview_->set_short(a.get_height() < 640);
         if (a.get_height() < 700)
-            timeline_box_.set_size_request(-1, 384);
+            timeline_box_.set_size_request(-1, a.get_height() <= 600 ? 168 : 280);
         else
             timeline_box_.set_size_request(-1, 160);
         // Short windows always keep the first tracks on screen. A fresh
@@ -1496,6 +1553,10 @@ void MainWindow::import_files(const std::vector<std::string> &files, Micros at, 
             if (--*left == 0) {
                 if (*n)
                     hint("Imported " + count_of(std::size_t(*n), "file", "files") + (place ? " onto the timeline" : ""));
+                else if (!failed->empty())
+                    hint(failed->size() == 1 ? "Could not import that file" : "Could not import those files");
+                else
+                    hint("");
                 if (!failed->empty()) {
                     std::string list;
                     for (const auto &x : *failed)
@@ -4222,7 +4283,8 @@ void MainWindow::clamp_panes() {
 void MainWindow::restore_layout() {
     const int w = get_allocated_width(), h = get_allocated_height();
     const int inspector_min = w < 1000 ? 220 : 180;
-    const int bin = std::clamp(app_settings::get_int("bin-width", w < 900 ? 168 : 250), 80,
+    const int bin_min = w < 900 ? 292 : 310;
+    const int bin = std::clamp(std::max(bin_min, app_settings::get_int("bin-width", bin_min)), 80,
                                std::max(80, w - 120 - inspector_min));
     top_left_.set_position(bin);
     const int preview_fallback = std::max(120, w - bin - inspector_min);
@@ -4306,7 +4368,7 @@ int MainWindow::default_top_height(int h) {
     // Short windows (~800x600): keep Titles + Video 1 + Audio 1 on screen;
     // the timeline scrolls so Video 2 and Audio 2 stay reachable.
     if (get_allocated_height() < 700)
-        return std::max(80, h - std::max(need + 24, 384));
+        return std::max(200, h - std::max(need + 16, get_allocated_height() <= 600 ? 168 : 280));
     // Mid-size and larger windows: show every default track when the preview
     // can keep at least 160 px. Extra room keeps the last audio row clear of
     // the panel border after a resize.

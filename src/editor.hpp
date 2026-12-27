@@ -199,6 +199,7 @@ private:
     std::vector<std::thread> import_workers_;
     bool import_quit_ = false;
     int last_import_batch_ = 0;
+    bool import_batch_was_clean_ = true;
     sigc::connection media_flush_;
     sigc::connection import_flush_;
     sigc::connection placeholder_flush_;

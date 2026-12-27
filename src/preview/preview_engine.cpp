@@ -521,6 +521,12 @@ void PreviewEngine::run() {
         const int depth = scale >= 0.99 && snapshot_.precision > 8 ? 10 : 8;
         if (depth != comp_depth_ || snapshot_.output_lut != comp_lut_)
             rebuild = true;
+        // The compositor caches the canvas size from the project it was built
+        // with. The first imported clip can resize the project, and a stale
+        // canvas leaves the picture small while the selection handles follow
+        // the new frame.
+        if (snapshot_.width != comp_w_ || snapshot_.height != comp_h_)
+            rebuild = true;
         if (rebuild || !comp_) {
             ++rebuilds_;
             comp_depth_ = depth;
@@ -551,6 +557,8 @@ void PreviewEngine::run() {
             comp_ = std::make_unique<Compositor>(snapshot_, co);
             co.effects = false;
             before_ = std::make_unique<Compositor>(snapshot_, co);
+            comp_w_ = snapshot_.width;
+            comp_h_ = snapshot_.height;
         }
         const Micros duration = snapshot_.duration();
         const Micros frame_us = std::max<Micros>(1, snapshot_.frame_time(1));

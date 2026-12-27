@@ -95,6 +95,7 @@ switch slider { background-color: #e7ebf0; border-radius: 10px; border: none; }
 /* Segmented control */
 .seg { background-color: @lve_field; border-radius: 8px; padding: 2px; border: 1px solid @lve_border; }
 .seg button { background: transparent; border: none; border-radius: 6px; padding: 3px 12px; box-shadow: none; color: @lve_dim; font-weight: bold; min-height: 20px; }
+.lve-media-bin .seg button { padding: 2px 3px; font-size: 9pt; }
 .seg button:hover { color: @lve_text; background-color: alpha(#ffffff, 0.04); }
 .seg button:checked { background-color: #3b434c; color: #ffffff; box-shadow: 0 1px 2px rgba(0,0,0,0.35); }
 .seg button:checked label { color: #ffffff; }

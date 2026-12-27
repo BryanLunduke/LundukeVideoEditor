@@ -8,6 +8,7 @@
 #include "captions.hpp"
 #include "compositor.hpp"
 #include "effects.hpp"
+#include "grade.hpp"
 #include "stabilize.hpp"
 #include "export_queue.hpp"
 #include "media.hpp"
@@ -1158,8 +1159,10 @@ bool try_smart_copy(const Project &project, const ExportSettings &s, Micros star
             }
         }
         mux.finish();
-    } catch (const AvError &) {
+    } catch (const AvError &e) {
         g_unlink(tmp.c_str());
+        if (std::string(e.what()) == "cancelled")
+            r.cancelled = true;
         return false;
     } catch (...) {
         g_unlink(tmp.c_str());
@@ -1180,8 +1183,12 @@ bool try_smart_copy(const Project &project, const ExportSettings &s, Micros star
     r.width = project.width;
     r.height = project.height;
     r.seconds_of_video = double(end - start) / kSecond;
-    if (s.progress)
-        s.progress(1);
+    if (s.progress && !s.progress(1)) {
+        g_unlink(tmp.c_str());
+        r.cancelled = true;
+        r.smart_copy = false;
+        return false;
+    }
     return frames > 0;
 }
 
@@ -1584,6 +1591,8 @@ bool try_segment_smart(const Project &project, const ExportSettings &s, Micros s
         if (std::getenv("LVE_EXPORT_DEBUG"))
             std::fprintf(stderr, "segment smart: %s\n", e.what());
         g_unlink(tmp.c_str());
+        if (std::string(e.what()) == "cancelled")
+            r.cancelled = true;
         return false;
     } catch (...) {
         g_unlink(tmp.c_str());
@@ -1602,8 +1611,13 @@ bool try_segment_smart(const Project &project, const ExportSettings &s, Micros s
     r.width = project.width;
     r.height = project.height;
     r.seconds_of_video = double(end - start) / kSecond;
-    if (s.progress)
-        s.progress(1);
+    if (s.progress && !s.progress(1)) {
+        g_unlink(tmp.c_str());
+        r.cancelled = true;
+        r.smart_copy = false;
+        r.partial_smart = false;
+        return false;
+    }
     return frames > 0;
 }
 
@@ -1701,13 +1715,36 @@ ExportResult export_project(const Project &project, const ExportSettings &settin
         if (end - start <= 0)
             throw AvError("the timeline is empty");
 
-        if (try_smart_copy(project, s, start, end, fps_num, fps_den, tmp, r) ||
-            try_segment_smart(project, s, start, end, fps_num, fps_den, tmp, r)) {
+        const std::string want_lut = !s.lut.empty() ? s.lut : s.lut_from_project ? project.output_lut : std::string();
+        if (!want_lut.empty()) {
+            std::string lut_error;
+            if (!lut_readable(want_lut, &lut_error))
+                throw AvError("output LUT cannot be read: " + want_lut +
+                              (lut_error.empty() ? std::string() : " (" + lut_error + ")"));
+        }
+
+        if (try_smart_copy(project, s, start, end, fps_num, fps_den, tmp, r)) {
             if (g_rename(tmp.c_str(), s.path.c_str()) != 0)
                 throw AvError("cannot write " + s.path);
             r.ok = true;
             r.wall_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             r.realtime_factor = r.wall_seconds > 0 ? r.seconds_of_video / r.wall_seconds : 0;
+            return r;
+        }
+        if (r.cancelled) {
+            discard();
+            return r;
+        }
+        if (try_segment_smart(project, s, start, end, fps_num, fps_den, tmp, r)) {
+            if (g_rename(tmp.c_str(), s.path.c_str()) != 0)
+                throw AvError("cannot write " + s.path);
+            r.ok = true;
+            r.wall_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            r.realtime_factor = r.wall_seconds > 0 ? r.seconds_of_video / r.wall_seconds : 0;
+            return r;
+        }
+        if (r.cancelled) {
+            discard();
             return r;
         }
 

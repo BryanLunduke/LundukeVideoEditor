@@ -629,7 +629,7 @@ const AVFrame *Compositor::still(const Clip &clip) {
     char buf[128];
     int tw = 0, th = 0;
     if (clip.kind == ClipKind::Text) {
-        const TextStyle &s = clip.text;
+        const TextStyle s = framed_text(clip.text, project_.width);
         std::snprintf(buf, sizeof buf, "T|%.4f|%.3f|%d%d%d|%08x%08x%.2f%d%d%08x%08x%d|", opt_.scale * clip.xf.scale,
                       s.size, s.bold, s.italic, s.align, s.color, s.outline, s.outline_width, s.shadow, s.box,
                       s.box_color, s.accent, s.padding);
@@ -652,8 +652,9 @@ const AVFrame *Compositor::still(const Clip &clip) {
     auto it = stills_.find(clip.id);
     if (it != stills_.end() && it->second.first == key)
         return it->second.second.get();
-    FramePtr f = clip.kind == ClipKind::Text ? render_text(clip.text, opt_.scale * clip.xf.scale)
-                                              : load_image(clip.path, 1.0, tw, th);
+    FramePtr f = clip.kind == ClipKind::Text
+                     ? render_text(framed_text(clip.text, project_.width), opt_.scale * clip.xf.scale)
+                     : load_image(clip.path, 1.0, tw, th);
     const AVFrame *raw = f.get();
     stills_[clip.id] = {key, std::move(f)};
     return raw;

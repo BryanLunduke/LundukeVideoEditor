@@ -601,6 +601,8 @@ void Editor::import_async(const std::string &path, const std::function<void(bool
 void Editor::import_async_many(const std::vector<std::string> &paths,
                                const std::function<void(const std::string &, bool, std::string)> &done) {
     bool added = false;
+    if (!import_pending())
+        import_batch_was_clean_ = !dirty();
     for (const auto &path : paths) {
         const std::string canon = canonical_media_path(path);
         const MediaItem *have = project.media_item(path);
@@ -721,15 +723,25 @@ void Editor::apply_imported(std::vector<ImportDone> done) {
         ok_items.push_back(succeeded.back().first);
     }
     if (!failed.empty()) {
-        edit(failed.size() == 1 ? "Import failed" : "Import failed (" + std::to_string(failed.size()) + " files)",
-             [&](Project &p) {
-                 for (const auto &f : failed) {
-                     p.media.erase(std::remove_if(p.media.begin(), p.media.end(),
-                                                  [&](const MediaItem &m) { return m.path == f.first.path && m.pending; }),
-                                   p.media.end());
-                 }
-                 return true;
-             });
+        // Drop the pending stub without an undo step. A failed import is not
+        // a project edit: a clean saved project stays clean.
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (const auto &f : failed) {
+                project.media.erase(std::remove_if(project.media.begin(), project.media.end(),
+                                                   [&](const MediaItem &m) { return m.path == f.first.path && m.pending; }),
+                                    project.media.end());
+            }
+            if (ok_items.empty() && import_batch_was_clean_) {
+                // The pending stub was never a saved edit. Restore the
+                // revision the clean project had before the import started.
+                project.restore_revision(saved_revision_);
+                autosaved_revision_ = saved_revision_;
+            } else if (ok_items.empty()) {
+                project.touch();
+            }
+        }
+        notify_changed();
         for (auto &f : failed)
             for (auto &cb : f.second)
                 if (cb)

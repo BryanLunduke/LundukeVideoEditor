@@ -9,7 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
+#include <cstdio>
 #include <memory>
 #include <set>
 
@@ -83,16 +83,21 @@ void draw_transition(const Cairo::RefPtr<Cairo::Context> &cr, TransitionType typ
 
 MediaBin::MediaBin(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 6), editor_(editor) {
     get_style_context()->add_class("lve-media-bin");
-    set_margin_start(8);
-    set_margin_end(8);
-    set_margin_top(8);
+    set_margin_start(6);
+    set_margin_end(6);
+    set_margin_top(6);
 
     tabs_.add_item("media", "Media", "Your imported clips, music and pictures");
     tabs_.add_item("titles", "Titles", "Ready-made titles: drag one onto the timeline");
     tabs_.add_item("transitions", "Transitions", "Drag onto a cut between two clips");
     tabs_.set_active("media");
     tabs_.set_hexpand(true);
-    pack_start(tabs_, Gtk::PACK_SHRINK);
+    tabs_.set_homogeneous(true);
+    for (auto *ch : tabs_.get_children()) {
+        ch->set_hexpand(true);
+        ch->set_halign(Gtk::ALIGN_FILL);
+    }
+    pack_start(tabs_, Gtk::PACK_EXPAND_WIDGET);
 
     // Media page.
     auto *top = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
@@ -162,10 +167,10 @@ MediaBin::MediaBin(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 6), edi
     tools_.pack_start(*fav_btn_, Gtk::PACK_SHRINK);
     tools_.pack_start(*list_btn_, Gtk::PACK_SHRINK);
     media_page_.pack_start(tools_, Gtk::PACK_SHRINK);
-    auto *filters = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
-    filters->pack_start(sort_box_, Gtk::PACK_EXPAND_WIDGET);
-    filters->pack_start(filter_box_, Gtk::PACK_EXPAND_WIDGET);
-    media_page_.pack_start(*filters, Gtk::PACK_SHRINK);
+    filters_ = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
+    filters_->pack_start(sort_box_, Gtk::PACK_EXPAND_WIDGET);
+    filters_->pack_start(filter_box_, Gtk::PACK_EXPAND_WIDGET);
+    media_page_.pack_start(*filters_, Gtk::PACK_SHRINK);
     media_page_.pack_start(crumb_, Gtk::PACK_SHRINK);
     folders_.set_halign(Gtk::ALIGN_START);
     media_page_.pack_start(folders_, Gtk::PACK_SHRINK);
@@ -180,15 +185,24 @@ MediaBin::MediaBin(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 6), edi
         fb->set_valign(Gtk::ALIGN_START);
     }
     media_scroll_.add(media_box_);
+    // Window show_all() must not reveal the grid while the bin is empty, or
+    // the empty card is pushed below the visible pane. Live import shows the
+    // scroll explicitly and then allocates it.
+    media_scroll_.set_no_show_all(true);
     media_list_.set_selection_mode(Gtk::SELECTION_NONE);
     titles_scroll_.add(titles_box_);
     transitions_scroll_.add(transitions_box_);
     for (auto *sc : {&media_scroll_, &titles_scroll_, &transitions_scroll_}) {
         sc->set_policy(Gtk::POLICY_NEVER, Gtk::POLICY_AUTOMATIC);
-        sc->set_min_content_height(40);
+        sc->set_min_content_height(80);
         sc->set_propagate_natural_height(false);
-        sc->set_size_request(-1, 40);
+        sc->set_size_request(-1, 80);
+        sc->set_vexpand(true);
+        sc->set_hexpand(true);
     }
+    media_page_.set_vexpand(true);
+    media_page_.set_size_request(-1, 60);
+    media_scroll_.set_vexpand(true);
     media_page_.pack_start(media_scroll_, Gtk::PACK_EXPAND_WIDGET);
 
     // Empty state.
@@ -197,6 +211,7 @@ MediaBin::MediaBin(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 6), edi
     empty_.get_style_context()->add_class("empty-state");
     auto *icon = Gtk::manage(new glyph::Icon("import", 36));
     icon->set_color(theme::kAccentHi.r, theme::kAccentHi.g, theme::kAccentHi.b);
+    empty_icon_ = icon;
     empty_.pack_start(*icon, Gtk::PACK_SHRINK);
     auto *h = Gtk::manage(new Gtk::Label("No media yet"));
     h->get_style_context()->add_class("h2");
@@ -213,16 +228,24 @@ MediaBin::MediaBin(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 6), edi
     empty_.show_all();
     empty_.set_no_show_all(true);
     media_scroll_.show_all();
-    media_scroll_.set_no_show_all(true);
     media_page_.pack_start(empty_, Gtk::PACK_EXPAND_WIDGET);
+    tabs_.set_homogeneous(true);
 
     stack_.add(media_page_, "media");
     stack_.add(titles_scroll_, "titles");
     stack_.add(transitions_scroll_, "transitions");
+    // Hidden pages keep the visible page's size so their scrollers are not
+    // mistaken for the timeline scroller, and a newly shown page is already
+    // allocated instead of staying 1x1.
+    stack_.set_homogeneous(true);
+    stack_.set_vexpand(true);
     stack_.set_transition_type(theme::animations() ? Gtk::STACK_TRANSITION_TYPE_CROSSFADE
                                                    : Gtk::STACK_TRANSITION_TYPE_NONE);
     stack_.set_transition_duration(120);
-    tabs_.signal_changed.connect([this](const std::string &id) { stack_.set_visible_child(id); });
+    tabs_.signal_changed.connect([this](const std::string &id) {
+        stack_.set_visible_child(id);
+        reveal_stack_page();
+    });
     pack_start(stack_, Gtk::PACK_EXPAND_WIDGET);
 
     build_titles();
@@ -277,12 +300,113 @@ Gtk::Widget *MediaBin::tile_widget(const std::string &path) const {
     return it == tiles_.end() ? nullptr : it->second;
 }
 
+void MediaBin::get_preferred_height_vfunc(int &minimum_height, int &natural_height) const {
+    Gtk::Box::get_preferred_height_vfunc(minimum_height, natural_height);
+    // The outer bin scroller can shrink the pane. Keep the reported minimum
+    // small, and leave the natural height honest so a live-import tile is
+    // not laid out below a pane that thinks the bin already fits.
+    minimum_height = std::min(minimum_height, 72);
+}
+
+void MediaBin::get_preferred_height_for_width_vfunc(int width, int &minimum_height, int &natural_height) const {
+    Gtk::Box::get_preferred_height_for_width_vfunc(width, minimum_height, natural_height);
+    minimum_height = std::min(minimum_height, 72);
+}
+
 void MediaBin::refresh() {
     signature_.clear();
     rebuild();
 }
 
+void MediaBin::apply_tile_density() {
+    const int tw = compact_ ? 92 : kTileW;
+    const int th = compact_ ? 52 : kTileH;
+    auto walk = [&](Gtk::FlowBox &fb) {
+        for (auto *child : fb.get_children()) {
+            Gtk::Widget *inner = child;
+            if (auto *fbchild = dynamic_cast<Gtk::FlowBoxChild *>(child))
+                inner = fbchild->get_child();
+            auto *ev = dynamic_cast<Gtk::EventBox *>(inner);
+            if (!ev)
+                continue;
+            auto *box = dynamic_cast<Gtk::Box *>(ev->get_child());
+            if (!box)
+                continue;
+            for (auto *ch : box->get_children()) {
+                if (auto *img = dynamic_cast<Gtk::DrawingArea *>(ch)) {
+                    int cw = 0, chh = 0;
+                    img->get_size_request(cw, chh);
+                    if (cw != tw || chh != th)
+                        img->set_size_request(tw, th);
+                }
+                if (auto *lab = dynamic_cast<Gtk::Label *>(ch)) {
+                    if (lab->get_style_context()->has_class("tile-meta") ||
+                        lab->get_style_context()->has_class("tile-name")) {
+                        if (lab->get_visible() == compact_)
+                            lab->set_visible(!compact_);
+                    }
+                }
+            }
+        }
+    };
+    walk(media_box_);
+    walk(titles_box_);
+    walk(transitions_box_);
+    titles_box_.queue_resize();
+    transitions_box_.queue_resize();
+    titles_scroll_.queue_resize();
+    transitions_scroll_.queue_resize();
+}
+
+void MediaBin::fit_stack_in_bin() {
+    if (!get_realized() || get_allocated_height() < 16)
+        return;
+    int sx = 0, sy = 0;
+    if (!stack_.translate_coordinates(*this, 0, 0, sx, sy))
+        return;
+    const int avail = get_allocated_height() - sy;
+    if (avail < 24)
+        return;
+    Gtk::Allocation sa = stack_.get_allocation();
+    if (sa.get_height() <= avail)
+        return;
+    sa.set_height(avail);
+    stack_.size_allocate(sa);
+}
+
+void MediaBin::on_size_allocate(Gtk::Allocation &allocation) {
+    Gtk::Box::on_size_allocate(allocation);
+    fit_stack_in_bin();
+}
+
+void MediaBin::reveal_stack_page() {
+    // GtkStack leaves a page that was hidden at realize at 1x1. Switching
+    // tabs does not change the bin's size, so ask GTK to allocate the newly
+    // shown page through the normal hierarchy. Manual size_allocate left
+    // tiles painted but 1x1 for input.
+    if (Gtk::Widget *page = stack_.get_visible_child()) {
+        page->show();
+        // show_all() on the media page would reveal the folder tools and
+        // filters that compact layout hid, and it can cover the empty card.
+        if (page == &media_page_) {
+            const bool empty = editor_.project.media.empty() && editor_.project.folders.empty();
+            show_media_view(empty);
+            set_compact(compact_);
+        } else {
+            page->show_all();
+        }
+        page->queue_resize();
+    }
+    stack_.queue_resize();
+    queue_resize();
+    if (get_realized()) {
+        stack_.check_resize();
+        check_resize();
+    }
+}
+
 void MediaBin::set_compact(bool on) {
+    const bool changed = compact_ != on;
     compact_ = on;
     const int n = on ? 1 : 2;
     for (auto *fb : {&media_box_, &titles_box_, &transitions_box_})
@@ -290,17 +414,29 @@ void MediaBin::set_compact(bool on) {
     search_.set_width_chars(on ? 6 : 12);
     if (folder_btn_)
         folder_btn_->set_tooltip_text("New folder");
-    (void)on;
     if (empty_hint_)
         empty_hint_->set_max_width_chars(on ? 12 : 24);
     for (auto *ch : tabs_.get_children()) {
         if (auto *b = dynamic_cast<Gtk::ToggleButton *>(ch)) {
             const std::string t = b->get_label();
-            if (t == "Transitions" || t == "Trans.")
-                b->set_label(on ? "Trans." : "Transitions");
+            if (t == "Transitions" || t == "Trans." || t == "Cuts") {
+                // set_compact runs on every window allocate. Replacing the
+                // label each time left the new GtkLabel at 1x1, so the
+                // Transitions tab stayed blank even when the bin was wide.
+                // Keep the full name. The default bin is wide enough for
+                // Media, Titles and Transitions once the label is allowed
+                // to allocate.
+                const char *want = "Transitions";
+                if (t != want)
+                    b->set_label(want);
+                if (Gtk::Widget *lab = b->get_child()) {
+                    lab->set_visible(true);
+                    lab->show();
+                }
+            }
         }
     }
-    set_size_request(on ? 120 : 140, -1);
+    set_size_request(on ? 200 : 220, -1);
     auto hide_lab = [on](Gtk::Widget *w) {
         auto *btn = dynamic_cast<Gtk::Button *>(w);
         if (!btn)
@@ -314,17 +450,29 @@ void MediaBin::set_compact(bool on) {
     hide_lab(folder_btn_);
     hide_lab(fav_btn_);
     hide_lab(list_btn_);
-    empty_.set_spacing(on ? 4 : 8);
+    empty_.set_spacing(on ? 2 : 8);
+    // A short bin cannot centre the empty card; keep "No media yet" under the tools.
+    empty_.set_valign(on ? Gtk::ALIGN_START : Gtk::ALIGN_CENTER);
+    if (empty_icon_)
+        empty_icon_->set_visible(!on);
     media_page_.set_spacing(on ? 2 : 6);
-    for (auto *sc : {&media_scroll_, &titles_scroll_, &transitions_scroll_})
-        sc->set_size_request(-1, on ? 40 : 80);
+    for (auto *sc : {&media_scroll_, &titles_scroll_, &transitions_scroll_}) {
+        sc->set_min_content_height(on ? 52 : 80);
+        sc->set_size_request(-1, on ? 52 : 80);
+    }
     sort_box_.set_visible(!on);
     filter_box_.set_visible(!on);
+    if (filters_)
+        filters_->set_visible(!on);
     crumb_.set_visible(!on);
+    // A short bin cannot also hold the folder tools and still show a tile.
+    tools_.set_visible(!on);
     if (empty_hint_)
         empty_hint_->set_visible(!on);
-    stack_.set_size_request(-1, on ? 80 : -1);
-    set_size_request(on ? 120 : 140, on ? 120 : -1);
+    stack_.set_size_request(-1, on ? 64 : -1);
+    set_size_request(on ? 200 : 220, on ? 96 : -1);
+    if (changed)
+        apply_tile_density();
 }
 
 void MediaBin::make_draggable(Gtk::Widget &w, const std::string &payload) {
@@ -739,24 +887,91 @@ void MediaBin::rebuild_full() {
         ++tiles_created_;
     }
     const bool empty = editor_.project.media.empty() && editor_.project.folders.empty();
-    empty_.set_visible(empty);
-    media_scroll_.set_visible(!empty);
+    show_media_view(empty);
     if (list_) {
-        if (media_scroll_.get_child() != &media_list_) {
-            media_scroll_.remove();
-            media_scroll_.add(media_list_);
-        }
+        attach_media_child(media_list_);
         media_list_.show_all();
     } else {
-        if (media_scroll_.get_child() != &media_box_) {
-            media_scroll_.remove();
-            media_scroll_.add(media_box_);
-        }
+        attach_media_child(media_box_);
         media_box_.show_all();
     }
-    media_page_.show_all();
+    show_media_view(empty);
+    apply_tile_density();
     media_page_.queue_resize();
-    media_page_.queue_draw();
+}
+
+void MediaBin::attach_media_child(Gtk::Widget &child) {
+    // Gtk::ScrolledWindow::get_child() is the viewport, not the grid. Comparing
+    // it with media_box_ always failed, so every rebuild tore the viewport
+    // down and the live-import tile never stayed mapped in the bin.
+    Gtk::Widget *cur = media_scroll_.get_child();
+    if (auto *vp = dynamic_cast<Gtk::Viewport *>(cur))
+        cur = vp->get_child();
+    if (cur == &child)
+        return;
+    if (media_scroll_.get_child())
+        media_scroll_.remove();
+    media_scroll_.add(child);
+}
+
+void MediaBin::show_media_view(bool empty) {
+    // Show the chosen child and its descendants, then ask the page to
+    // allocate and redraw. A live import used to leave the grid unmapped.
+    if (empty) {
+        media_scroll_.hide();
+        empty_.show();
+        empty_.show_all();
+        if (empty_icon_)
+            empty_icon_->set_visible(!compact_);
+        if (empty_hint_)
+            empty_hint_->set_visible(!compact_);
+        tools_.set_visible(!compact_);
+    } else {
+        tools_.set_visible(!compact_);
+        empty_.hide();
+        media_scroll_.set_vexpand(true);
+        media_scroll_.show();
+        media_scroll_.show_all();
+        if (Gtk::Widget *child = media_scroll_.get_child())
+            child->show_all();
+        for (auto *ch : media_box_.get_children())
+            ch->show_all();
+    }
+    media_scroll_.queue_resize();
+    media_page_.queue_resize();
+    stack_.queue_resize();
+    queue_resize();
+    // Showing a no-show-all scroller does not always reallocate the page.
+    // check_resize lets GTK give the grid its real size so tiles can be clicked.
+    if (media_page_.get_realized())
+        media_page_.check_resize();
+    if (stack_.get_realized())
+        stack_.check_resize();
+    if (get_realized())
+        check_resize();
+    // One idle pass lets a live import allocate the grid. Do not call
+    // show_media_view() from that idle: it would schedule itself forever
+    // and stall the preview draw.
+    if (!media_view_idle_) {
+        media_view_idle_ = true;
+        Glib::signal_idle().connect_once([this] {
+            media_view_idle_ = false;
+            if (editor_.project.media.empty() && editor_.project.folders.empty())
+                return;
+            media_scroll_.show();
+            media_scroll_.show_all();
+            media_box_.show_all();
+            media_list_.show_all();
+            media_box_.queue_resize();
+            media_list_.queue_resize();
+            media_page_.queue_resize();
+            media_scroll_.queue_resize();
+            queue_resize();
+            if (media_page_.get_realized())
+                media_page_.check_resize();
+            apply_tile_density();
+        });
+    }
 }
 
 void MediaBin::rebuild_incremental() {
@@ -796,20 +1011,12 @@ void MediaBin::rebuild_incremental() {
     }
 
     // Re-pack in sort order without destroying unchanged tiles.
-    // FlowBox wraps each tile in a FlowBoxChild, so remove the inner widget.
+    // FlowBox/ListBox wrap each tile; remove the wrapper so an empty
+    // FlowBoxChild cannot stay behind after a live import refresh.
     auto unpack = [](Gtk::Container &box) {
         auto kids = box.get_children();
-        for (auto *c : kids) {
-            if (auto *fbc = dynamic_cast<Gtk::FlowBoxChild *>(c)) {
-                if (Gtk::Widget *inner = fbc->get_child())
-                    box.remove(*inner);
-            } else if (auto *lbr = dynamic_cast<Gtk::ListBoxRow *>(c)) {
-                if (Gtk::Widget *inner = lbr->get_child())
-                    box.remove(*inner);
-            } else {
-                box.remove(*c);
-            }
-        }
+        for (auto *c : kids)
+            box.remove(*c);
     };
     unpack(media_box_);
     unpack(media_list_);
@@ -825,26 +1032,18 @@ void MediaBin::rebuild_incremental() {
             media_box_.add(*w);
         w->show_all();
     }
+    apply_tile_density();
 
     const bool empty = editor_.project.media.empty() && editor_.project.folders.empty();
-    empty_.set_visible(empty);
-    media_scroll_.set_visible(!empty);
     if (list_) {
-        if (media_scroll_.get_child() != &media_list_) {
-            media_scroll_.remove();
-            media_scroll_.add(media_list_);
-        }
+        attach_media_child(media_list_);
         media_list_.show_all();
     } else {
-        if (media_scroll_.get_child() != &media_box_) {
-            media_scroll_.remove();
-            media_scroll_.add(media_box_);
-        }
+        attach_media_child(media_box_);
         media_box_.show_all();
     }
-    media_page_.show_all();
+    show_media_view(empty);
     media_page_.queue_resize();
-    media_page_.queue_draw();
 }
 
 void MediaBin::build_titles() {
@@ -919,6 +1118,7 @@ void MediaBin::build_titles() {
         titles_box_.add(*ev);
     }
     titles_box_.show_all();
+    apply_tile_density();
 }
 
 void MediaBin::build_transitions() {
@@ -991,6 +1191,7 @@ void MediaBin::build_transitions() {
         transitions_box_.add(*ev);
     }
     transitions_box_.show_all();
+    apply_tile_density();
 }
 
 void MediaBin::make_folder_drop(Gtk::Widget &w, int folder) {

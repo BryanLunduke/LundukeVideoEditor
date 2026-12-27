@@ -74,8 +74,9 @@ struct TextStyle {
     int padding = 18;
     TextAnim anim_in = TextAnim::Fade;
     TextAnim anim_out = TextAnim::Fade;
-    // Not saved with a clip; set for captions: every line the same size
-    // (no title line) and wrapped at this width (project pixels, 0 = none).
+    // even_lines is set for captions (every line the same size, no title
+    // line). wrap is the layout width in project pixels (0 = none / default
+    // title wrap at render time) and is saved with the clip.
     bool even_lines = false;
     int wrap = 0;
 };
@@ -631,6 +632,9 @@ public:
     // Revisions come from one process-wide counter, so a project restored by
     // undo never reuses a number a cache has seen for other content.
     void touch();
+    // Put back a revision after a transient change that is not an edit, such
+    // as rolling back a failed import on a project that was clean.
+    void restore_revision(std::uint64_t rev) { revision_ = rev; }
     int next_id() const { return next_id_; }
     void set_next_id(int id) { next_id_ = std::max(next_id_, id); }
     // Check the invariants (sorted, no overlaps, valid links). Empty = good.
