@@ -844,6 +844,39 @@ test_qa_1105 = executable(
 )
 test('qa_1105', test_qa_1105, timeout: 180)
 
+# 1.1.0-6: inspector pages fit without horizontal scrolling.
+test_qa_1106 = executable(
+  'test_qa_1106',
+  files(
+    'tests/test_qa_1106.cpp',
+    'src/editor.cpp',
+    'src/main_window.cpp',
+    'src/preview/audio_output.cpp',
+    'src/preview/source_sound.cpp',
+    'src/preview/recorder.cpp',
+    'src/preview/preview_engine.cpp',
+    'src/preview/preview_area.cpp',
+    'src/ui/timeline_view.cpp',
+    'src/ui/media_bin.cpp',
+    'src/ui/inspector.cpp',
+    'src/ui/colour_panel.cpp',
+    'src/ui/preview_panel.cpp',
+    'src/ui/export_dialog.cpp',
+    'src/ui/scopes_window.cpp',
+    'src/ui/source_monitor.cpp',
+    'src/ui/theme.cpp',
+    'src/ui/glyphs.cpp',
+    'src/ui/widgets.cpp',
+    'src/ui/render_util.cpp',
+  ),
+  dependencies: [gtkmm_dep, gdk_x11_dep, engine_dep, avdevice_dep, epoxy_dep, thread_dep],
+  cpp_args: app_cpp_args,
+  install: false,
+)
+test('qa_1106', find_program('xvfb-run'),
+  args: ['-a', '-s', '-screen 0 1600x1000x24', test_qa_1106.full_path()],
+  depends: test_qa_1106, timeout: 90)
+
 # Switching sequences is not an undo step.
 test_sequence_switch = executable(
   'test_sequence_switch',

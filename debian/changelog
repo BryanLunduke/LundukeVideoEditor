@@ -1,3 +1,10 @@
+lunduke-video-editor (1.1.0-6) unstable; urgency=medium
+
+  * Fit the inspector Clip, Text, Effects and Colour pages to the pane
+    so controls stay readable without sideways scrolling.
+
+ -- LCOS <lcos@lunduke.com>  Tue, 29 Dec 2026 14:40:00 +0000
+
 lunduke-video-editor (1.1.0-5) unstable; urgency=medium
 
   * Keep neighbour-capped nested clips from overlapping at slow and

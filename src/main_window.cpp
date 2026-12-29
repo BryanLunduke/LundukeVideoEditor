@@ -90,6 +90,17 @@ bool is_text_widget(Gtk::Widget *w) {
     return w && (GTK_IS_EDITABLE(w->gobj()) || GTK_IS_TEXT_VIEW(w->gobj()));
 }
 
+// GtkPaned handles sit between the panes, so a split computed from the
+// window width alone leaves the inspector about 10 px short.
+int paned_handle_width(Gtk::Paned &p) {
+    if (auto win = p.get_handle_window()) {
+        const int hw = win->get_width();
+        if (hw > 0)
+            return hw;
+    }
+    return 5;
+}
+
 }  // namespace
 
 MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
@@ -172,7 +183,7 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     monitors_.pack2(*preview_, true, false);
     top_right_.pack1(monitors_, true, false);
     inspector_scroll_.set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
-    inspector_scroll_.set_min_content_width(200);
+    inspector_scroll_.set_min_content_width(220);
     inspector_scroll_.set_min_content_height(80);
     inspector_scroll_.set_propagate_natural_width(false);
     inspector_scroll_.set_propagate_natural_height(false);
@@ -4369,14 +4380,17 @@ void MainWindow::clamp_panes() {
     const int w = std::max(1, get_allocated_width());
     // Use the window width, not a stale paned allocation: after a shrink from
     // 1440 to 800 the old preview divider would otherwise crush the inspector.
-    const int inspector_min = w < 1000 ? 220 : 250;
+    const int inspector_min = w < 1000 ? 220 : 310;
     const int preview_min = 120;
-    const int bin_max = std::max(80, w - preview_min - inspector_min);
+    const int handles = paned_handle_width(top_left_) + paned_handle_width(top_right_);
+    const int bin_max = std::max(80, w - preview_min - inspector_min - handles);
     const int bin = std::clamp(top_left_.get_position(), 80, bin_max);
     if (bin != top_left_.get_position())
         top_left_.set_position(bin);
-    const int right_w = std::max(1, w - bin);
-    const int preview = std::clamp(top_right_.get_position(), preview_min, std::max(preview_min, right_w - inspector_min));
+    const int right_alloc = top_right_.get_allocated_width();
+    const int right_w = right_alloc > 1 ? right_alloc : std::max(1, w - bin - paned_handle_width(top_left_));
+    const int preview = std::clamp(top_right_.get_position(), preview_min,
+                                   std::max(preview_min, right_w - inspector_min - paned_handle_width(top_right_)));
     if (preview != top_right_.get_position())
         top_right_.set_position(preview);
     const int vh = std::max(1, vertical_.get_allocated_height());
@@ -4387,14 +4401,19 @@ void MainWindow::clamp_panes() {
 
 void MainWindow::restore_layout() {
     const int w = get_allocated_width(), h = get_allocated_height();
-    const int inspector_min = w < 1000 ? 220 : 250;
+    const int inspector_min = w < 1000 ? 220 : 310;
+    // Default a little wider than the old 250 px pane so reflowed pages fit,
+    // while the preview stays the large centre view. A saved preview width
+    // is kept when it still leaves the inspector at least inspector_min.
+    const int inspector_default = w < 1000 ? inspector_min : 320;
+    const int handles = paned_handle_width(top_left_) + paned_handle_width(top_right_);
     const int bin_min = w < 900 ? 292 : 310;
     const int bin = std::clamp(std::max(bin_min, app_settings::get_int("bin-width", bin_min)), 80,
-                               std::max(80, w - 120 - inspector_min));
+                               std::max(80, w - 120 - inspector_min - handles));
     top_left_.set_position(bin);
-    const int preview_fallback = std::max(120, w - bin - inspector_min);
+    const int preview_fallback = std::max(120, w - bin - inspector_default - handles);
     top_right_.set_position(std::clamp(app_settings::get_int("preview-width", preview_fallback), 120,
-                                       std::max(120, w - bin - inspector_min)));
+                                       std::max(120, w - bin - inspector_min - handles)));
     const int saved_top = app_settings::get_int("top-height", -1);
     use_default_split_ = saved_top < 0;
     place_vertical_split(std::clamp(saved_top >= 0 ? saved_top : (h < 700 ? default_top_height(std::max(h, 1)) : int(h * 0.52)),
@@ -4531,7 +4550,7 @@ void MainWindow::reset_divider(Gtk::Paned &p) {
     if (&p == &top_left_)
         p.set_position(250);
     else if (&p == &top_right_)
-        p.set_position(std::max(300, top_right_.get_allocated_width() - 380));
+        p.set_position(std::max(300, top_right_.get_allocated_width() - 380 - paned_handle_width(top_right_)));
     else {
         use_default_split_ = true;
         app_settings::set_int("top-height", -1);

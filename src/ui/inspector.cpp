@@ -114,7 +114,7 @@ const std::uint32_t kSwatches[] = {0xff39ff14, 0xff2fb344, 0xffffffff, 0xfff5d76
 Inspector::Inspector(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8), editor_(editor) {
     thumb_dispatch_.connect(sigc::mem_fun(*this, &Inspector::thumbs_ready));
     get_style_context()->add_class("lve-inspector");
-    set_size_request(250, -1);
+    set_size_request(300, -1);
     tabs_.add_item("clip", "Clip", "Size, position, sound and how the clip starts");
     text_tab_ = tabs_.add_item("text", "Text", "The title's words, look and animation");
     tabs_.add_item("effects", "Effects", "Colour, blur and sound effects for this clip");
@@ -183,7 +183,7 @@ Inspector::Inspector(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8), e
 }
 
 void Inspector::set_compact(bool on) {
-    set_size_request(on ? 200 : 250, -1);
+    set_size_request(on ? 200 : 300, -1);
     tabs_.set_margin_start(on ? 4 : 8);
     tabs_.set_margin_end(on ? 4 : 8);
 }
@@ -660,10 +660,11 @@ void Inspector::build_clip_tab() {
         const int v = std::atoi(smooth_.get_active_id().c_str());
         change("Smooth slow motion", [v](Project &, Clip &c) { c.interp.motion = v; });
     });
-    auto *smooth_row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
-    smooth_row->pack_start(*row_label("Smooth slow motion"), Gtk::PACK_SHRINK);
-    smooth_row->pack_start(smooth_, Gtk::PACK_EXPAND_WIDGET);
-    spb.pack_start(*smooth_row, Gtk::PACK_SHRINK);
+    // Label above the combo: the old side-by-side row was the Clip page's
+    // widest control and clipped "Off" in a 250 px inspector.
+    fit_combo(smooth_, 12);
+    spb.pack_start(*row_label("Smooth slow motion"), Gtk::PACK_SHRINK);
+    spb.pack_start(smooth_, Gtk::PACK_SHRINK);
     smooth_note_.set_xalign(0);
     smooth_note_.set_line_wrap(true);
     smooth_note_.set_max_width_chars(18);
@@ -761,6 +762,7 @@ void Inspector::build_clip_tab() {
     start_type_.append("cut", "Cut");
     for (int i = 0; i < kTransitionTypes; ++i)
         start_type_.append(transition_key(TransitionType(i)), transition_name(TransitionType(i)));
+    fit_combo(start_type_, 12);
     start_type_.set_tooltip_text("How this clip takes over from the clip right before it");
     start_type_.signal_changed().connect([this] {
         if (syncing_)
@@ -858,7 +860,13 @@ void Inspector::build_text_tab() {
     }
     look->body().pack_start(*lf, Gtk::PACK_SHRINK);
     look->body().pack_start(*cap_label("TEXT COLOUR"), Gtk::PACK_SHRINK);
-    auto *sw = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
+    auto *sw = Gtk::manage(new Gtk::FlowBox());
+    sw->set_selection_mode(Gtk::SELECTION_NONE);
+    sw->set_min_children_per_line(4);
+    sw->set_max_children_per_line(9);
+    sw->set_column_spacing(4);
+    sw->set_row_spacing(4);
+    sw->set_homogeneous(false);
     for (std::uint32_t argb : kSwatches) {
         auto *b = Gtk::manage(new Gtk::Button());
         b->get_style_context()->add_class("swatch");
@@ -879,11 +887,11 @@ void Inspector::build_text_tab() {
         std::snprintf(tip, sizeof tip, "#%06x", unsigned(argb & 0xffffff));
         b->set_tooltip_text(argb == 0xff39ff14 ? "LCOS green" : argb == 0xff2fb344 ? "LCOS green (soft)" : tip);
         b->signal_clicked().connect([this, argb] { change("Text colour", [argb](Project &, Clip &c) { c.text.color = argb; }); });
-        sw->pack_start(*b, Gtk::PACK_SHRINK);
+        sw->add(*b);
     }
     color_.set_use_alpha(true);
     color_.set_tooltip_text("Any colour");
-    sw->pack_end(color_, Gtk::PACK_SHRINK);
+    sw->add(color_);
     look->body().pack_start(*sw, Gtk::PACK_SHRINK);
     color_.signal_color_set().connect([this] {
         const auto v = from_rgba(color_.get_rgba());
@@ -910,6 +918,7 @@ void Inspector::build_text_tab() {
         if (!f.empty())
             change("Font", [f](Project &, Clip &c) { c.text.font = f; });
     });
+    fit_combo(font_, 12);
     fontc->body().pack_start(font_, Gtk::PACK_SHRINK);
     auto *frow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
     size_ = spin(8, 400, 1, 0);
@@ -1049,6 +1058,7 @@ void Inspector::build_text_tab() {
             c.xf.y = std::round(c.xf.y);
         });
     });
+    fit_combo(position_, 18);
     pos->body().pack_start(position_, Gtk::PACK_SHRINK);
     auto *prow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
     tx_ = spin(-8000, 8000, 1, 0);
@@ -1083,6 +1093,8 @@ void Inspector::build_text_tab() {
         const auto v = TextAnim(std::atoi(anim_out_.get_active_id().c_str()));
         change("Animate out", [v](Project &, Clip &c) { c.text.anim_out = v; });
     });
+    fit_combo(anim_in_, 8);
+    fit_combo(anim_out_, 8);
     arow->pack_start(*row_label("In"), Gtk::PACK_SHRINK);
     arow->pack_start(anim_in_, Gtk::PACK_EXPAND_WIDGET);
     arow->pack_start(*row_label("Out"), Gtk::PACK_SHRINK);

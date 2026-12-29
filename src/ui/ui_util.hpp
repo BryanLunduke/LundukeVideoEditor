@@ -44,6 +44,18 @@ inline Gtk::ToggleButton *icon_toggle(const std::string &icon, const std::string
     return b;
 }
 
+// Keep a combo wide enough for its default value, but stop a long item
+// (a font family, "Interlaced, bottom first") from setting the panel width.
+inline void fit_combo(Gtk::ComboBox &cb, int width_chars = 14) {
+    cb.set_hexpand(true);
+    for (Gtk::CellRenderer *cell : cb.get_cells()) {
+        if (auto *text = dynamic_cast<Gtk::CellRendererText *>(cell)) {
+            text->property_ellipsize() = Pango::ELLIPSIZE_END;
+            text->property_width_chars() = width_chars;
+        }
+    }
+}
+
 // Bold section heading for the inspector.
 inline Gtk::Label *heading(const std::string &text) {
     auto *l = Gtk::manage(new Gtk::Label());
