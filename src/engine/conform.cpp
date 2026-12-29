@@ -2,6 +2,7 @@
 #include "conform.hpp"
 
 #include "analyzer.hpp"
+#include "media.hpp"
 #include "writer.hpp"
 
 #include <glib.h>
@@ -433,7 +434,7 @@ void join_parts(const std::vector<std::string> &parts, const std::vector<std::in
     } pkt;
     for (std::size_t k = 0; k < parts.size(); ++k) {
         AVFormatContext *ic = nullptr;
-        int ret = avformat_open_input(&ic, parts[k].c_str(), nullptr, nullptr);
+        int ret = open_media_input(&ic, parts[k]);
         if (ret < 0)
             throw AvError("conform: open part", ret);
         struct In {

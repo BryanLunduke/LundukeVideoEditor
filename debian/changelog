@@ -1,3 +1,16 @@
+lunduke-video-editor (1.1.0-4) unstable; urgency=medium
+
+  * Keep nested sequences saveable when they grow, stop quit and dialog
+    timers from touching closed windows, and keep shared preview frames
+    alive while they are in use.
+  * Reject unsafe EDL, LUT and media paths, refuse exports that would
+    overwrite project footage, and warn when another window saved the
+    same project.
+  * Bound preview conversion threads, fit the inspector and unsaved
+    badge on smaller screens, and wait for autosave before removing it.
+
+ -- LCOS <lcos@lunduke.com>  Tue, 29 Dec 2026 04:30:00 +0000
+
 lunduke-video-editor (1.1.0-3) unstable; urgency=medium
 
   * Grade mixed-look preview fallbacks in the graph, paint long audio

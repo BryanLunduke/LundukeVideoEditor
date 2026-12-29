@@ -826,6 +826,15 @@ test_sequences = executable(
 )
 test('sequences', test_sequences, timeout: 120)
 
+# 1.1.0-4 adversarial QA regressions.
+test_qa_1104 = executable(
+  'test_qa_1104',
+  files('tests/test_qa_1104.cpp', 'src/editor.cpp'),
+  dependencies: [gtkmm_dep, engine_dep],
+  install: false,
+)
+test('qa_1104', test_qa_1104, timeout: 180)
+
 # Switching sequences is not an undo step.
 test_sequence_switch = executable(
   'test_sequence_switch',

@@ -141,6 +141,24 @@ Micros Clip::next_key_time(Micros now) const {
 }
 
 void Project::sync_nested_lengths() {
+    auto clip_duration_for_out = [](const Clip &c, Micros out) -> Micros {
+        if (c.hold > 0)
+            return c.hold;
+        if (c.speed == 1.0)
+            return out - c.in;
+        if (!std::isfinite(c.speed) || c.speed <= 0)
+            return 0;
+        return Micros(std::llround(double(out - c.in) / c.speed));
+    };
+    auto out_for_duration = [](const Clip &c, Micros dur) -> Micros {
+        if (c.hold > 0)
+            return c.out;
+        if (c.speed == 1.0)
+            return c.in + dur;
+        if (!std::isfinite(c.speed) || c.speed <= 0)
+            return c.out;
+        return c.in + Micros(std::llround(double(dur) * c.speed));
+    };
     auto sync_tracks = [&](std::vector<Track> &trs) {
         for (Track &t : trs) {
             for (Clip &c : t.clips) {
@@ -156,8 +174,28 @@ void Project::sync_nested_lengths() {
                 const bool follow = c.in == 0 && ((c.source_length == 0 && c.out == d) ||
                                                  (c.source_length > 0 && c.out == c.source_length));
                 if (follow) {
-                    c.out = d;
-                    c.source_length = d;
+                    Micros new_out = d;
+                    Micros new_dur = clip_duration_for_out(c, new_out);
+                    // Growing must not overlap the next clip on this track.
+                    // Leave later clips where they are; the nest stays
+                    // saveable and the extra inner length can be revealed
+                    // later by trimming or moving the neighbour.
+                    Micros next_start = -1;
+                    for (const Clip &o : t.clips) {
+                        if (o.id == c.id || o.start <= c.start)
+                            continue;
+                        if (next_start < 0 || o.start < next_start)
+                            next_start = o.start;
+                    }
+                    if (next_start >= 0 && c.start + new_dur > next_start) {
+                        const Micros room = next_start - c.start;
+                        if (room > 0)
+                            new_out = out_for_duration(c, room);
+                    }
+                    if (new_out > c.in) {
+                        c.out = new_out;
+                        c.source_length = d;
+                    }
                 } else if (c.source_length == 0) {
                     // Remember the inner length so a later growth is not
                     // mistaken for an untrimmed nest.

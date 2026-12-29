@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include "lru_cache.hpp"
 
 #include <map>
@@ -166,6 +167,7 @@ private:
     std::string gallery_sig_;
     std::size_t thumb_next_ = 0;
     sigc::connection thumb_idle_;
+    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
     // Perf round 1 (item 2): effect thumbnails are rendered on a worker
     // from one decoded frame of the clip (one compositor, the effect
     // swapped between renders) and handed back through a Dispatcher.

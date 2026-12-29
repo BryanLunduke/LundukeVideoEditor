@@ -14,6 +14,7 @@
 #include "lru_cache.hpp"
 
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -112,4 +113,5 @@ private:
     std::string sort_ = "name";
     bool compact_ = false;
     bool media_view_idle_ = false;
+    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };

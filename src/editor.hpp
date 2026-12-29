@@ -18,9 +18,11 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
+#include <sys/types.h>
 #include <thread>
 #include <vector>
 
@@ -86,6 +88,8 @@ public:
     // untitled) and is unsaved.
     void adopt_recovery(const std::string &original);
     bool save(const std::string &path, std::string *error);
+    // Another live editor process has this project open.
+    bool other_instance_has_project() const { return other_instance_; }
     void reset();  // a new, empty project
     // Import a media file into the bin (and the analyzer). False with a reason.
     bool import(const std::string &path, std::string *error);
@@ -154,6 +158,18 @@ private:
     std::vector<int> selection_;
     lve::Micros playhead_ = 0;
     std::string path_;
+    void remember_disk_stamp(const std::string &path);
+    bool disk_changed_since_stamp(const std::string &path) const;
+    void take_project_lock(const std::string &path);
+    void release_project_lock();
+    std::string lock_path_;
+    bool other_instance_ = false;
+    bool stamp_valid_ = false;
+    dev_t stamp_dev_ = 0;
+    ino_t stamp_ino_ = 0;
+    off_t stamp_size_ = 0;
+    time_t stamp_mtime_ = 0;
+    long stamp_mtime_nsec_ = 0;
     std::uint64_t saved_revision_ = 0;
     std::uint64_t autosaved_revision_ = 0;
     std::string autosave_time_;
@@ -212,4 +228,5 @@ private:
     std::string autosave_error_;
     std::uint64_t autosave_wrote_ = 0;
     bool autosave_ok_ = false;
+    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };

@@ -107,31 +107,31 @@ void SharedFrameCache::trim_unlocked() {
     }
 }
 
-const AVFrame *SharedFrameCache::lookup(const void *owner, Micros t) {
+FramePtr SharedFrameCache::lookup(const void *owner, Micros t) {
     std::lock_guard<std::mutex> lock(mu_);
     if (map_.empty() || !owner)
-        return nullptr;
+        return {};
     Key k{owner, t};
     auto it = map_.upper_bound(k);
     if (it == map_.begin())
-        return nullptr;
+        return {};
     --it;
     if (it->first.owner != owner)
-        return nullptr;
+        return {};
     const Micros next = it->second.next_pts;
     if (next != INT64_MIN && t >= next)
-        return nullptr;
+        return {};
     if (next == INT64_MIN) {
         auto n = std::next(it);
         if (n != map_.end() && n->first.owner == owner && t >= n->first.pts)
-            return nullptr;
+            return {};
         // Without a following frame, only serve a hit close to this pts.
         if (t > it->first.pts + 100000)
-            return nullptr;
+            return {};
     }
     it->second.tick = ++tick_;
     ++hits_;
-    return it->second.frame.get();
+    return ref_frame(it->second.frame.get());
 }
 
 void SharedFrameCache::store(const void *owner, Micros pts, Micros next_pts, const AVFrame *f) {

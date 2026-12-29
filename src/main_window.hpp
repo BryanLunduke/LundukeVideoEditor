@@ -174,6 +174,7 @@ private:
 
     WindowOptions opt_;
     Editor editor_;
+    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
     Glib::RefPtr<Gio::SimpleActionGroup> actions_;
     Gtk::Overlay window_overlay_;
     Gtk::Box root_{Gtk::ORIENTATION_VERTICAL};

@@ -92,6 +92,9 @@ int main() {
         cache.store(&v, 0, 33333, f);
         CHECK(cache.lookup(&v, 1000) != nullptr);
         CHECK(cache.lookup(&v, 40000) == nullptr);
+        FramePtr held = cache.lookup(&v, 1000);
+        cache.drop(&v);
+        CHECK(held && held->data[0]);
         cache.drop(&v);
         CHECK(cache.bytes() == 0);
         CHECK(SharedFrameCache::default_budget() >= (std::size_t(64) << 20) || std::getenv("LVE_FRAME_CACHE_MB"));

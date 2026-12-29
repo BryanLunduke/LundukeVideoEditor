@@ -26,6 +26,8 @@ std::string minus(const std::string &s) {
 
 }  // namespace
 
+ScopesWindow::~ScopesWindow() { tick_.disconnect(); }
+
 ScopesWindow::ScopesWindow(Gtk::Window &parent) : Gtk::Window(Gtk::WINDOW_TOPLEVEL) {
     set_title("Scopes");
     set_transient_for(parent);

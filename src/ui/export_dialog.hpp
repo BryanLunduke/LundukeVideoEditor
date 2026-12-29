@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -81,6 +82,9 @@ private:
     void rebuild_user_presets();
     void add_to_queue();
     Gtk::Window *queue_win_ = nullptr;
+    sigc::connection queue_timer_;
+    sigc::connection fit_idle_;
+    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
     // Progress.
     Gtk::Label progress_title_, progress_text_;
     Gtk::ProgressBar progress_;

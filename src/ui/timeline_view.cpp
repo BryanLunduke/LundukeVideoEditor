@@ -131,12 +131,23 @@ TimelineView::TimelineView(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL)
         // A pane resize can leave the ruler window unpainted until a later
         // expose. Mark the cached layer dirty and redraw after allocation.
         layer_dirty_ = true;
-        Glib::signal_idle().connect_once([this] { repaint(); });
+        auto alive = alive_;
+        Glib::signal_idle().connect_once([this, alive] {
+            if (alive && *alive)
+                repaint();
+        });
         if (fit_pending_ && a.get_width() > 1)
-            Glib::signal_idle().connect_once([this] { zoom_to_fit(); });
+            Glib::signal_idle().connect_once([this, alive] {
+                if (alive && *alive)
+                    zoom_to_fit();
+            });
     });
     headers_.signal_size_allocate().connect([this](Gtk::Allocation &) {
-        Glib::signal_idle().connect_once([this] { repaint(); });
+        auto alive = alive_;
+        Glib::signal_idle().connect_once([this, alive] {
+            if (alive && *alive)
+                repaint();
+        });
     });
     hspacer_.set_size_request(kHeaderWidth, -1);
     hbar_.pack_start(hspacer_, Gtk::PACK_SHRINK);
@@ -263,6 +274,8 @@ bool TimelineView::is_offline(const std::string &path) const {
 }
 
 TimelineView::~TimelineView() {
+    if (alive_)
+        *alive_ = false;
     focus_conn_.disconnect();
     if (zoom_tick_)
         canvas_.remove_tick_callback(zoom_tick_);
@@ -1720,8 +1733,11 @@ void TimelineView::draw_clip(const Cairo::RefPtr<Cairo::Context> &cr, const Trac
             // clip per draw.
             if (!shimmer_pending_) {
                 shimmer_pending_ = true;
+                auto alive = alive_;
                 Glib::signal_timeout().connect_once(
-                    [this] {
+                    [this, alive] {
+                        if (!alive || !*alive)
+                            return;
                         shimmer_pending_ = false;
                         redraw();
                     },

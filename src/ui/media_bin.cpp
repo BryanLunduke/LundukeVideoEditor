@@ -267,6 +267,8 @@ MediaBin::MediaBin(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 6), edi
 }
 
 MediaBin::~MediaBin() {
+    if (alive_)
+        *alive_ = false;
     for (auto &kv : tiles_)
         if (kv.second)
             kv.second->unreference();
@@ -954,7 +956,10 @@ void MediaBin::show_media_view(bool empty) {
     // and stall the preview draw.
     if (!media_view_idle_) {
         media_view_idle_ = true;
-        Glib::signal_idle().connect_once([this] {
+        auto alive = alive_;
+        Glib::signal_idle().connect_once([this, alive] {
+            if (!alive || !*alive)
+                return;
             media_view_idle_ = false;
             if (editor_.project.media.empty() && editor_.project.folders.empty())
                 return;

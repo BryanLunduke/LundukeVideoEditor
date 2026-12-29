@@ -158,7 +158,10 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
         if (saved_bin_w_ >= 0) {
             const int bin = saved_bin_w_, right = saved_right_w_;
             saved_bin_w_ = saved_right_w_ = -1;
-            Glib::signal_idle().connect_once([this, bin, right] {
+            auto alive = alive_;
+            Glib::signal_idle().connect_once([this, alive, bin, right] {
+                if (!alive || !*alive)
+                    return;
                 top_left_.set_position(bin);
                 top_right_.set_position(right);
             });
@@ -169,7 +172,7 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     monitors_.pack2(*preview_, true, false);
     top_right_.pack1(monitors_, true, false);
     inspector_scroll_.set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
-    inspector_scroll_.set_min_content_width(120);
+    inspector_scroll_.set_min_content_width(200);
     inspector_scroll_.set_min_content_height(80);
     inspector_scroll_.set_propagate_natural_width(false);
     inspector_scroll_.set_propagate_natural_height(false);
@@ -335,13 +338,24 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     // start from the compact metrics that fit an 800×600 window.
     apply_compact_layout(800);
     if (!app_settings::get_bool("tour-seen", false) && opt_.bench_out.empty() && opt_.open.empty())
-        Glib::signal_timeout().connect_once([this] { show_tour(0); }, 600);
+        {
+            auto alive = alive_;
+            Glib::signal_timeout().connect_once(
+                [this, alive] {
+                    if (alive && *alive)
+                        show_tour(0);
+                },
+                600);
+        }
     update_title();
     update_actions();
     update_status();
     // After the WM adds decorations, shrink the client so the whole window
     // stays inside an 800×600 work area and the status bar remains visible.
-    auto fit_on_screen = [this] {
+    auto alive_fit = alive_;
+    auto fit_on_screen = [this, alive_fit] {
+        if (!alive_fit || !*alive_fit)
+            return;
         auto gdkwin = get_window();
         auto display = get_display();
         if (!gdkwin || !display)
@@ -408,7 +422,10 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
         // Short windows always keep the first tracks on screen. A fresh
         // launch with no saved divider also re-fits after a resize.
         if (panes_set_ && timeline_ && (use_default_split_ || a.get_height() < 700)) {
-            Glib::signal_idle().connect_once([this] {
+            auto alive = alive_;
+            Glib::signal_idle().connect_once([this, alive] {
+                if (!alive || !*alive)
+                    return;
                 apply_default_split();
                 // GtkPaned can move the divider without painting the header,
                 // ruler, preview, or timeline bar. Repaint after the new
@@ -416,8 +433,11 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
                 // clear that paint.
                 repaint_layout();
                 layout_paint_timer_.disconnect();
+                auto paint_alive = alive_;
                 layout_paint_timer_ = Glib::signal_timeout().connect(
-                    [this] {
+                    [this, paint_alive] {
+                        if (!paint_alive || !*paint_alive)
+                            return false;
                         repaint_layout();
                         return false;
                     },
@@ -430,7 +450,10 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
             if (!panes_set_ || focus_mode_ || get_allocated_width() < 1400)
                 return;
             layout_timer_.disconnect();
-            layout_timer_ = Glib::signal_timeout().connect([this] {
+            auto alive = alive_;
+            layout_timer_ = Glib::signal_timeout().connect([this, alive] {
+                if (!alive || !*alive)
+                    return false;
                 save_layout();
                 return false;
             }, 500);
@@ -450,8 +473,11 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
     }
 
     autosave_ = Glib::signal_timeout().connect_seconds(sigc::mem_fun(*this, &MainWindow::autosave_tick), 60);
+    auto status_alive = alive_;
     status_timer_ = Glib::signal_timeout().connect_seconds(
-        [this] {
+        [this, status_alive] {
+            if (!status_alive || !*status_alive)
+                return false;
             update_status();
             return true;
         },
@@ -462,12 +488,21 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
             editor_.reset();
     }
     if (opt_.bench_out.empty() && !opt_.no_recovery)
-        Glib::signal_idle().connect_once([this] { check_recovery(); });
+        {
+            auto alive = alive_;
+            Glib::signal_idle().connect_once([this, alive] {
+                if (alive && *alive)
+                    check_recovery();
+            });
+        }
 
     if (!opt_.bench_out.empty()) {
         bench_file_ = std::fopen(opt_.bench_out.c_str(), "w");
+        auto bench_alive = alive_;
         Glib::signal_timeout().connect(
-            [this] {
+            [this, bench_alive] {
+                if (!bench_alive || !*bench_alive)
+                    return false;
                 // Wait for thumbnails, peaks and proxies before measuring.
                 if (bench_phase_ < 0) {
                     if (editor_.analyzer.status().queued > 0)
@@ -486,9 +521,12 @@ MainWindow::MainWindow(WindowOptions options) : opt_(std::move(options)) {
 }
 
 MainWindow::~MainWindow() {
+    if (alive_)
+        *alive_ = false;
     autosave_.disconnect();
     toast_timer_.disconnect();
     layout_timer_.disconnect();
+    layout_paint_timer_.disconnect();
     if (sample_thread_.joinable())
         sample_thread_.join();
     status_timer_.disconnect();
@@ -1004,6 +1042,9 @@ void MainWindow::build_toolbar() {
     project_label_.set_width_chars(8);
     saved_chip_.get_style_context()->add_class("chip");
     saved_chip_.set_valign(Gtk::ALIGN_CENTER);
+    saved_chip_.set_ellipsize(Pango::ELLIPSIZE_NONE);
+    saved_chip_.set_single_line_mode(true);
+    saved_chip_.set_width_chars(16);
     title_box_.pack_start(project_label_, Gtk::PACK_SHRINK);
     title_box_.pack_start(saved_chip_, Gtk::PACK_SHRINK);
     toolbar_.set_center_widget(title_box_);
@@ -1394,7 +1435,13 @@ bool MainWindow::open_project(const std::string &path) {
             auto conn = std::make_shared<sigc::connection>();
             *conn = signal_map().connect([this, conn, title, body] {
                 conn->disconnect();
-                Glib::signal_timeout().connect_once([this, title, body] { message(*this, title, body); }, 300);
+                auto alive = alive_;
+                Glib::signal_timeout().connect_once(
+                    [this, alive, title, body] {
+                        if (alive && *alive)
+                            message(*this, title, body);
+                    },
+                    300);
             });
         }
         return false;
@@ -1408,8 +1455,11 @@ bool MainWindow::open_project(const std::string &path) {
             auto conn = std::make_shared<sigc::connection>();
             *conn = signal_map().connect([this, conn] {
                 conn->disconnect();
+                auto alive = alive_;
                 Glib::signal_timeout().connect_once(
-                    [this] {
+                    [this, alive] {
+                        if (!alive || !*alive)
+                            return;
                         const auto still = editor_.project.missing_media();
                         if (!still.empty())
                             offer_relink(still);
@@ -1421,6 +1471,11 @@ bool MainWindow::open_project(const std::string &path) {
     timeline_->zoom_to_fit();
     preview_->seek(0);
     hint("Opened " + path);
+    if (editor_.other_instance_has_project()) {
+        message(*this, "This project is already open",
+                "Another Lunduke Video Editor window has this project open. You can look and edit here, but Save will "
+                "refuse to overwrite if that window saves first. Use Save As to keep both copies.");
+    }
     return true;
 }
 
@@ -1610,7 +1665,10 @@ void MainWindow::cmd_export() {
         if (quit_when_exported_) {
             quit_when_exported_ = false;
             if (ok) {
-                Glib::signal_idle().connect_once([this] {
+                auto alive = alive_;
+                Glib::signal_idle().connect_once([this, alive] {
+                    if (!alive || !*alive)
+                        return;
                     if (confirm_quit()) {
                         closing_ = true;
                         editor_.remove_autosave();
@@ -1620,8 +1678,9 @@ void MainWindow::cmd_export() {
             }
         }
         // Finished while hidden: nothing will show it again, so let it go.
-        Glib::signal_idle().connect_once([this] {
-            if (export_ && !export_->get_visible() && !export_->running())
+        auto alive_done = alive_;
+        Glib::signal_idle().connect_once([this, alive_done] {
+            if (alive_done && *alive_done && export_ && !export_->get_visible() && !export_->running())
                 export_.reset();
         });
         if (ok) {
@@ -1635,8 +1694,9 @@ void MainWindow::cmd_export() {
         }
     });
     export_->signal_hide().connect([this] {
-        Glib::signal_idle().connect_once([this] {
-            if (export_ && !export_->running())
+        auto alive_hide = alive_;
+        Glib::signal_idle().connect_once([this, alive_hide] {
+            if (alive_hide && *alive_hide && export_ && !export_->running())
                 export_.reset();
         });
     });
@@ -1689,16 +1749,30 @@ void MainWindow::cmd_export_again() {
         *result = export_project(project, s);
         *done = true;
     });
+    auto alive = alive_;
     while (!done->load()) {
+        if (!alive || !*alive) {
+            *cancel = true;
+            break;
+        }
         bar.set_fraction(std::clamp(frac->load(), 0.0, 1.0));
-        while (Gtk::Main::events_pending())
+        while (Gtk::Main::events_pending()) {
             Gtk::Main::iteration();
+            if (!alive || !*alive) {
+                *cancel = true;
+                break;
+            }
+        }
+        if (!alive || !*alive)
+            break;
         if (!prog.get_visible())
             *cancel = true;
         g_usleep(20000);
     }
     if (th.joinable())
         th.join();
+    if (!alive || !*alive)
+        return;
     prog.hide();
     if (result->ok)
         toast("Exported " + Glib::path_get_basename(s.path), s.path);
@@ -1804,16 +1878,30 @@ void MainWindow::cmd_track_motion() {
             }, &stop);
             done = true;
         });
+        auto alive = alive_;
         while (!done.load()) {
+            if (!alive || !*alive) {
+                stop = true;
+                break;
+            }
             bar.set_fraction(frac.load());
-            while (Gtk::Main::events_pending())
+            while (Gtk::Main::events_pending()) {
                 Gtk::Main::iteration();
+                if (!alive || !*alive) {
+                    stop = true;
+                    break;
+                }
+            }
+            if (!alive || !*alive)
+                break;
             if (!prog.get_visible())
                 stop = true;
             g_usleep(20000);
         }
         if (th.joinable())
             th.join();
+        if (!alive || !*alive)
+            return;
         prog.hide();
         if (stop.load() || result.cancelled) {
             hint("Tracking cancelled");
@@ -2865,7 +2953,10 @@ void MainWindow::cmd_voice_over() {
         rec->set_label("\u25a0  Stop");
         rec->get_style_context()->remove_class("suggested-action");
         rec->get_style_context()->add_class("destructive-action");
-        *timer = Glib::signal_timeout().connect([this, time, meter, finish] {
+        auto rec_alive = alive_;
+        *timer = Glib::signal_timeout().connect([this, rec_alive, time, meter, finish] {
+            if (!rec_alive || !*rec_alive)
+                return false;
             if (!recorder_ || !recorder_->running()) {
                 finish();
                 return false;
@@ -3312,6 +3403,12 @@ void MainWindow::cmd_sync_sound() {
         100);
     d.show_all();
     const int resp = d.run();
+    if (!alive_ || !*alive_) {
+        stop = true;
+        job.join();
+        conn.disconnect();
+        return;
+    }
     if (resp != Gtk::RESPONSE_OK)
         stop = true;
     job.join();
@@ -4130,8 +4227,11 @@ void MainWindow::toast(const std::string &text, const std::string &path) {
     toast_.set_reveal_child(true);
     hint(text);
     toast_timer_.disconnect();
+    auto toast_alive = alive_;
     toast_timer_ = Glib::signal_timeout().connect_seconds(
-        [this] {
+        [this, toast_alive] {
+            if (!toast_alive || !*toast_alive)
+                return false;
             toast_.set_reveal_child(false);
             return false;
         },
@@ -4240,8 +4340,13 @@ void MainWindow::apply_compact_layout(int width) {
     if (timeline_)
         timeline_->set_compact(compact);
     timeline_box_.set_size_request(-1, compact ? 160 : 220);
-    if (panes_set_ && last_compact_ != int(compact))
-        Glib::signal_idle().connect_once([this] { fit_default_timeline(); });
+    if (panes_set_ && last_compact_ != int(compact)) {
+        auto alive = alive_;
+        Glib::signal_idle().connect_once([this, alive] {
+            if (alive && *alive)
+                fit_default_timeline();
+        });
+    }
     last_compact_ = int(compact);
 }
 
@@ -4264,7 +4369,7 @@ void MainWindow::clamp_panes() {
     const int w = std::max(1, get_allocated_width());
     // Use the window width, not a stale paned allocation: after a shrink from
     // 1440 to 800 the old preview divider would otherwise crush the inspector.
-    const int inspector_min = w < 1000 ? 220 : 180;
+    const int inspector_min = w < 1000 ? 220 : 250;
     const int preview_min = 120;
     const int bin_max = std::max(80, w - preview_min - inspector_min);
     const int bin = std::clamp(top_left_.get_position(), 80, bin_max);
@@ -4282,7 +4387,7 @@ void MainWindow::clamp_panes() {
 
 void MainWindow::restore_layout() {
     const int w = get_allocated_width(), h = get_allocated_height();
-    const int inspector_min = w < 1000 ? 220 : 180;
+    const int inspector_min = w < 1000 ? 220 : 250;
     const int bin_min = w < 900 ? 292 : 310;
     const int bin = std::clamp(std::max(bin_min, app_settings::get_int("bin-width", bin_min)), 80,
                                std::max(80, w - 120 - inspector_min));
@@ -4297,9 +4402,25 @@ void MainWindow::restore_layout() {
     if (saved_top < 0) {
         // Nothing saved: once the panes have their real size, make room for
         // the timeline's tracks (review-1 V3).
-        Glib::signal_timeout().connect_once([this] { apply_default_split(); }, 250);
-        Glib::signal_timeout().connect_once([this] { fit_default_timeline(); }, 600);
-        Glib::signal_timeout().connect_once([this] { fit_default_timeline(); }, 1200);
+        auto alive = alive_;
+        Glib::signal_timeout().connect_once(
+            [this, alive] {
+                if (alive && *alive)
+                    apply_default_split();
+            },
+            250);
+        Glib::signal_timeout().connect_once(
+            [this, alive] {
+                if (alive && *alive)
+                    fit_default_timeline();
+            },
+            600);
+        Glib::signal_timeout().connect_once(
+            [this, alive] {
+                if (alive && *alive)
+                    fit_default_timeline();
+            },
+            1200);
     }
 }
 
@@ -4381,8 +4502,11 @@ void MainWindow::fit_default_timeline() {
     if (!timeline_ || !panes_set_ || !use_default_split_)
         return;
     apply_default_split();
+    auto alive = alive_;
     Glib::signal_timeout().connect_once(
-        [this] {
+        [this, alive] {
+            if (!alive || !*alive)
+                return;
             if (!timeline_ || !use_default_split_ || get_allocated_height() < 700)
                 return;
             const int need_h = timeline_->height_for_tracks();
@@ -4504,7 +4628,11 @@ void MainWindow::bench_step() {
         bench_log("gl: %s\n", preview_->area().gl_renderer().c_str());
         bench_log("sound: %s\n", preview_->engine().sound_ok() ? "ok" : preview_->engine().sound_error().c_str());
         bench_phase_ = -2;
-        Glib::signal_idle().connect_once([this] { hide(); });
+        auto alive = alive_;
+        Glib::signal_idle().connect_once([this, alive] {
+            if (alive && *alive)
+                hide();
+        });
         return;
     }
     const Phase &p = phases[bench_phase_];

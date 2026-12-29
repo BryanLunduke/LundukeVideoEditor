@@ -1022,6 +1022,8 @@ const AVFrame *Compositor::preconvert(LayerInput &in, const AVFrame *f) {
         avfilter_inout_free(&ins);
         avfilter_inout_free(&outs);
         check(ret, "parse still conversion");
+        // Stills convert once; extra slice threads only keep idle workers alive.
+        in.conv_graph->nb_threads = 1;
         check(avfilter_graph_config(in.conv_graph.get(), nullptr), "configure still conversion");
         in.conv_w = f->width;
         in.conv_h = f->height;

@@ -54,12 +54,17 @@ void Lut3D::apply(const double in[3], double out[3]) const {
     double p[3];
     for (int c = 0; c < 3; ++c) {
         const double span = dmax[c] - dmin[c];
-        p[c] = span > 0 ? std::clamp((in[c] - dmin[c]) / span, 0.0, 1.0) : in[c];
+        double v = in[c];
+        if (!std::isfinite(v))
+            v = 0;
+        if (std::isfinite(span) && span > 0 && std::isfinite(dmin[c]))
+            v = (v - dmin[c]) / span;
+        p[c] = std::clamp(std::isfinite(v) ? v : 0.0, 0.0, 1.0);
     }
     if (size1 > 1) {
         for (int c = 0; c < 3; ++c) {
             const double f = p[c] * (size1 - 1);
-            const int i0 = std::min(size1 - 2, int(f));
+            const int i0 = std::clamp(int(f), 0, size1 - 2);
             const double t = f - i0;
             out[c] = table1[std::size_t(i0) * 3 + c] * (1 - t) + table1[std::size_t(i0 + 1) * 3 + c] * t;
         }
@@ -75,7 +80,7 @@ void Lut3D::apply(const double in[3], double out[3]) const {
     double t[3];
     for (int c = 0; c < 3; ++c) {
         const double f = p[c] * (n - 1);
-        i0[c] = std::min(n - 2, int(f));
+        i0[c] = std::clamp(int(f), 0, n - 2);
         t[c] = f - i0[c];
     }
     auto at = [&](int r, int g, int b, int c) { return rgb[(std::size_t(b) * n * n + std::size_t(g) * n + r) * 3 + c]; };
@@ -99,18 +104,19 @@ void Lut3D::apply_tetra(const double in[3], double out[3]) const {
     const float *tab = rgb.data();
     const int n2 = n * n;
     auto at = [&](int r, int g, int b) { return tab + (b * n2 + g * n + r) * 3; };
-    float p0 = float(in[0]), p1 = float(in[1]), p2 = float(in[2]);
-    if (dmin[0] != 0 || dmax[0] != 1 || dmin[1] != 0 || dmax[1] != 1 || dmin[2] != 0 || dmax[2] != 1) {
-        p0 = dmax[0] > dmin[0] ? float(std::clamp((in[0] - dmin[0]) / (dmax[0] - dmin[0]), 0.0, 1.0)) : p0;
-        p1 = dmax[1] > dmin[1] ? float(std::clamp((in[1] - dmin[1]) / (dmax[1] - dmin[1]), 0.0, 1.0)) : p1;
-        p2 = dmax[2] > dmin[2] ? float(std::clamp((in[2] - dmin[2]) / (dmax[2] - dmin[2]), 0.0, 1.0)) : p2;
-    } else {
-        p0 = std::clamp(p0, 0.f, 1.f);
-        p1 = std::clamp(p1, 0.f, 1.f);
-        p2 = std::clamp(p2, 0.f, 1.f);
-    }
+    auto norm = [&](double v, int c) {
+        if (!std::isfinite(v))
+            v = 0;
+        const double span = dmax[c] - dmin[c];
+        if (std::isfinite(span) && span > 0 && std::isfinite(dmin[c]))
+            v = (v - dmin[c]) / span;
+        if (!std::isfinite(v))
+            v = 0;
+        return float(std::clamp(v, 0.0, 1.0));
+    };
+    float p0 = norm(in[0], 0), p1 = norm(in[1], 1), p2 = norm(in[2], 2);
     const float f0 = p0 * (n - 1), f1 = p1 * (n - 1), f2 = p2 * (n - 1);
-    const int r0 = std::min(n - 2, int(f0)), g0 = std::min(n - 2, int(f1)), b0 = std::min(n - 2, int(f2));
+    const int r0 = std::clamp(int(f0), 0, n - 2), g0 = std::clamp(int(f1), 0, n - 2), b0 = std::clamp(int(f2), 0, n - 2);
     const float dr = f0 - r0, dg = f1 - g0, db = f2 - b0;
     const float *c000 = at(r0, g0, b0);
     const float *c111 = at(r0 + 1, g0 + 1, b0 + 1);
@@ -208,10 +214,16 @@ bool load_cube(const std::string &path, Lut3D &out, std::string *error) {
             std::istringstream row(line);
             if (!(row >> r >> g >> b))
                 continue;  // unknown keyword
+            if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b))
+                return fail("the LUT has a non-finite entry");
             vals.push_back(r);
             vals.push_back(g);
             vals.push_back(b);
         }
+    }
+    for (int c = 0; c < 3; ++c) {
+        if (!std::isfinite(l.dmin[c]) || !std::isfinite(l.dmax[c]) || !(l.dmax[c] > l.dmin[c]))
+            return fail("the LUT domain is not a finite increasing range");
     }
     if (l.size > 0) {
         if (vals.size() != std::size_t(l.size) * l.size * l.size * 3)

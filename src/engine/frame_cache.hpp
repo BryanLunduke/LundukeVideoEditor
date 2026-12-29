@@ -30,7 +30,9 @@ public:
 
     // Last stored frame of `owner` with pts <= t, when the next stored pts
     // is past t (or this is the newest frame of a run that covers t).
-    const AVFrame *lookup(const void *owner, Micros t);
+    // Returns an owning clone so the picture stays valid if another thread
+    // stores, drops, or trims the cache while the caller is still reading.
+    FramePtr lookup(const void *owner, Micros t);
     void store(const void *owner, Micros pts, Micros next_pts, const AVFrame *f);
     void drop(const void *owner);
     void clear();

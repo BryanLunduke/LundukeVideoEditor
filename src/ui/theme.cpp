@@ -183,6 +183,7 @@ button.playbtn { background-color: @lve_accent; background-image: none; border: 
   min-width: 30px; min-height: 30px; box-shadow: 0 2px 6px rgba(0,0,0,0.45); color: #ffffff; }
 button.playbtn:hover { background-color: #36c24e; }
 .lve-inspector { background-color: @lve_panel; }
+.lve-inspector .seg button { padding: 3px 7px; }
 .lve-media-bin { background-color: @lve_panel; }
 .lve-panel { background-color: @lve_panel; border: 1px solid #2c3239; border-radius: 8px; margin: 4px; }
 .lve-media-bin flowboxchild { padding: 0; background: transparent; }
