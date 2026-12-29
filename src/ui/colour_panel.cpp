@@ -31,6 +31,17 @@ Gtk::Button *ghost(Gtk::Button &b, const std::string &tip) {
     return &b;
 }
 
+// Combo boxes otherwise keep the width of their longest item, which pushes
+// the Colour page past the inspector and clips controls on the right.
+void fit_combo(Gtk::ComboBoxText &cb) {
+    cb.set_hexpand(true);
+    cb.set_halign(Gtk::ALIGN_FILL);
+    cb.set_size_request(72, -1);
+    for (Gtk::CellRenderer *cell : cb.get_cells())
+        if (auto *t = dynamic_cast<Gtk::CellRendererText *>(cell))
+            t->property_ellipsize() = Pango::ELLIPSIZE_END;
+}
+
 std::string pick_cube(Gtk::Widget &from, const std::string &title, const std::string &current) {
     auto *top = dynamic_cast<Gtk::Window *>(from.get_toplevel());
     Gtk::FileChooserDialog d(title, Gtk::FILE_CHOOSER_ACTION_OPEN);
@@ -83,7 +94,10 @@ void hue_rgb(double a, double &r, double &g, double &b) {
 // ---------------------------------------------------------------- wheel
 
 ColourWheel::ColourWheel() {
-    set_size_request(84, 84);
+    // Three wheels sit in a row. 84 px each made the Colour page wider than
+    // the inspector; the wheel draws to whatever size it is given.
+    set_size_request(56, 56);
+    set_hexpand(true);
     add_events(Gdk::BUTTON_PRESS_MASK | Gdk::BUTTON_RELEASE_MASK | Gdk::POINTER_MOTION_MASK);
 }
 
@@ -307,10 +321,11 @@ bool CurveEditor::on_button_release_event(GdkEventButton *) {
 // ---------------------------------------------------------------- panel
 
 ColourPanel::ColourPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 10), editor_(editor) {
-    set_border_width(10);
+    set_hexpand(true);
+    set_border_width(6);
     empty_.set_text("Select a video, picture or adjustment-layer clip to grade it.");
     empty_.set_line_wrap(true);
-    empty_.set_max_width_chars(24);
+    empty_.set_max_width_chars(16);
     empty_.get_style_context()->add_class("dim-label");
     empty_.set_margin_top(24);
     pack_start(empty_, Gtk::PACK_SHRINK);
@@ -333,8 +348,10 @@ ColourPanel::ColourPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 1
     body_.pack_start(*head, Gtk::PACK_SHRINK);
     auto *tools = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
     tools->set_homogeneous(true);
-    for (Gtk::Button *b : {copy, paste, reset})
-        tools->pack_start(*b);
+    for (Gtk::Button *b : {copy, paste, reset}) {
+        b->set_hexpand(true);
+        tools->pack_start(*b, Gtk::PACK_EXPAND_WIDGET);
+    }
     body_.pack_start(*tools, Gtk::PACK_SHRINK);
 
     // FW2: interpret footage.
@@ -366,30 +383,44 @@ ColourPanel::ColourPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 1
         space_.set_tooltip_text("The colours the file was made in. Change it when the file says the wrong thing.");
         range_.set_tooltip_text("Washed-out or crushed blacks usually mean the range is read wrong.");
         field_.set_tooltip_text("Interlaced footage is deinterlaced when it plays and exports.");
+        for (Gtk::ComboBoxText *cb : {&space_, &range_, &field_, &motion_})
+            fit_combo(*cb);
+        auto *rbox = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 4));
         auto *rrow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
         auto adj = Gtk::Adjustment::create(24, 1, 240, 0.001, 1, 0);
         rate_ = Gtk::manage(new Gtk::SpinButton(adj, 1, 3));
         rate_->set_numeric(true);
         rate_->set_width_chars(6);
-        rrow->pack_start(rate_on_, Gtk::PACK_SHRINK);
-        rrow->pack_start(*rate_, Gtk::PACK_SHRINK);
+        rate_->set_hexpand(true);
+        rate_->set_max_width_chars(7);
+        rrow->pack_start(*rate_, Gtk::PACK_EXPAND_WIDGET);
         rrow->pack_start(*Gtk::manage(new Gtk::Label("fps")), Gtk::PACK_SHRINK);
+        rbox->pack_start(*row_label("Frame rate"), Gtk::PACK_SHRINK);
+        rbox->pack_start(rate_on_, Gtk::PACK_SHRINK);
+        rbox->pack_start(*rrow, Gtk::PACK_SHRINK);
         rate_on_.set_tooltip_text("Play every frame at this rate: 60 fps footage at 24 plays in smooth slow motion");
-        auto *frow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
+        auto *frow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 4));
+        field_.set_hexpand(true);
+        detect_.set_halign(Gtk::ALIGN_START);
+        frow->set_hexpand(true);
         frow->pack_start(field_, Gtk::PACK_EXPAND_WIDGET);
         frow->pack_start(detect_, Gtk::PACK_SHRINK);
-        field_.set_hexpand(true);
+        g->set_hexpand(true);
+        g->set_column_spacing(8);
         int row = 0;
         for (auto pr : {std::pair<const char *, Gtk::Widget *>{"Colours", &space_}, {"Range", &range_},
-                        {"Fields", frow}, {"Frame rate", rrow}, {"Rate mismatch", &motion_}}) {
+                        {"Fields", frow}, {"Rate mismatch", &motion_}}) {
             g->attach(*row_label(pr.first), 0, row);
             pr.second->set_hexpand(true);
-            g->attach(*pr.second, 1, row++);
+            pr.second->set_halign(Gtk::ALIGN_FILL);
+            g->attach(*pr.second, 1, row++, 1, 1);
         }
+        rbox->set_hexpand(true);
+        g->attach(*rbox, 0, row, 2, 1);
         b.pack_start(*g, Gtk::PACK_SHRINK);
         interp_note_.set_xalign(0);
         interp_note_.set_line_wrap(true);
-        interp_note_.set_max_width_chars(24);
+        interp_note_.set_max_width_chars(16);
         interp_note_.get_style_context()->add_class("dim-label");
         b.pack_start(interp_note_, Gtk::PACK_SHRINK);
         flow_bar_.set_valign(Gtk::ALIGN_CENTER);
@@ -399,7 +430,7 @@ ColourPanel::ColourPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 1
         b.pack_start(flow_row_, Gtk::PACK_SHRINK);
         flow_note_.set_xalign(0);
         flow_note_.set_line_wrap(true);
-        flow_note_.set_max_width_chars(24);
+        flow_note_.set_max_width_chars(16);
         flow_note_.get_style_context()->add_class("dim-label");
         b.pack_start(flow_note_, Gtk::PACK_SHRINK);
         detect_.signal_clicked().connect([this] { start_job(true); });
@@ -496,7 +527,9 @@ ColourPanel::ColourPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 1
         b.pack_start(lut_mix_, Gtk::PACK_SHRINK);
         lut_row("Every clip on this track", track_lut_name_, track_lut_clear_,
                 "Apply a .cube LUT to every clip on this track, after each clip's grade", true);
-        b.pack_start(*dim_text("The output LUT for the whole film is in Project Settings.", true), Gtk::PACK_SHRINK);
+        auto *lut_note = dim_text("The output LUT for the whole film is in Project Settings.", true);
+        lut_note->set_max_width_chars(16);
+        b.pack_start(*lut_note, Gtk::PACK_SHRINK);
         body_.pack_start(lut_card_, Gtk::PACK_SHRINK);
         lut_mix_.adjustment()->signal_value_changed().connect([this] {
             const double v = lut_mix_.value() / 100.0;
@@ -522,8 +555,8 @@ ColourPanel::ColourPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 1
             l->get_style_context()->add_class("dim-label");
             col->pack_start(*l, Gtk::PACK_SHRINK);
             wheels_[i].set_tooltip_text(std::string(kWheelTips[i]) + ". Shift-drag for fine moves; double-click to reset.");
-            col->pack_start(wheels_[i], Gtk::PACK_SHRINK);
-            wrow->pack_start(*col);
+            col->pack_start(wheels_[i], Gtk::PACK_EXPAND_WIDGET);
+            wrow->pack_start(*col, Gtk::PACK_EXPAND_WIDGET);
             const std::string name = kWheelNames[i];
             wheels_[i].signal_begin.connect([this, name] { begin(name + " colour"); });
             wheels_[i].signal_end.connect([this] { end(); });
@@ -576,6 +609,10 @@ ColourPanel::ColourPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 1
         curve_ch_.add_item("1", "Red");
         curve_ch_.add_item("2", "Green");
         curve_ch_.add_item("3", "Blue");
+        // Four default-padded segments were wider than the inspector. Keep
+        // the names readable and let the row shrink with the card.
+        curve_ch_.set_hexpand(true);
+        curve_ch_.get_style_context()->add_class("curve-ch");
         curve_ch_.set_active("0");
         curve_ch_.signal_changed.connect([this](const std::string &id) {
             channel_ = std::atoi(id.c_str());
@@ -592,11 +629,12 @@ ColourPanel::ColourPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 1
         });
         grade_note_.set_xalign(0);
         grade_note_.set_line_wrap(true);
-        grade_note_.set_max_width_chars(24);
+        grade_note_.set_max_width_chars(16);
         grade_note_.get_style_context()->add_class("dim-label");
         b.pack_start(grade_note_, Gtk::PACK_SHRINK);
         body_.pack_start(grade_card_, Gtk::PACK_SHRINK);
     }
+    body_.set_hexpand(true);
     pack_start(body_, Gtk::PACK_SHRINK);
 
     editor_.signal_selection.connect([this] { sync(); });

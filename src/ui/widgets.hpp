@@ -51,8 +51,8 @@ private:
     bool expanded_ = true;
 };
 
-// "Label  [=====o----]  [ 80 ]": a slim slider with an inline number box,
-// both on one adjustment.
+// Label and number on one row, slider underneath, both on one adjustment.
+// A slider beside the number is wider than the inspector at the default size.
 class NumberSlider : public Gtk::Box {
 public:
     NumberSlider(const std::string &label, double lo, double hi, double step, int digits, const std::string &unit = "");

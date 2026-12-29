@@ -49,6 +49,7 @@ Gtk::ScrolledWindow *scroller(Gtk::Widget &child) {
     auto *sc = Gtk::manage(new Gtk::ScrolledWindow());
     sc->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
     sc->set_min_content_width(120);
+    child.set_hexpand(true);
     sc->add(child);
     return sc;
 }
@@ -114,6 +115,8 @@ const std::uint32_t kSwatches[] = {0xff39ff14, 0xff2fb344, 0xffffffff, 0xfff5d76
 Inspector::Inspector(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8), editor_(editor) {
     thumb_dispatch_.connect(sigc::mem_fun(*this, &Inspector::thumbs_ready));
     get_style_context()->add_class("lve-inspector");
+    // The pane prefers 250 px. Pages must shrink to that width so controls
+    // are not clipped on the right.
     set_size_request(250, -1);
     tabs_.add_item("clip", "Clip", "Size, position, sound and how the clip starts");
     text_tab_ = tabs_.add_item("text", "Text", "The title's words, look and animation");
@@ -123,11 +126,18 @@ Inspector::Inspector(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8), e
     tabs_.set_margin_start(10);
     tabs_.set_margin_end(10);
     tabs_.set_margin_top(8);
-    tabs_.signal_changed.connect([this](const std::string &id) { stack_.set_visible_child(id); });
+    tabs_.signal_changed.connect([this](const std::string &id) {
+        stack_.set_visible_child(id);
+        reveal_page();
+    });
     pack_start(tabs_, Gtk::PACK_SHRINK);
     stack_.set_transition_type(theme::animations() ? Gtk::STACK_TRANSITION_TYPE_CROSSFADE
                                                    : Gtk::STACK_TRANSITION_TYPE_NONE);
     stack_.set_transition_duration(120);
+    // Each page keeps its own width. A wide Colour page must not force Clip
+    // or Effects to be laid out past the inspector's right edge.
+    stack_.set_hhomogeneous(false);
+    stack_.set_vhomogeneous(false);
     pack_start(stack_, Gtk::PACK_EXPAND_WIDGET);
     build_clip_tab();
     build_text_tab();
@@ -246,7 +256,11 @@ void Inspector::build_anim_card() {
         r.label->set_xalign(0);
         r.label->set_hexpand(true);
         r.value = spin(d.lo, d.hi, d.step, 0);
+        r.value->set_width_chars(4);
+        r.value->set_max_width_chars(5);
         r.value->set_tooltip_text(std::string(d.name) + " (" + d.unit + ") at the playhead");
+        r.label->set_ellipsize(Pango::ELLIPSIZE_END);
+        r.label->set_hexpand(true);
         r.prev = Gtk::manage(new Gtk::Button("\u2039"));
         r.next = Gtk::manage(new Gtk::Button("\u203a"));
         r.clear = Gtk::manage(new Gtk::Button("\u00d7"));
@@ -312,6 +326,9 @@ void Inspector::build_anim_card() {
         r.clear->signal_clicked().connect([this, prop, name] {
             key_edit(prop, "Remove keyframes", [prop](Clip &cl, Micros) { return cl.keys.erase(prop) > 0; });
         });
+        for (Gtk::Button *x : {r.prev, r.next, r.clear})
+            x->set_size_request(22, -1);
+        grid->set_hexpand(true);
         grid->attach(*r.diamond, 0, row, 1, 1);
         grid->attach(*r.label, 1, row, 1, 1);
         grid->attach(*r.value, 2, row, 1, 1);
@@ -378,16 +395,40 @@ void Inspector::show_page(const std::string &id) {
 }
 
 void Inspector::reveal_page() {
-    // GtkStack / no-show-all cards can stay 1x1 after a clip is selected, so
-    // the inspector looks empty even though the clip details are visible.
+    // GtkStack leaves a page that was hidden at realize at 1x1. Switching
+    // tabs does not change the inspector's size, so ask GTK to allocate the
+    // newly shown page. Only re-show widgets on the current page that sync()
+    // left visible; show_all(), or showing another page's children, would
+    // reveal cards that are intentionally hidden.
     Gtk::Widget *page = stack_.get_visible_child();
     if (!page)
         return;
     page->show();
-    for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{&clip_head_, &size_card_, &sound_card_, &start_card_,
-                                                              &speed_card_, &anim_card_}) {
-        if (w->get_visible())
-            w->show();
+    if (auto *bin = dynamic_cast<Gtk::Bin *>(page)) {
+        if (Gtk::Widget *child = bin->get_child())
+            if (child->get_visible())
+                child->show();
+    }
+    const std::string id = stack_.get_visible_child_name();
+    if (id == "clip") {
+        for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{&clip_head_, &size_card_, &sound_card_, &start_card_,
+                                                                  &speed_card_, &anim_card_}) {
+            if (w->get_visible())
+                w->show();
+        }
+    } else if (id == "text") {
+        if (text_empty_.get_visible())
+            text_empty_.show();
+        if (text_controls_.get_visible())
+            text_controls_.show();
+    } else if (id == "effects") {
+        if (fx_box_.get_visible())
+            fx_box_.show();
+    } else if (id == "colour" && colour_) {
+        colour_->show();
+        for (Gtk::Widget *w : colour_->get_children())
+            if (w->get_visible())
+                w->show();
     }
     page->queue_resize();
     stack_.queue_resize();
@@ -516,6 +557,8 @@ void Inspector::build_clip_tab() {
     name_.get_style_context()->add_class("name-entry");
     name_.set_can_focus(true);
     name_.property_has_frame() = false;
+    name_.set_width_chars(8);
+    name_.set_hexpand(true);
     name_.set_tooltip_text("Clip name (shown on the timeline)");
     name_.signal_activate().connect([this] {
         const std::string n = name_.get_text();
@@ -529,12 +572,15 @@ void Inspector::build_clip_tab() {
         }
         return false;
     });
-    clip_head_.pack_start(name_, Gtk::PACK_SHRINK);
+    clip_head_.pack_start(name_, Gtk::PACK_EXPAND_WIDGET);
     clip_info_.set_xalign(0);
     clip_info_.set_line_wrap(true);
-    clip_info_.set_max_width_chars(34);
+    clip_info_.set_line_wrap_mode(Pango::WRAP_WORD_CHAR);
+    clip_info_.set_width_chars(1);
+    clip_info_.set_max_width_chars(18);
+    clip_info_.set_hexpand(true);
     clip_info_.get_style_context()->add_class("dim-label");
-    clip_head_.pack_start(clip_info_, Gtk::PACK_SHRINK);
+    clip_head_.pack_start(clip_info_, Gtk::PACK_EXPAND_WIDGET);
     clip_times_.set_xalign(0);
     clip_times_.get_style_context()->add_class("num");
     clip_head_.pack_start(clip_times_, Gtk::PACK_SHRINK);
@@ -559,8 +605,6 @@ void Inspector::build_clip_tab() {
         });
     });
     sb.pack_start(fit_seg_, Gtk::PACK_SHRINK);
-    xf_grid_.set_row_spacing(6);
-    xf_grid_.set_column_spacing(8);
     x_ = spin(-8000, 8000, 1, 0);
     y_ = spin(-8000, 8000, 1, 0);
     scale_ = spin(1, 800, 1, 0);
@@ -569,6 +613,10 @@ void Inspector::build_clip_tab() {
     xf_grid_.set_row_spacing(2);
     xf_grid_.set_column_spacing(10);
     xf_grid_.set_column_homogeneous(true);
+    x_->set_hexpand(true);
+    y_->set_hexpand(true);
+    scale_->set_hexpand(true);
+    rot_->set_hexpand(true);
     xf_grid_.attach(*row_label("X"), 0, 0);
     xf_grid_.attach(*row_label("Y"), 1, 0);
     xf_grid_.attach(*x_, 0, 1);
@@ -633,9 +681,13 @@ void Inspector::build_clip_tab() {
         const int v = std::atoi(smooth_.get_active_id().c_str());
         change("Smooth slow motion", [v](Project &, Clip &c) { c.interp.motion = v; });
     });
-    auto *smooth_row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
+    auto *smooth_row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 4));
     smooth_row->pack_start(*row_label("Smooth slow motion"), Gtk::PACK_SHRINK);
-    smooth_row->pack_start(smooth_, Gtk::PACK_EXPAND_WIDGET);
+    smooth_.set_hexpand(true);
+    for (Gtk::CellRenderer *cell : smooth_.get_cells())
+        if (auto *t = dynamic_cast<Gtk::CellRendererText *>(cell))
+            t->property_ellipsize() = Pango::ELLIPSIZE_END;
+    smooth_row->pack_start(smooth_, Gtk::PACK_SHRINK);
     spb.pack_start(*smooth_row, Gtk::PACK_SHRINK);
     smooth_note_.set_xalign(0);
     smooth_note_.set_line_wrap(true);
@@ -730,11 +782,15 @@ void Inspector::build_clip_tab() {
 
     // How the clip starts.
     auto &tb = start_card_.body();
-    auto *srow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
     start_type_.append("cut", "Cut");
     for (int i = 0; i < kTransitionTypes; ++i)
         start_type_.append(transition_key(TransitionType(i)), transition_name(TransitionType(i)));
     start_type_.set_tooltip_text("How this clip takes over from the clip right before it");
+    start_type_.set_hexpand(true);
+    start_type_.set_size_request(72, -1);
+    for (Gtk::CellRenderer *cell : start_type_.get_cells())
+        if (auto *t = dynamic_cast<Gtk::CellRendererText *>(cell))
+            t->property_ellipsize() = Pango::ELLIPSIZE_END;
     start_type_.signal_changed().connect([this] {
         if (syncing_)
             return;
@@ -748,7 +804,8 @@ void Inspector::build_clip_tab() {
         if (transition_from_key(k, t))
             signal_transition.emit(t);
     });
-    srow->pack_start(start_type_, Gtk::PACK_EXPAND_WIDGET);
+    tb.pack_start(start_type_, Gtk::PACK_SHRINK);
+    auto *srow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
     xfade_ = spin(0, 10, 0.1, 1);
     xfade_->set_tooltip_text("Length of the transition in seconds");
     xfade_->signal_value_changed().connect([this] {
@@ -763,7 +820,7 @@ void Inspector::build_clip_tab() {
     tb.pack_start(*srow, Gtk::PACK_SHRINK);
     start_note_.set_xalign(0);
     start_note_.set_line_wrap(true);
-    start_note_.set_max_width_chars(30);
+    start_note_.set_max_width_chars(22);
     start_note_.get_style_context()->add_class("dim-label");
     tb.pack_start(start_note_, Gtk::PACK_SHRINK);
     clip_box_.pack_start(start_card_, Gtk::PACK_SHRINK);
@@ -775,7 +832,7 @@ void Inspector::build_text_tab() {
     text_box_.set_border_width(10);
     text_empty_.set_text("Select a title on the timeline, or add one from Titles in the media bin.");
     text_empty_.set_line_wrap(true);
-    text_empty_.set_max_width_chars(30);
+    text_empty_.set_max_width_chars(16);
     text_empty_.get_style_context()->add_class("dim-label");
     text_box_.pack_start(text_empty_, Gtk::PACK_SHRINK);
 
@@ -789,8 +846,9 @@ void Inspector::build_text_tab() {
     text_.set_border_width(6);
     tf->add(text_);
     words->body().pack_start(*tf, Gtk::PACK_SHRINK);
-    words->body().pack_start(*dim_text("First line is the title, next lines the subtitle. Tip: double-click the title on the preview to type there.", true),
-                             Gtk::PACK_SHRINK);
+    auto *tip = dim_text("First line is the title, next lines the subtitle. Tip: double-click the title on the preview to type there.", true);
+    tip->set_max_width_chars(16);
+    words->body().pack_start(*tip, Gtk::PACK_SHRINK);
     text_.get_buffer()->signal_changed().connect([this] {
         if (syncing_)
             return;
@@ -803,10 +861,11 @@ void Inspector::build_text_tab() {
     tc.pack_start(*words, Gtk::PACK_SHRINK);
     words_card_ = words;
     // Captions take their look from the captions track.
-    caption_card_.body().pack_start(
-        *dim_text("All captions share one style and sit centred at the bottom (or top) of the picture. "
-                  "Each line shows as typed; long lines wrap.", true),
-        Gtk::PACK_SHRINK);
+    auto *caption_tip = dim_text("All captions share one style and sit centred at the bottom (or top) of the picture. "
+                                 "Each line shows as typed; long lines wrap.",
+                                 true);
+    caption_tip->set_max_width_chars(16);
+    caption_card_.body().pack_start(*caption_tip, Gtk::PACK_SHRINK);
     auto *cs = glyph::button("title", "Font, size, colours and position for every caption", "Caption Style\u2026", "ghost");
     cs->signal_clicked().connect([this] { signal_caption_style.emit(); });
     caption_card_.body().pack_start(*cs, Gtk::PACK_SHRINK);
@@ -816,7 +875,7 @@ void Inspector::build_text_tab() {
     auto *look = Gtk::manage(new Card("Look"));
     auto *lf = Gtk::manage(new Gtk::FlowBox());
     lf->set_selection_mode(Gtk::SELECTION_NONE);
-    lf->set_max_children_per_line(3);
+    lf->set_max_children_per_line(2);
     lf->set_min_children_per_line(2);
     lf->set_homogeneous(true);
     lf->set_column_spacing(6);
@@ -824,6 +883,9 @@ void Inspector::build_text_tab() {
     for (const auto &lk : ui::title_looks()) {
         auto *b = Gtk::manage(new Gtk::Button(lk.name));
         b->get_style_context()->add_class("preset-chip");
+        b->set_hexpand(true);
+        if (auto *lab = dynamic_cast<Gtk::Label *>(b->get_child()))
+            lab->set_ellipsize(Pango::ELLIPSIZE_END);
         auto apply = lk.apply;
         const std::string n = lk.name;
         b->signal_clicked().connect([this, apply, n] { change("Look: " + n, [apply](Project &, Clip &c) { apply(c.text); }, false); });
@@ -831,7 +893,13 @@ void Inspector::build_text_tab() {
     }
     look->body().pack_start(*lf, Gtk::PACK_SHRINK);
     look->body().pack_start(*cap_label("TEXT COLOUR"), Gtk::PACK_SHRINK);
-    auto *sw = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
+    auto *sw = Gtk::manage(new Gtk::FlowBox());
+    sw->set_selection_mode(Gtk::SELECTION_NONE);
+    sw->set_min_children_per_line(4);
+    sw->set_max_children_per_line(4);
+    sw->set_column_spacing(4);
+    sw->set_row_spacing(4);
+    sw->set_homogeneous(false);
     for (std::uint32_t argb : kSwatches) {
         auto *b = Gtk::manage(new Gtk::Button());
         b->get_style_context()->add_class("swatch");
@@ -852,12 +920,13 @@ void Inspector::build_text_tab() {
         std::snprintf(tip, sizeof tip, "#%06x", unsigned(argb & 0xffffff));
         b->set_tooltip_text(argb == 0xff39ff14 ? "LCOS green" : argb == 0xff2fb344 ? "LCOS green (soft)" : tip);
         b->signal_clicked().connect([this, argb] { change("Text colour", [argb](Project &, Clip &c) { c.text.color = argb; }); });
-        sw->pack_start(*b, Gtk::PACK_SHRINK);
+        sw->add(*b);
     }
     color_.set_use_alpha(true);
     color_.set_tooltip_text("Any colour");
-    sw->pack_end(color_, Gtk::PACK_SHRINK);
     look->body().pack_start(*sw, Gtk::PACK_SHRINK);
+    look->body().pack_start(color_, Gtk::PACK_SHRINK);
+    color_.set_halign(Gtk::ALIGN_START);
     color_.signal_color_set().connect([this] {
         const auto v = from_rgba(color_.get_rgba());
         change("Text colour", [v](Project &, Clip &c) { c.text.color = v; });
@@ -878,6 +947,10 @@ void Inspector::build_text_tab() {
         for (const auto &n : names)
             font_.append(n, n);
     }
+    font_.set_hexpand(true);
+    for (Gtk::CellRenderer *cell : font_.get_cells())
+        if (auto *t = dynamic_cast<Gtk::CellRendererText *>(cell))
+            t->property_ellipsize() = Pango::ELLIPSIZE_END;
     font_.signal_changed().connect([this] {
         const std::string f = font_.get_active_id();
         if (!f.empty())
@@ -997,6 +1070,10 @@ void Inspector::build_text_tab() {
     position_.append("centre", "Centre");
     position_.append("top", "Top");
     position_.append("bottom", "Bottom centre");
+    position_.set_hexpand(true);
+    for (Gtk::CellRenderer *cell : position_.get_cells())
+        if (auto *t = dynamic_cast<Gtk::CellRendererText *>(cell))
+            t->property_ellipsize() = Pango::ELLIPSIZE_END;
     position_.signal_changed().connect([this] {
         const std::string id = position_.get_active_id();
         if (id.empty() || id == "custom" || syncing_)
@@ -1023,13 +1100,17 @@ void Inspector::build_text_tab() {
         });
     });
     pos->body().pack_start(position_, Gtk::PACK_SHRINK);
-    auto *prow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
+    // One field per row so X and Y fit the inspector, including at 1280x800.
     tx_ = spin(-8000, 8000, 1, 0);
     ty_ = spin(-8000, 8000, 1, 0);
-    prow->pack_start(*row_label("X"), Gtk::PACK_SHRINK);
-    prow->pack_start(*tx_, Gtk::PACK_SHRINK);
-    prow->pack_start(*row_label("Y"), Gtk::PACK_SHRINK);
-    prow->pack_start(*ty_, Gtk::PACK_SHRINK);
+    tx_->set_hexpand(true);
+    ty_->set_hexpand(true);
+    auto *xrow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
+    auto *yrow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
+    xrow->pack_start(*row_label("X"), Gtk::PACK_SHRINK);
+    xrow->pack_start(*tx_, Gtk::PACK_EXPAND_WIDGET);
+    yrow->pack_start(*row_label("Y"), Gtk::PACK_SHRINK);
+    yrow->pack_start(*ty_, Gtk::PACK_EXPAND_WIDGET);
     tx_->signal_value_changed().connect([this] {
         const double v = tx_->get_value();
         change("Move text", [v](Project &, Clip &c) { c.xf.x = v; });
@@ -1038,7 +1119,8 @@ void Inspector::build_text_tab() {
         const double v = ty_->get_value();
         change("Move text", [v](Project &, Clip &c) { c.xf.y = v; });
     });
-    pos->body().pack_start(*prow, Gtk::PACK_SHRINK);
+    pos->body().pack_start(*xrow, Gtk::PACK_SHRINK);
+    pos->body().pack_start(*yrow, Gtk::PACK_SHRINK);
     tc.pack_start(*pos, Gtk::PACK_SHRINK);
 
     // Animate.
@@ -1058,9 +1140,17 @@ void Inspector::build_text_tab() {
     });
     arow->pack_start(*row_label("In"), Gtk::PACK_SHRINK);
     arow->pack_start(anim_in_, Gtk::PACK_EXPAND_WIDGET);
-    arow->pack_start(*row_label("Out"), Gtk::PACK_SHRINK);
-    arow->pack_start(anim_out_, Gtk::PACK_EXPAND_WIDGET);
+    anim_in_.set_hexpand(true);
+    anim_out_.set_hexpand(true);
+    for (Gtk::ComboBoxText *cb : {&anim_in_, &anim_out_})
+        for (Gtk::CellRenderer *cell : cb->get_cells())
+            if (auto *t = dynamic_cast<Gtk::CellRendererText *>(cell))
+                t->property_ellipsize() = Pango::ELLIPSIZE_END;
+    auto *orow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
+    orow->pack_start(*row_label("Out"), Gtk::PACK_SHRINK);
+    orow->pack_start(anim_out_, Gtk::PACK_EXPAND_WIDGET);
     anim->body().pack_start(*arow, Gtk::PACK_SHRINK);
+    anim->body().pack_start(*orow, Gtk::PACK_SHRINK);
     tc.pack_start(*anim, Gtk::PACK_SHRINK);
 
     text_box_.pack_start(text_controls_, Gtk::PACK_SHRINK);
@@ -1068,22 +1158,23 @@ void Inspector::build_text_tab() {
 }
 
 void Inspector::build_effects_tab() {
-    fx_box_.set_border_width(10);
+    fx_box_.set_border_width(8);
     auto *row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
     fx_title_.set_xalign(0);
     fx_title_.set_ellipsize(Pango::ELLIPSIZE_END);
     fx_title_.get_style_context()->add_class("h2");
     row->pack_start(fx_title_, Gtk::PACK_EXPAND_WIDGET);
+    fx_box_.pack_start(*row, Gtk::PACK_SHRINK);
     compare_ = glyph::toggle("compare", "Before / After: show the picture without effects on the left of the preview",
                              "Before / After", "tbtn");
     compare_->signal_toggled().connect([this] { signal_compare.emit(compare_->get_active()); });
-    row->pack_end(*compare_, Gtk::PACK_SHRINK);
-    fx_box_.pack_start(*row, Gtk::PACK_SHRINK);
+    compare_->set_halign(Gtk::ALIGN_END);
+    fx_box_.pack_start(*compare_, Gtk::PACK_SHRINK);
     fx_box_.pack_start(*cap_label("ADD AN EFFECT"), Gtk::PACK_SHRINK);
     gallery_.set_selection_mode(Gtk::SELECTION_NONE);
     gallery_.set_homogeneous(true);
     gallery_.set_min_children_per_line(2);
-    gallery_.set_max_children_per_line(3);
+    gallery_.set_max_children_per_line(2);
     gallery_.set_row_spacing(8);
     gallery_.set_column_spacing(6);
     gallery_.get_style_context()->add_class("fx-gallery");
@@ -1150,7 +1241,7 @@ void Inspector::sync() {
             if (m->fps > 0)
                 info += (info.empty() ? "" : "  \u00b7  ") + Glib::ustring::format(std::fixed, std::setprecision(2), m->fps) + " fps";
             if (!m->codecs.empty())
-                info += (info.empty() ? "" : "  \u00b7  ") + m->codecs;
+                info += (info.empty() ? "" : "\n") + m->codecs;
             if (!Glib::file_test(c->path, Glib::FILE_TEST_EXISTS))
                 info += "\nMedia offline: " + c->path;
         } else if (!c->path.empty() && !Glib::file_test(c->path, Glib::FILE_TEST_EXISTS)) {

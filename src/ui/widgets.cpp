@@ -60,6 +60,8 @@ Card::Card(const std::string &title, bool collapsible) : Gtk::Box(Gtk::ORIENTATI
     head_.set_margin_end(6);
     head_.set_margin_top(6);
     title_.set_xalign(0);
+    title_.set_ellipsize(Pango::ELLIPSIZE_END);
+    title_.set_hexpand(true);
     title_.get_style_context()->add_class("cap");
     set_title(title);
     if (collapsible) {
@@ -67,7 +69,7 @@ Card::Card(const std::string &title, bool collapsible) : Gtk::Box(Gtk::ORIENTATI
         auto *hb = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
         chev_ = Gtk::manage(new glyph::Icon("chev", 12));
         hb->pack_start(*chev_, Gtk::PACK_SHRINK);
-        hb->pack_start(title_, Gtk::PACK_SHRINK);
+        hb->pack_start(title_, Gtk::PACK_EXPAND_WIDGET);
         ev->add(*hb);
         ev->signal_button_press_event().connect([this](GdkEventButton *e) {
             if (e->button == 1 && e->type == GDK_BUTTON_PRESS)
@@ -108,10 +110,13 @@ void Card::set_expanded(bool on) {
 
 NumberSlider::NumberSlider(const std::string &label, double lo, double hi, double step, int digits,
                            const std::string &unit)
-    : Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8), adj_(Gtk::Adjustment::create(lo, lo, hi, step, step * 10, 0)),
+    : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 2), adj_(Gtk::Adjustment::create(lo, lo, hi, step, step * 10, 0)),
       label_(label), scale_(adj_, Gtk::ORIENTATION_HORIZONTAL), spin_(adj_, step, digits), unit_(unit) {
+    // Label and number on the first row, slider underneath. A slider beside
+    // the spin buttons is still wider than the inspector at the default size.
     label_.set_xalign(0);
-    label_.set_size_request(64, -1);
+    label_.set_ellipsize(Pango::ELLIPSIZE_END);
+    label_.set_hexpand(true);
     label_.get_style_context()->add_class("dim");
     scale_.set_draw_value(false);
     scale_.set_digits(digits);
@@ -134,15 +139,17 @@ NumberSlider::NumberSlider(const std::string &label, double lo, double hi, doubl
                 return true;
             },
             false);
-    pack_start(label_, Gtk::PACK_SHRINK);
-    pack_start(scale_, Gtk::PACK_EXPAND_WIDGET);
-    pack_start(spin_, Gtk::PACK_SHRINK);
+    auto *top = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
+    top->pack_start(label_, Gtk::PACK_EXPAND_WIDGET);
+    top->pack_start(spin_, Gtk::PACK_SHRINK);
     if (!unit.empty()) {
         unit_.get_style_context()->add_class("dim");
         unit_.set_width_chars(2);
         unit_.set_xalign(0);
-        pack_start(unit_, Gtk::PACK_SHRINK);
+        top->pack_start(unit_, Gtk::PACK_SHRINK);
     }
+    pack_start(*top, Gtk::PACK_SHRINK);
+    pack_start(scale_, Gtk::PACK_SHRINK);
 }
 
 void NumberSlider::set_value(double v) { adj_->set_value(v); }

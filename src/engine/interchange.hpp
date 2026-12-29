@@ -39,7 +39,7 @@ struct EdlReport {
 
 // Read a CMX 3600 EDL into new tracks of p, record start at timeline 0.
 // Media is found from "* SOURCE FILE:" comments, then by clip name in the
-// bin, then by clip name next to the EDL. All or nothing.
+// bin, then by clip name next to the EDL. All or nothing. Never throws.
 bool import_edl(Project &p, const std::string &text, const std::string &edl_dir, EdlReport &report);
 
 // Timecode helpers (nominal integer rate, e.g. 30 for 29.97; drop frame

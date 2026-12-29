@@ -7,9 +7,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <map>
 #include <numeric>
 #include <set>
@@ -739,6 +742,28 @@ bool all_digits(const std::string &s) {
     return true;
 }
 
+// Digit tokens can be longer than stoi/stoll accept. Parse without throwing.
+bool parse_ll(const std::string &s, long long &out) {
+    // long long tops out at 19 digits; strtoll still rejects values past LLONG_MAX.
+    if (!all_digits(s) || s.size() > 19)
+        return false;
+    errno = 0;
+    char *end = nullptr;
+    const long long v = std::strtoll(s.c_str(), &end, 10);
+    if (errno == ERANGE || !end || *end != '\0')
+        return false;
+    out = v;
+    return true;
+}
+
+bool parse_event_num(const std::string &s, int &out) {
+    long long v = 0;
+    if (!parse_ll(s, v) || v < 0 || v > INT_MAX)
+        return false;
+    out = int(v);
+    return true;
+}
+
 std::vector<std::string> edl_tokens(const std::string &line) {
     std::vector<std::string> out;
     std::string cur;
@@ -780,7 +805,7 @@ bool read_edl_line(std::istream &in, std::string &line, bool &too_long) {
 
 }  // namespace
 
-bool import_edl(Project &p, const std::string &text, const std::string &edl_dir, EdlReport &rep) {
+bool import_edl(Project &p, const std::string &text, const std::string &edl_dir, EdlReport &rep) try {
     rep = EdlReport{};
     const int rate = nominal_rate(p);
     bool drop = false;
@@ -801,14 +826,16 @@ bool import_edl(Project &p, const std::string &text, const std::string &edl_dir,
             std::size_t i = 4;
             long long len = 0;
             if (i < tok.size() && all_digits(tok[i]) && i + 4 < tok.size() && edl_timecode(tok[i + 1])) {
-                len = std::stoll(tok[i]);
+                if (!parse_ll(tok[i], len))
+                    continue;
                 ++i;
             }
             if (i + 3 < tok.size() && edl_timecode(tok[i]) && edl_timecode(tok[i + 1]) && edl_timecode(tok[i + 2]) &&
                 edl_timecode(tok[i + 3]) && i + 4 == tok.size()) {
-                any_line = true;
                 Event e;
-                e.num = std::stoi(tok[0]);
+                if (!parse_event_num(tok[0], e.num))
+                    continue;
+                any_line = true;
                 e.reel = tok[1];
                 e.channel = tok[2];
                 e.kind = tok[3];
@@ -1039,6 +1066,14 @@ bool import_edl(Project &p, const std::string &text, const std::string &edl_dir,
     t.touch();
     p = std::move(t);
     return true;
+} catch (const std::exception &e) {
+    rep = EdlReport{};
+    rep.error = std::string("Couldn't read the EDL: ") + e.what();
+    return false;
+} catch (...) {
+    rep = EdlReport{};
+    rep.error = "Couldn't read the EDL.";
+    return false;
 }
 
 }  // namespace lve
