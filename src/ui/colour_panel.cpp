@@ -31,6 +31,17 @@ Gtk::Button *ghost(Gtk::Button &b, const std::string &tip) {
     return &b;
 }
 
+// Combo boxes otherwise keep the width of their longest item. 128 px still
+// shows "From the file"; longer closed values ellipsize, and the popup keeps
+// the full names.
+void fit_combo(Gtk::ComboBoxText &cb) {
+    cb.set_hexpand(true);
+    cb.set_size_request(128, -1);
+    for (Gtk::CellRenderer *cell : cb.get_cells())
+        if (auto *t = dynamic_cast<Gtk::CellRendererText *>(cell))
+            t->property_ellipsize() = Pango::ELLIPSIZE_END;
+}
+
 std::string pick_cube(Gtk::Widget &from, const std::string &title, const std::string &current) {
     auto *top = dynamic_cast<Gtk::Window *>(from.get_toplevel());
     Gtk::FileChooserDialog d(title, Gtk::FILE_CHOOSER_ACTION_OPEN);
@@ -83,7 +94,9 @@ void hue_rgb(double a, double &r, double &g, double &b) {
 // ---------------------------------------------------------------- wheel
 
 ColourWheel::ColourWheel() {
-    set_size_request(84, 84);
+    // Three 84 px wheels made the Grade card wider than the default inspector.
+    set_size_request(64, 64);
+    set_hexpand(true);
     add_events(Gdk::BUTTON_PRESS_MASK | Gdk::BUTTON_RELEASE_MASK | Gdk::POINTER_MOTION_MASK);
 }
 
@@ -307,7 +320,13 @@ bool CurveEditor::on_button_release_event(GdkEventButton *) {
 // ---------------------------------------------------------------- panel
 
 ColourPanel::ColourPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 10), editor_(editor) {
-    set_border_width(10);
+    set_border_width(0);
+    // Card bodies keep 10 px side margins, which made the 236 px sliders
+    // wider than the default inspector page. Tighten only these Colour cards.
+    for (Card *card : {&interp_card_, &lut_card_, &grade_card_}) {
+        card->body().set_margin_start(0);
+        card->body().set_margin_end(0);
+    }
     empty_.set_text("Select a video, picture or adjustment-layer clip to grade it.");
     empty_.set_line_wrap(true);
     empty_.set_max_width_chars(24);
@@ -366,6 +385,8 @@ ColourPanel::ColourPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 1
         space_.set_tooltip_text("The colours the file was made in. Change it when the file says the wrong thing.");
         range_.set_tooltip_text("Washed-out or crushed blacks usually mean the range is read wrong.");
         field_.set_tooltip_text("Interlaced footage is deinterlaced when it plays and exports.");
+        for (Gtk::ComboBoxText *cb : {&space_, &range_, &field_, &motion_})
+            fit_combo(*cb);
         auto *rrow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
         auto adj = Gtk::Adjustment::create(24, 1, 240, 0.001, 1, 0);
         rate_ = Gtk::manage(new Gtk::SpinButton(adj, 1, 3));
@@ -375,18 +396,27 @@ ColourPanel::ColourPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 1
         rrow->pack_start(*rate_, Gtk::PACK_SHRINK);
         rrow->pack_start(*Gtk::manage(new Gtk::Label("fps")), Gtk::PACK_SHRINK);
         rate_on_.set_tooltip_text("Play every frame at this rate: 60 fps footage at 24 plays in smooth slow motion");
-        auto *frow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
-        frow->pack_start(field_, Gtk::PACK_EXPAND_WIDGET);
+        // Fields + Detect was the wide row (combo 187 + button 64). Detect
+        // sits under the combo so the closed "From the file" text stays readable.
+        auto *frow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 4));
+        frow->pack_start(field_, Gtk::PACK_SHRINK);
+        detect_.set_halign(Gtk::ALIGN_START);
         frow->pack_start(detect_, Gtk::PACK_SHRINK);
         field_.set_hexpand(true);
         int row = 0;
         for (auto pr : {std::pair<const char *, Gtk::Widget *>{"Colours", &space_}, {"Range", &range_},
-                        {"Fields", frow}, {"Frame rate", rrow}, {"Rate mismatch", &motion_}}) {
+                        {"Fields", frow}, {"Rate mismatch", &motion_}}) {
             g->attach(*row_label(pr.first), 0, row);
             pr.second->set_hexpand(true);
             g->attach(*pr.second, 1, row++);
         }
         b.pack_start(*g, Gtk::PACK_SHRINK);
+        // Frame rate + Play at + spin + fps was the other wide row. The label
+        // goes above the controls so the spin and fps stay fully on screen.
+        auto *rate_box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 4));
+        rate_box->pack_start(*row_label("Frame rate"), Gtk::PACK_SHRINK);
+        rate_box->pack_start(*rrow, Gtk::PACK_SHRINK);
+        b.pack_start(*rate_box, Gtk::PACK_SHRINK);
         interp_note_.set_xalign(0);
         interp_note_.set_line_wrap(true);
         interp_note_.set_max_width_chars(24);
@@ -522,8 +552,8 @@ ColourPanel::ColourPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 1
             l->get_style_context()->add_class("dim-label");
             col->pack_start(*l, Gtk::PACK_SHRINK);
             wheels_[i].set_tooltip_text(std::string(kWheelTips[i]) + ". Shift-drag for fine moves; double-click to reset.");
-            col->pack_start(wheels_[i], Gtk::PACK_SHRINK);
-            wrow->pack_start(*col);
+            col->pack_start(wheels_[i], Gtk::PACK_EXPAND_WIDGET);
+            wrow->pack_start(*col, Gtk::PACK_EXPAND_WIDGET);
             const std::string name = kWheelNames[i];
             wheels_[i].signal_begin.connect([this, name] { begin(name + " colour"); });
             wheels_[i].signal_end.connect([this] { end(); });
