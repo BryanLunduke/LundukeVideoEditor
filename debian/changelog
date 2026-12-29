@@ -3,7 +3,7 @@ lunduke-video-editor (1.1.0-5) unstable; urgency=medium
   * Keep neighbour-capped nested clips from overlapping at slow and
     fractional speeds, and stop crafted EDL numbers from aborting import.
   * Show inspector Effects, Colour and Text pages on the first tab click,
-    fit Colour and other inspector controls in the default panel, and
+    give the inspector a little more width so Colour controls fit, and
     show an empty-state message in the Export Queue.
   * Refuse exports that would overwrite clip or track LUTs, and probe
     the real first sequence frame when the file name contains %06d.

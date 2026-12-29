@@ -4369,7 +4369,7 @@ void MainWindow::clamp_panes() {
     const int w = std::max(1, get_allocated_width());
     // Use the window width, not a stale paned allocation: after a shrink from
     // 1440 to 800 the old preview divider would otherwise crush the inspector.
-    const int inspector_min = w < 1000 ? 220 : 250;
+    const int inspector_min = w < 1000 ? 220 : 360;
     const int preview_min = 120;
     const int bin_max = std::max(80, w - preview_min - inspector_min);
     const int bin = std::clamp(top_left_.get_position(), 80, bin_max);
@@ -4387,7 +4387,7 @@ void MainWindow::clamp_panes() {
 
 void MainWindow::restore_layout() {
     const int w = get_allocated_width(), h = get_allocated_height();
-    const int inspector_min = w < 1000 ? 220 : 250;
+    const int inspector_min = w < 1000 ? 220 : 360;
     const int bin_min = w < 900 ? 292 : 310;
     const int bin = std::clamp(std::max(bin_min, app_settings::get_int("bin-width", bin_min)), 80,
                                std::max(80, w - 120 - inspector_min));
