@@ -185,7 +185,19 @@ void Project::sync_nested_lengths() {
                     return &t;
         return nullptr;
     };
+    auto follows = [](const Clip &c, Micros d) {
+        return c.in == 0 && ((c.source_length == 0 && c.out == d) ||
+                             (c.source_length > 0 && c.out == c.source_length));
+    };
     auto sync_tracks = [&](std::vector<Track> &trs) {
+        // Decide from the lengths present at the start of this pass. Updating
+        // one partner first must not make the other look already trimmed.
+        struct Pending {
+            Clip *clip = nullptr;
+            Micros out = 0;
+            Micros source_length = 0;
+        };
+        std::vector<Pending> pending;
         for (Track &t : trs) {
             for (Clip &c : t.clips) {
                 const int n = sequence_of(c.path);
@@ -197,63 +209,45 @@ void Project::sync_nested_lengths() {
                 // Untrimmed nest: in at the start, and out still matches the
                 // length we last followed. Legacy nests used source_length 0;
                 // those follow only while out still equals the inner duration.
-                const bool follow = c.in == 0 && ((c.source_length == 0 && c.out == d) ||
-                                                 (c.source_length > 0 && c.out == c.source_length));
-                if (follow) {
+                if (follows(c, d)) {
                     Micros new_out = d;
                     Micros new_dur = clip_duration_for_out(c, new_out);
                     // Growing must not overlap the next clip on this track.
                     // Leave later clips where they are. Moving the neighbour
                     // away does not grow the nest again: out no longer equals
                     // source_length, so a later sync treats it as trimmed.
-                    // The user reveals the extra length by trimming the nest
-                    // after making room.
                     Micros room = room_after(t, c);
                     if (c.link) {
                         if (Clip *partner = find_clip(trs, c.link)) {
-                            if (Track *pt = track_of_clip(trs, partner->id)) {
-                                const Micros partner_room = room_after(*pt, *partner);
-                                if (partner_room >= 0 && (room < 0 || partner_room < room))
-                                    room = partner_room;
+                            // Only a partner that is following the same nest
+                            // shares this growth limit. A partner the user
+                            // trimmed on its own does not cap or shrink it.
+                            if (sequence_of(partner->path) == n && follows(*partner, d)) {
+                                if (Track *pt = track_of_clip(trs, partner->id)) {
+                                    const Micros partner_room = room_after(*pt, *partner);
+                                    if (partner_room >= 0) {
+                                        const Micros partner_limit = std::max(partner_room, c.duration());
+                                        if (room < 0 || partner_limit < room)
+                                            room = partner_limit;
+                                    }
+                                }
                             }
                         }
                     }
                     if (room >= 0 && new_dur > room && room > 0)
                         new_out = out_for_duration(c, room);
-                    if (new_out > c.in) {
-                        c.out = new_out;
-                        c.source_length = d;
-                    }
-                } else {
-                    // Keep the trim limit equal to the current inner length.
-                    // A shrink that leaves out past the new end is pulled
-                    // back; growth does not extend a clip the user trimmed
-                    // or that a neighbour previously limited.
-                    c.source_length = d;
-                    if (c.out > d && c.in < d)
-                        c.out = d;
+                    if (new_out > c.in)
+                        pending.push_back({&c, new_out, d});
+                } else if (c.source_length == 0) {
+                    // Remember the inner length so a later growth is not
+                    // mistaken for an untrimmed nest.
+                    pending.push_back({&c, c.out, d});
                 }
             }
         }
-        // Linked picture and sound nests must stay the same length even when
-        // only one track had a neighbour in the way.
-        for (Track &t : trs) {
-            for (Clip &c : t.clips) {
-                if (!c.link || !sequence_of(c.path))
-                    continue;
-                Clip *partner = find_clip(trs, c.link);
-                if (!partner || partner->link != c.id)
-                    continue;
-                if (c.duration() == partner->duration())
-                    continue;
-                Clip *longer = c.duration() > partner->duration() ? &c : partner;
-                const Micros keep = std::min(c.duration(), partner->duration());
-                if (keep <= 0)
-                    continue;
-                const Micros new_out = out_for_duration(*longer, keep);
-                if (new_out > longer->in)
-                    longer->out = new_out;
-            }
+        for (const Pending &p : pending) {
+            p.clip->out = p.out;
+            p.clip->source_length = p.source_length;
         }
     };
     // Nested sequences can nest further; a few passes settle the lengths.

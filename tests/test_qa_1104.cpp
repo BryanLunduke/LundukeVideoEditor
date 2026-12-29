@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include <utime.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -300,7 +301,8 @@ int main() {
                 vn = &c;
         CHECK(vn && vn->end() <= kSecond);
         CHECK(vn && vn->source_length == 2 * kSecond);
-        CHECK(p.trim_out(vn->id, 2 * kSecond, true, false));
+        const Micros clamped_out = vn->out;
+        const Micros clamped_len = vn->source_length;
         p.open_sequence(sub);
         if (!p.tracks[0].clips.empty())
             p.remove(p.tracks[0].clips.back().id);
@@ -310,9 +312,68 @@ int main() {
         for (const auto &c : p.tracks[0].clips)
             if (sequence_of(c.path) == sub)
                 vn = &c;
-        CHECK(vn && vn->source_length == kSecond);
-        CHECK(vn && vn->out <= kSecond);
+        // A nest limited by a neighbour is treated as trimmed. Shrinking the
+        // inner sequence does not rewrite that trim or its source length.
+        CHECK(vn && vn->out == clamped_out);
+        CHECK(vn && vn->source_length == clamped_len);
         CHECK(p.validate().empty());
+    }
+
+    // An intentional length difference between linked nests survives touch and load.
+    {
+        Project p;
+        const int v1 = p.add_track(TrackKind::Video, "V1");
+        const int a1 = p.add_track(TrackKind::Audio, "A1");
+        Clip v = text_clip("V", 0, 2 * kSecond);
+        Clip a = text_clip("A", 0, 2 * kSecond);
+        const int vid = p.add_clip(v1, v);
+        const int aid = p.add_clip(a1, a);
+        CHECK(p.link(vid, aid));
+        const int sub = p.nest_clips({vid}, "Split");
+        CHECK(sub > 0);
+        p.touch();
+        const Clip *vn = nullptr;
+        for (const auto &c : p.tracks[0].clips)
+            if (sequence_of(c.path) == sub)
+                vn = &c;
+        CHECK(vn);
+        CHECK(p.trim_out(vn->id, kSecond, false, false));
+        p.touch();
+        vn = nullptr;
+        const Clip *an = nullptr;
+        for (const auto &t : p.tracks)
+            for (const auto &c : t.clips)
+                if (sequence_of(c.path) == sub)
+                    (t.kind == TrackKind::Audio ? an : vn) = &c;
+        CHECK(vn && an && vn->duration() == kSecond && an->duration() == 2 * kSecond);
+        // The trimmed picture must not cap growth of the sound nest that is still following.
+        p.open_sequence(sub);
+        Micros split_end = 0;
+        for (const auto &t : p.tracks)
+            for (const auto &c : t.clips)
+                split_end = std::max(split_end, c.end());
+        p.add_clip(p.tracks[0].id, text_clip("More", split_end, kSecond));
+        p.touch();
+        p.open_sequence(1);
+        vn = an = nullptr;
+        for (const auto &t : p.tracks)
+            for (const auto &c : t.clips)
+                if (sequence_of(c.path) == sub)
+                    (t.kind == TrackKind::Audio ? an : vn) = &c;
+        CHECK(vn && vn->duration() == kSecond);
+        CHECK(an && an->duration() > 2 * kSecond);
+        const std::string saved = dir + "/split-link.lve";
+        std::string err;
+        CHECK(save_project(p, saved, &err));
+        Project loaded;
+        std::vector<std::string> missing;
+        CHECK(load_project(saved, loaded, &err, &missing));
+        vn = an = nullptr;
+        for (const auto &t : loaded.tracks)
+            for (const auto &c : t.clips)
+                if (sequence_of(c.path) == sub)
+                    (t.kind == TrackKind::Audio ? an : vn) = &c;
+        CHECK(vn && an && vn->duration() == kSecond && an->duration() > 2 * kSecond);
     }
 
     // M2: a later sequence frame must not replace project media, including a hard link.
@@ -360,6 +421,35 @@ int main() {
         s.path = dir + "/link.png";
         const ExportResult rh = export_project(p, s);
         CHECK(!rh.ok);
+
+        // A long sequence check stays cheap even with many clips: only frame
+        // names that already exist are compared, against identities built once.
+        Project many;
+        many.width = 64;
+        many.height = 36;
+        many.fps_num = 30;
+        many.fps_den = 1;
+        const int mt = many.add_track(TrackKind::Video, "V1");
+        const Micros span = 10 * 60 * kSecond;
+        const Micros step = span / 300;
+        for (int i = 0; i < 300; ++i) {
+            many.add_clip(mt, text_clip("c", Micros(i) * step, step));
+            MediaItem item;
+            item.path = dir + "/clip-" + std::to_string(i) + ".mp4";
+            many.add_media(item);
+        }
+        many.add_media(m);
+        ExportSettings slow = s;
+        slow.path = dir + "/long.png";
+        slow.fps_num = 30;
+        slow.fps_den = 1;
+        slow.end = 10 * 60 * kSecond;
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::string miss = export_media_conflict(many, slow);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(miss.empty());
+        CHECK(ms < 1000.0);
+        std::printf("sequence conflict check: %.2f ms\n", ms);
     }
 
     if (failures) {

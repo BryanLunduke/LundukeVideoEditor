@@ -1731,7 +1731,70 @@ std::int64_t export_frame_count(const Project &project, const ExportSettings &s)
     const Micros start = std::clamp<Micros>(s.start, 0, std::max<Micros>(0, end));
     if (end <= start || fps_num <= 0)
         return 0;
-    return std::max<std::int64_t>(1, std::llround(double(end - start) * fps_num / (double(kSecond) * fps_den)));
+    // Same count the export loop renders, and image sequences number from 1.
+    const std::int64_t first = av_rescale(start, fps_num, kSecond * std::int64_t(fps_den));
+    const std::int64_t last = av_rescale(end, fps_num, kSecond * std::int64_t(fps_den));
+    return std::max<std::int64_t>(1, last - first);
+}
+
+struct MediaIdentity {
+    std::string path;
+    std::string resolved;
+    dev_t dev = 0;
+    ino_t ino = 0;
+    bool have_ino = false;
+};
+
+void add_media_identity(std::vector<MediaIdentity> &ids, const std::string &path) {
+    if (path.empty() || is_sequence_path(path))
+        return;
+    for (const MediaIdentity &have : ids)
+        if (have.path == path)
+            return;
+    MediaIdentity id;
+    id.path = path;
+    id.resolved = resolved_path(path);
+    struct stat st {};
+    if (::stat(path.c_str(), &st) == 0) {
+        id.dev = st.st_dev;
+        id.ino = st.st_ino;
+        id.have_ino = true;
+    }
+    ids.push_back(std::move(id));
+}
+
+std::vector<MediaIdentity> project_media_identities(const Project &project) {
+    std::vector<MediaIdentity> ids;
+    for (const auto &m : project.media)
+        add_media_identity(ids, m.path);
+    auto scan = [&](const std::vector<Track> &trs) {
+        for (const Track &t : trs)
+            for (const Clip &c : t.clips)
+                add_media_identity(ids, c.path);
+    };
+    scan(project.tracks);
+    for (const Sequence &s : project.sequences)
+        scan(s.tracks);
+    add_media_identity(ids, project.output_lut);
+    return ids;
+}
+
+// A destination can replace media only when that directory entry already
+// exists. Missing frame names are created, not overwritten.
+std::string existing_media_conflict(const std::vector<MediaIdentity> &ids, const std::string &target) {
+    struct stat lst {};
+    if (target.empty() || ::lstat(target.c_str(), &lst) != 0)
+        return {};
+    struct stat st {};
+    const bool have_ino = ::stat(target.c_str(), &st) == 0;
+    const std::string resolved = resolved_path(target);
+    for (const MediaIdentity &m : ids) {
+        if (have_ino && m.have_ino && m.dev == st.st_dev && m.ino == st.st_ino)
+            return m.path;
+        if (!resolved.empty() && resolved == m.resolved)
+            return m.path;
+    }
+    return {};
 }
 
 }  // namespace
@@ -1740,6 +1803,10 @@ std::string export_media_conflict(const Project &project, const ExportSettings &
     ExportSettings adjusted = settings;
     apply_audio_only_codec(adjusted);
     const ExportSettings &s = adjusted;
+    const std::vector<MediaIdentity> ids = project_media_identities(project);
+    if (std::string hit = existing_media_conflict(ids, s.path); !hit.empty())
+        return hit;
+    // A path that does not exist yet can still name the same media file.
     if (std::string hit = export_overwrites_media(project, s.path); !hit.empty())
         return hit;
     if (!(s.video && is_sequence_codec(s.video_codec)))
@@ -1748,19 +1815,20 @@ std::string export_media_conflict(const Project &project, const ExportSettings &
     gchar *base = g_path_get_basename(s.path.c_str());
     std::string stem = base;
     g_free(base);
-    std::string ext;
-    if (auto dot = stem.rfind('.'); dot != std::string::npos) {
-        ext = stem.substr(dot);
+    if (auto dot = stem.rfind('.'); dot != std::string::npos)
         stem = stem.substr(0, dot);
-    }
     const std::string wav = std::string(dir) + "/" + stem + ".wav";
     g_free(dir);
-    if (s.audio)
+    if (s.audio) {
+        if (std::string hit = existing_media_conflict(ids, wav); !hit.empty())
+            return hit;
         if (std::string hit = export_overwrites_media(project, wav); !hit.empty())
             return hit;
+    }
+    // These are the names moved from the partial folder into the export folder.
     const std::int64_t frames = export_frame_count(project, s);
     for (std::int64_t i = 1; i <= frames; ++i)
-        if (std::string hit = export_overwrites_media(project, sequence_frame_file(s.path, int(i))); !hit.empty())
+        if (std::string hit = existing_media_conflict(ids, sequence_frame_file(s.path, int(i))); !hit.empty())
             return hit;
     return {};
 }
