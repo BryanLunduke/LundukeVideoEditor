@@ -887,20 +887,9 @@ void ExportDialog::start() {
     }
     std::string probe_path = s.path;
     if (s.video && is_sequence_codec(s.video_codec)) {
-        std::string pat = sequence_pattern(s.path);
-        std::string raw;
-        for (std::size_t i = 0; i < pat.size(); ++i) {
-            if (pat[i] == '%' && i + 1 < pat.size() && pat[i + 1] == '%') {
-                raw += '%';
-                ++i;
-            } else {
-                raw += pat[i];
-            }
-        }
-        const auto pos = raw.find("%06d");
-        if (pos != std::string::npos)
-            raw.replace(pos, 4, "000001");
-        probe_path = raw;
+        // First frame is always stem_000001.ext. A destination whose own
+        // name contains "%06d" must not be rewritten as the frame number.
+        probe_path = sequence_frame_file(s.path, 1);
     }
     if (std::string hit = export_media_conflict(snapshot_, s); !hit.empty()) {
         status_.set_text("This would overwrite source media used by the project: " + Glib::path_get_basename(hit));
@@ -1081,6 +1070,21 @@ void ExportDialog::show_queue() {
             row->pack_end(*dn, Gtk::PACK_SHRINK);
             row->pack_end(*up, Gtk::PACK_SHRINK);
             list->pack_start(*row, Gtk::PACK_SHRINK);
+        }
+        if (list->get_children().empty()) {
+            auto *empty = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 6));
+            empty->set_valign(Gtk::ALIGN_CENTER);
+            empty->get_style_context()->add_class("empty-state");
+            auto *title = Gtk::manage(new Gtk::Label("Nothing in the queue"));
+            title->get_style_context()->add_class("h2");
+            title->set_justify(Gtk::JUSTIFY_CENTER);
+            auto *hint = Gtk::manage(new Gtk::Label("Add an export from the Export dialog."));
+            hint->get_style_context()->add_class("dim-label");
+            hint->set_line_wrap(true);
+            hint->set_justify(Gtk::JUSTIFY_CENTER);
+            empty->pack_start(*title, Gtk::PACK_SHRINK);
+            empty->pack_start(*hint, Gtk::PACK_SHRINK);
+            list->pack_start(*empty, Gtk::PACK_EXPAND_WIDGET);
         }
         list->show_all();
     };

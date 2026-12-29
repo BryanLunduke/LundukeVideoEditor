@@ -76,6 +76,8 @@ const std::vector<ExportPreset> &export_presets();
 bool is_sequence_codec(const std::string &codec);
 // The file pattern a sequence export writes ("dir/shot_%06d.png").
 std::string sequence_pattern(const std::string &path);
+// Frame n of that sequence ("dir/shot_000001.png"). n starts at 1.
+std::string sequence_frame_file(const std::string &path, int n);
 // The pixel format an export composites to when pix_fmt is "".
 AVPixelFormat export_pix_fmt(const ExportSettings &s);
 // Settings for a preset (path left empty). Unknown ids give YouTube 1080p.

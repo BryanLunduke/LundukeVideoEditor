@@ -835,6 +835,15 @@ test_qa_1104 = executable(
 )
 test('qa_1104', test_qa_1104, timeout: 180)
 
+# 1.1.0-5 nested caps, EDL numbers, LUT overwrite protection.
+test_qa_1105 = executable(
+  'test_qa_1105',
+  files('tests/test_qa_1105.cpp'),
+  dependencies: [engine_dep],
+  install: false,
+)
+test('qa_1105', test_qa_1105, timeout: 180)
+
 # Switching sequences is not an undo step.
 test_sequence_switch = executable(
   'test_sequence_switch',

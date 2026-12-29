@@ -123,7 +123,10 @@ Inspector::Inspector(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8), e
     tabs_.set_margin_start(10);
     tabs_.set_margin_end(10);
     tabs_.set_margin_top(8);
-    tabs_.signal_changed.connect([this](const std::string &id) { stack_.set_visible_child(id); });
+    tabs_.signal_changed.connect([this](const std::string &id) {
+        stack_.set_visible_child(id);
+        reveal_page();
+    });
     pack_start(tabs_, Gtk::PACK_SHRINK);
     stack_.set_transition_type(theme::animations() ? Gtk::STACK_TRANSITION_TYPE_CROSSFADE
                                                    : Gtk::STACK_TRANSITION_TYPE_NONE);
@@ -378,16 +381,40 @@ void Inspector::show_page(const std::string &id) {
 }
 
 void Inspector::reveal_page() {
-    // GtkStack / no-show-all cards can stay 1x1 after a clip is selected, so
-    // the inspector looks empty even though the clip details are visible.
+    // GtkStack leaves a page that was hidden at realize at 1x1. A tab click
+    // used to call only set_visible_child(), so Effects, Colour and Text
+    // stayed blank until something else resized the inspector. Re-show the
+    // current page and the children sync() left visible; show_all() would
+    // reveal cards that are intentionally hidden.
     Gtk::Widget *page = stack_.get_visible_child();
     if (!page)
         return;
     page->show();
-    for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{&clip_head_, &size_card_, &sound_card_, &start_card_,
-                                                              &speed_card_, &anim_card_}) {
-        if (w->get_visible())
-            w->show();
+    if (auto *bin = dynamic_cast<Gtk::Bin *>(page)) {
+        if (Gtk::Widget *child = bin->get_child())
+            if (child->get_visible())
+                child->show();
+    }
+    const std::string id = stack_.get_visible_child_name();
+    if (id == "clip") {
+        for (Gtk::Widget *w : std::initializer_list<Gtk::Widget *>{&clip_head_, &size_card_, &sound_card_, &start_card_,
+                                                                  &speed_card_, &anim_card_}) {
+            if (w->get_visible())
+                w->show();
+        }
+    } else if (id == "text") {
+        if (text_empty_.get_visible())
+            text_empty_.show();
+        if (text_controls_.get_visible())
+            text_controls_.show();
+    } else if (id == "effects") {
+        if (fx_box_.get_visible())
+            fx_box_.show();
+    } else if (id == "colour" && colour_) {
+        colour_->show();
+        for (Gtk::Widget *w : colour_->get_children())
+            if (w->get_visible())
+                w->show();
     }
     page->queue_resize();
     stack_.queue_resize();

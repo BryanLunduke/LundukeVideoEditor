@@ -202,6 +202,19 @@ std::string sequence_pattern(const std::string &path) {
     return esc + "_%06d" + esc_ext;
 }
 
+std::string sequence_frame_file(const std::string &path, int n) {
+    std::string b = path, ext;
+    const auto slash = b.rfind('/');
+    const auto dot = b.rfind('.');
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
+        ext = b.substr(dot);
+        b = b.substr(0, dot);
+    }
+    char num[16];
+    std::snprintf(num, sizeof num, "_%06d", n);
+    return b + num + ext;
+}
+
 AVPixelFormat export_pix_fmt(const ExportSettings &s) {
     if (!s.pix_fmt.empty())
         return av_get_pix_fmt(s.pix_fmt.c_str());
@@ -1694,10 +1707,16 @@ std::string export_overwrites_media(const Project &project, const std::string &t
         if (std::string h = hit(m.path); !h.empty())
             return h;
     auto scan = [&](const std::vector<Track> &trs) -> std::string {
-        for (const Track &t : trs)
-            for (const Clip &c : t.clips)
+        for (const Track &t : trs) {
+            if (std::string h = hit(t.lut); !h.empty())
+                return h;
+            for (const Clip &c : t.clips) {
                 if (std::string h = hit(c.path); !h.empty())
                     return h;
+                if (std::string h = hit(c.grade.lut); !h.empty())
+                    return h;
+            }
+        }
         return {};
     };
     if (std::string h = scan(project.tracks); !h.empty())
@@ -1709,19 +1728,6 @@ std::string export_overwrites_media(const Project &project, const std::string &t
         if (std::string h = hit(project.output_lut); !h.empty())
             return h;
     return {};
-}
-
-std::string sequence_frame_file(const std::string &path, int n) {
-    std::string b = path, ext;
-    const auto slash = b.rfind('/');
-    const auto dot = b.rfind('.');
-    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
-        ext = b.substr(dot);
-        b = b.substr(0, dot);
-    }
-    char num[16];
-    std::snprintf(num, sizeof num, "_%06d", n);
-    return b + num + ext;
 }
 
 std::int64_t export_frame_count(const Project &project, const ExportSettings &s) {
@@ -1768,9 +1774,13 @@ std::vector<MediaIdentity> project_media_identities(const Project &project) {
     for (const auto &m : project.media)
         add_media_identity(ids, m.path);
     auto scan = [&](const std::vector<Track> &trs) {
-        for (const Track &t : trs)
-            for (const Clip &c : t.clips)
+        for (const Track &t : trs) {
+            add_media_identity(ids, t.lut);
+            for (const Clip &c : t.clips) {
                 add_media_identity(ids, c.path);
+                add_media_identity(ids, c.grade.lut);
+            }
+        }
     };
     scan(project.tracks);
     for (const Sequence &s : project.sequences)

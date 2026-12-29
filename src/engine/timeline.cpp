@@ -234,8 +234,16 @@ void Project::sync_nested_lengths() {
                             }
                         }
                     }
-                    if (room >= 0 && new_dur > room && room > 0)
+                    if (room >= 0 && new_dur > room && room > 0) {
+                        // llround(room * speed) can make duration() 1–2 µs
+                        // past the neighbour. Step the out-point back until
+                        // the clip ends at or before the room.
                         new_out = out_for_duration(c, room);
+                        while (new_out > c.in && clip_duration_for_out(c, new_out) > room)
+                            --new_out;
+                        if (clip_duration_for_out(c, new_out) > room)
+                            new_out = c.out;
+                    }
                     if (new_out > c.in)
                         pending.push_back({&c, new_out, d});
                 } else if (c.source_length == 0) {
