@@ -1009,25 +1009,35 @@ void Editor::remove_autosave() {
 
 void Editor::remember_disk_stamp(const std::string &path) {
     stamp_valid_ = false;
-    struct stat st {};
-    if (path.empty() || ::stat(path.c_str(), &st) != 0)
+    stamp_sum_.clear();
+    if (path.empty())
         return;
-    stamp_dev_ = st.st_dev;
-    stamp_ino_ = st.st_ino;
-    stamp_size_ = st.st_size;
-    stamp_mtime_ = st.st_mtim.tv_sec;
-    stamp_mtime_nsec_ = st.st_mtim.tv_nsec;
-    stamp_valid_ = true;
+    gchar *data = nullptr;
+    gsize len = 0;
+    if (!g_file_get_contents(path.c_str(), &data, &len, nullptr))
+        return;
+    gchar *sum = g_compute_checksum_for_data(G_CHECKSUM_SHA256, reinterpret_cast<const guchar *>(data), len);
+    stamp_sum_ = sum ? sum : "";
+    g_free(sum);
+    g_free(data);
+    stamp_valid_ = !stamp_sum_.empty();
 }
 
 bool Editor::disk_changed_since_stamp(const std::string &path) const {
     if (!stamp_valid_ || path.empty())
         return false;
-    struct stat st {};
-    if (::stat(path.c_str(), &st) != 0)
+    // A missing file has nothing left to overwrite.
+    if (!g_file_test(path.c_str(), G_FILE_TEST_EXISTS))
+        return false;
+    gchar *data = nullptr;
+    gsize len = 0;
+    if (!g_file_get_contents(path.c_str(), &data, &len, nullptr))
         return true;
-    return st.st_dev != stamp_dev_ || st.st_ino != stamp_ino_ || st.st_size != stamp_size_ ||
-           st.st_mtim.tv_sec != stamp_mtime_ || st.st_mtim.tv_nsec != stamp_mtime_nsec_;
+    gchar *sum = g_compute_checksum_for_data(G_CHECKSUM_SHA256, reinterpret_cast<const guchar *>(data), len);
+    const bool changed = !sum || stamp_sum_ != sum;
+    g_free(sum);
+    g_free(data);
+    return changed;
 }
 
 void Editor::release_project_lock() {

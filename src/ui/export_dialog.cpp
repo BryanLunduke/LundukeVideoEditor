@@ -902,40 +902,7 @@ void ExportDialog::start() {
             raw.replace(pos, 4, "000001");
         probe_path = raw;
     }
-    auto media_conflict = [&](const std::string &target) -> std::string {
-        auto same = [&](const std::string &media) {
-            if (media.empty() || is_sequence_path(media))
-                return false;
-            struct stat sa {}, sb {};
-            if (::stat(media.c_str(), &sa) == 0 && ::stat(target.c_str(), &sb) == 0 && sa.st_dev == sb.st_dev &&
-                sa.st_ino == sb.st_ino)
-                return true;
-            gchar *ca = g_canonicalize_filename(media.c_str(), nullptr);
-            gchar *cb = g_canonicalize_filename(target.c_str(), nullptr);
-            const bool eq = ca && cb && strcmp(ca, cb) == 0;
-            g_free(ca);
-            g_free(cb);
-            return eq;
-        };
-        for (const auto &m : snapshot_.media)
-            if (same(m.path))
-                return m.path;
-        auto scan = [&](const std::vector<Track> &trs) -> std::string {
-            for (const Track &t : trs)
-                for (const Clip &c : t.clips)
-                    if (same(c.path))
-                        return c.path;
-            return {};
-        };
-        if (std::string h = scan(snapshot_.tracks); !h.empty())
-            return h;
-        for (const Sequence &sq : snapshot_.sequences)
-            if (std::string h = scan(sq.tracks); !h.empty())
-                return h;
-        return {};
-    };
-    if (std::string hit = media_conflict(s.path); !hit.empty() ||
-                                                 (!(hit = media_conflict(probe_path)).empty())) {
+    if (std::string hit = export_media_conflict(snapshot_, s); !hit.empty()) {
         status_.set_text("This would overwrite source media used by the project: " + Glib::path_get_basename(hit));
         return;
     }

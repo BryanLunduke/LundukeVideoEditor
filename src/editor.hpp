@@ -165,11 +165,7 @@ private:
     std::string lock_path_;
     bool other_instance_ = false;
     bool stamp_valid_ = false;
-    dev_t stamp_dev_ = 0;
-    ino_t stamp_ino_ = 0;
-    off_t stamp_size_ = 0;
-    time_t stamp_mtime_ = 0;
-    long stamp_mtime_nsec_ = 0;
+    std::string stamp_sum_;
     std::uint64_t saved_revision_ = 0;
     std::uint64_t autosaved_revision_ = 0;
     std::string autosave_time_;

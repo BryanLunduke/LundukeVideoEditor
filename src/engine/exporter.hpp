@@ -112,6 +112,9 @@ std::vector<std::pair<std::int64_t, std::int64_t>> export_ranges(const Project &
                                                                 int fps_num, int fps_den, std::int64_t count,
                                                                 int workers);
 
+// Path of project media that this export would replace, or empty.
+std::string export_media_conflict(const Project &project, const ExportSettings &settings);
+
 // Never throws; failures are in the result.
 ExportResult export_project(const Project &project, const ExportSettings &settings);
 

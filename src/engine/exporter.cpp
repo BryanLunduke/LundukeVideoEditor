@@ -1711,7 +1711,59 @@ std::string export_overwrites_media(const Project &project, const std::string &t
     return {};
 }
 
+std::string sequence_frame_file(const std::string &path, int n) {
+    std::string b = path, ext;
+    const auto slash = b.rfind('/');
+    const auto dot = b.rfind('.');
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
+        ext = b.substr(dot);
+        b = b.substr(0, dot);
+    }
+    char num[16];
+    std::snprintf(num, sizeof num, "_%06d", n);
+    return b + num + ext;
+}
+
+std::int64_t export_frame_count(const Project &project, const ExportSettings &s) {
+    const int fps_num = s.fps_num > 0 ? s.fps_num : project.fps_num;
+    const int fps_den = std::max(1, s.fps_num > 0 ? s.fps_den : project.fps_den);
+    const Micros end = s.end < 0 ? project.duration() : std::min(s.end, project.duration());
+    const Micros start = std::clamp<Micros>(s.start, 0, std::max<Micros>(0, end));
+    if (end <= start || fps_num <= 0)
+        return 0;
+    return std::max<std::int64_t>(1, std::llround(double(end - start) * fps_num / (double(kSecond) * fps_den)));
+}
+
 }  // namespace
+
+std::string export_media_conflict(const Project &project, const ExportSettings &settings) {
+    ExportSettings adjusted = settings;
+    apply_audio_only_codec(adjusted);
+    const ExportSettings &s = adjusted;
+    if (std::string hit = export_overwrites_media(project, s.path); !hit.empty())
+        return hit;
+    if (!(s.video && is_sequence_codec(s.video_codec)))
+        return {};
+    gchar *dir = g_path_get_dirname(s.path.c_str());
+    gchar *base = g_path_get_basename(s.path.c_str());
+    std::string stem = base;
+    g_free(base);
+    std::string ext;
+    if (auto dot = stem.rfind('.'); dot != std::string::npos) {
+        ext = stem.substr(dot);
+        stem = stem.substr(0, dot);
+    }
+    const std::string wav = std::string(dir) + "/" + stem + ".wav";
+    g_free(dir);
+    if (s.audio)
+        if (std::string hit = export_overwrites_media(project, wav); !hit.empty())
+            return hit;
+    const std::int64_t frames = export_frame_count(project, s);
+    for (std::int64_t i = 1; i <= frames; ++i)
+        if (std::string hit = export_overwrites_media(project, sequence_frame_file(s.path, int(i))); !hit.empty())
+            return hit;
+    return {};
+}
 
 ExportResult export_project(const Project &project, const ExportSettings &settings) {
     ExportSettings adjusted = settings;
@@ -1745,14 +1797,7 @@ ExportResult export_project(const Project &project, const ExportSettings &settin
         tmp = temp_path_for(s.path);
     }
     {
-        std::string conflict = export_overwrites_media(project, s.path);
-        if (conflict.empty() && seq && !wav_final.empty())
-            conflict = export_overwrites_media(project, wav_final);
-        if (conflict.empty() && seq) {
-            char first[PATH_MAX];
-            std::snprintf(first, sizeof first, sequence_pattern(s.path).c_str(), 1);
-            conflict = export_overwrites_media(project, first);
-        }
+        const std::string conflict = export_media_conflict(project, s);
         if (!conflict.empty()) {
             r.error = "export would overwrite source media used by this project: " + conflict;
             r.wall_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

@@ -17,6 +17,7 @@
 #include <glib/gstdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utime.h>
 
 #include <cmath>
 #include <cstdio>
@@ -225,6 +226,140 @@ int main() {
         });
         CHECK(!other.save(path, &err));
         CHECK(err.find("changed on disk") != std::string::npos);
+
+        // Deleted file and a mere timestamp change still allow Save.
+        Editor gone;
+        gone.reset();
+        const std::string gone_path = dir + "/gone.lve";
+        CHECK(gone.save(gone_path, &err));
+        g_unlink(gone_path.c_str());
+        gone.edit("marker", [](Project &p) {
+            p.add_marker(0, "gone");
+            return true;
+        });
+        CHECK(gone.save(gone_path, &err));
+        CHECK(g_file_test(gone_path.c_str(), G_FILE_TEST_EXISTS));
+
+        Editor touched;
+        touched.reset();
+        const std::string touch_path = dir + "/touch.lve";
+        CHECK(touched.save(touch_path, &err));
+        g_usleep(20000);
+        CHECK(g_utime(touch_path.c_str(), nullptr) == 0);
+        CHECK(touched.save(touch_path, &err));
+    }
+
+    // CRIT-1: a linked audio nest stays the same length as the clamped video nest.
+    // Moving the neighbour away does not grow the nest again; source_length
+    // follows the current inner duration so a later trim can use it.
+    {
+        Project p;
+        const int v1 = p.add_track(TrackKind::Video, "V1");
+        const int a1 = p.add_track(TrackKind::Audio, "A1");
+        const std::string av = dir + "/av.mp4";
+        testmedia::make_video(av, 64, 36, 25, 25, [](int, int x, int y) { return 40 + ((x + y) & 31); }, 0, true);
+        MediaItem am;
+        std::string aerr;
+        CHECK(probe_media(av, am, &aerr));
+        Clip v;
+        v.kind = ClipKind::Media;
+        v.path = av;
+        v.name = "AV";
+        v.in = 0;
+        v.out = kSecond;
+        v.start = 0;
+        v.source_length = am.duration;
+        Clip a = v;
+        const int vid = p.add_clip(v1, v);
+        const int aid = p.add_clip(a1, a);
+        CHECK(vid && aid && p.link(vid, aid));
+        const int bid = p.add_clip(v1, text_clip("B", kSecond, kSecond));
+        const int sub = p.nest_clips({vid}, "Sub");
+        CHECK(sub > 0);
+        p.open_sequence(sub);
+        Micros sub_end = 0;
+        for (const auto &t : p.tracks)
+            for (const auto &c : t.clips)
+                sub_end = std::max(sub_end, c.end());
+        p.add_clip(p.tracks[0].id, text_clip("Extra", sub_end, kSecond));
+        p.touch();
+        p.open_sequence(1);
+        const Clip *vn = nullptr, *an = nullptr;
+        for (const auto &t : p.tracks)
+            for (const auto &c : t.clips)
+                if (sequence_of(c.path) == sub)
+                    (t.kind == TrackKind::Audio ? an : vn) = &c;
+        CHECK(vn && an);
+        CHECK(vn && an && vn->duration() == an->duration());
+        CHECK(vn && vn->end() <= kSecond);
+        CHECK(p.move(bid, 2 * kSecond));
+        p.touch();
+        vn = nullptr;
+        for (const auto &c : p.tracks[0].clips)
+            if (sequence_of(c.path) == sub)
+                vn = &c;
+        CHECK(vn && vn->end() <= kSecond);
+        CHECK(vn && vn->source_length == 2 * kSecond);
+        CHECK(p.trim_out(vn->id, 2 * kSecond, true, false));
+        p.open_sequence(sub);
+        if (!p.tracks[0].clips.empty())
+            p.remove(p.tracks[0].clips.back().id);
+        p.touch();
+        p.open_sequence(1);
+        vn = nullptr;
+        for (const auto &c : p.tracks[0].clips)
+            if (sequence_of(c.path) == sub)
+                vn = &c;
+        CHECK(vn && vn->source_length == kSecond);
+        CHECK(vn && vn->out <= kSecond);
+        CHECK(p.validate().empty());
+    }
+
+    // M2: a later sequence frame must not replace project media, including a hard link.
+    {
+        const std::string png = dir + "/later_000003.png";
+        CHECK(std::system(("ffmpeg -y -hide_banner -loglevel error -f lavfi -i color=c=red:s=16x16 -frames:v 1 '" + png + "'")
+                              .c_str()) == 0);
+        Project p;
+        p.width = 64;
+        p.height = 36;
+        p.fps_num = 25;
+        MediaItem m;
+        std::string err;
+        CHECK(probe_media(dir + "/source.mp4", m, &err));
+        p.add_media(m);
+        MediaItem im;
+        CHECK(probe_media(png, im, &err));
+        p.add_media(im);
+        const int vt = p.add_track(TrackKind::Video, "V1");
+        Clip c;
+        c.kind = ClipKind::Media;
+        c.path = dir + "/source.mp4";
+        c.in = 0;
+        c.out = kSecond / 5;
+        c.source_length = m.duration;
+        p.add_clip(vt, c);
+        struct stat before {};
+        CHECK(::stat(png.c_str(), &before) == 0);
+        ExportSettings s;
+        s.path = dir + "/later.png";
+        s.width = 64;
+        s.height = 36;
+        s.audio = false;
+        s.video_codec = "png";
+        s.fps_num = 25;
+        s.fps_den = 1;
+        const ExportResult r = export_project(p, s);
+        CHECK(!r.ok);
+        struct stat after {};
+        CHECK(::stat(png.c_str(), &after) == 0);
+        CHECK(after.st_size == before.st_size);
+
+        const std::string linked = dir + "/link_000002.png";
+        CHECK(link(png.c_str(), linked.c_str()) == 0);
+        s.path = dir + "/link.png";
+        const ExportResult rh = export_project(p, s);
+        CHECK(!rh.ok);
     }
 
     if (failures) {
