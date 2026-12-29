@@ -9,6 +9,7 @@
 #include <glib.h>
 #include <glib/gstdio.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -76,6 +77,9 @@ Editor::Editor() {
 }
 
 Editor::~Editor() {
+    if (alive_)
+        *alive_ = false;
+    release_project_lock();
     analyzer.set_notify(nullptr);
     stabilize_set_notify(nullptr);
     flow_set_notify(nullptr);
@@ -250,7 +254,11 @@ void Editor::end_drag() {
         // The button release that ends a cancelled drag can still move a
         // slider to the pointer. Keep ignoring changes until this event is
         // fully handled.
-        Glib::signal_idle().connect_once([this] { drag_cancelled_ = false; });
+        auto alive = alive_;
+        Glib::signal_idle().connect_once([this, alive] {
+            if (alive && *alive)
+                drag_cancelled_ = false;
+        });
     }
     if (!dragging_)
         return;
@@ -442,7 +450,10 @@ void Editor::reset() {
         project.touch();
     }
     history.clear();
+    release_project_lock();
     path_.clear();
+    stamp_valid_ = false;
+    other_instance_ = false;
     selected_ = 0;
     selection_.clear();
     playhead_ = 0;
@@ -467,6 +478,8 @@ bool Editor::load(const std::string &path, std::string *error, std::vector<std::
     }
     history.clear();
     path_ = path;
+    remember_disk_stamp(path);
+    take_project_lock(path);
     selected_ = 0;
     selection_.clear();
     playhead_ = 0;
@@ -491,6 +504,10 @@ bool Editor::load(const std::string &path, std::string *error, std::vector<std::
 
 void Editor::adopt_recovery(const std::string &original) {
     path_ = original;
+    if (!original.empty()) {
+        remember_disk_stamp(original);
+        take_project_lock(original);
+    }
     saved_revision_ = 0;  // dirty
     autosaved_revision_ = 0;
     signal_file.emit();
@@ -502,11 +519,18 @@ bool Editor::save(const std::string &path, std::string *error) {
         std::lock_guard<std::mutex> lock(mutex);
         copy = project;
     }
+    if (!path.empty() && path == path_ && disk_changed_since_stamp(path)) {
+        if (error)
+            *error = "This project was changed on disk since it was opened. Use Save As to keep both copies, or reopen to load the other changes.";
+        return false;
+    }
     if (!save_project(copy, path, error))
         return false;
     // The old autosave belonged to the old name.
     remove_autosave();
     path_ = path;
+    remember_disk_stamp(path);
+    take_project_lock(path);
     saved_revision_ = copy.revision();
     merge_key_.clear();  // the next edit is its own undo step back to here
     add_recent(path);
@@ -976,10 +1000,83 @@ void Editor::on_autosaved() {
 }
 
 void Editor::remove_autosave() {
+    wait_autosave();
     const std::string file = autosave_file();
     g_unlink(file.c_str());
     g_unlink((file + ".info").c_str());
     autosave_time_.clear();
+}
+
+void Editor::remember_disk_stamp(const std::string &path) {
+    stamp_valid_ = false;
+    stamp_sum_.clear();
+    if (path.empty())
+        return;
+    gchar *data = nullptr;
+    gsize len = 0;
+    if (!g_file_get_contents(path.c_str(), &data, &len, nullptr))
+        return;
+    gchar *sum = g_compute_checksum_for_data(G_CHECKSUM_SHA256, reinterpret_cast<const guchar *>(data), len);
+    stamp_sum_ = sum ? sum : "";
+    g_free(sum);
+    g_free(data);
+    stamp_valid_ = !stamp_sum_.empty();
+}
+
+bool Editor::disk_changed_since_stamp(const std::string &path) const {
+    if (!stamp_valid_ || path.empty())
+        return false;
+    // A missing file has nothing left to overwrite.
+    if (!g_file_test(path.c_str(), G_FILE_TEST_EXISTS))
+        return false;
+    gchar *data = nullptr;
+    gsize len = 0;
+    if (!g_file_get_contents(path.c_str(), &data, &len, nullptr))
+        return true;
+    gchar *sum = g_compute_checksum_for_data(G_CHECKSUM_SHA256, reinterpret_cast<const guchar *>(data), len);
+    const bool changed = !sum || stamp_sum_ != sum;
+    g_free(sum);
+    g_free(data);
+    return changed;
+}
+
+void Editor::release_project_lock() {
+    if (lock_path_.empty())
+        return;
+    std::ifstream in(lock_path_);
+    int pid = 0;
+    if (in)
+        in >> pid;
+    if (pid == int(getpid()))
+        g_unlink(lock_path_.c_str());
+    lock_path_.clear();
+}
+
+void Editor::take_project_lock(const std::string &path) {
+    other_instance_ = false;
+    if (path.empty())
+        return;
+    gchar *canon = g_canonicalize_filename(path.c_str(), nullptr);
+    gchar *sum = g_compute_checksum_for_string(G_CHECKSUM_SHA256, canon, -1);
+    const std::string next = cache_dir("locks") + "/" + (sum ? sum : "project") + ".lock";
+    g_free(sum);
+    g_free(canon);
+    if (next != lock_path_)
+        release_project_lock();
+    lock_path_ = next;
+    int pid = 0;
+    {
+        std::ifstream in(lock_path_);
+        if (in)
+            in >> pid;
+    }
+    if (pid > 0 && pid != int(getpid()) && kill(pid, 0) == 0) {
+        other_instance_ = true;
+        return;
+    }
+    std::ofstream out(lock_path_);
+    if (out)
+        out << getpid() << "\n";
 }
 
 std::vector<Editor::Recovery> Editor::find_recoveries() {

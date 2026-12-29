@@ -141,7 +141,63 @@ Micros Clip::next_key_time(Micros now) const {
 }
 
 void Project::sync_nested_lengths() {
+    auto clip_duration_for_out = [](const Clip &c, Micros out) -> Micros {
+        if (c.hold > 0)
+            return c.hold;
+        if (c.speed == 1.0)
+            return out - c.in;
+        if (!std::isfinite(c.speed) || c.speed <= 0)
+            return 0;
+        return Micros(std::llround(double(out - c.in) / c.speed));
+    };
+    auto out_for_duration = [](const Clip &c, Micros dur) -> Micros {
+        if (c.hold > 0)
+            return c.out;
+        if (c.speed == 1.0)
+            return c.in + dur;
+        if (!std::isfinite(c.speed) || c.speed <= 0)
+            return c.out;
+        return c.in + Micros(std::llround(double(dur) * c.speed));
+    };
+    auto room_after = [](const Track &t, const Clip &c) -> Micros {
+        Micros next_start = -1;
+        for (const Clip &o : t.clips) {
+            if (o.id == c.id || o.start <= c.start)
+                continue;
+            if (next_start < 0 || o.start < next_start)
+                next_start = o.start;
+        }
+        if (next_start < 0)
+            return -1;
+        return std::max<Micros>(0, next_start - c.start);
+    };
+    auto find_clip = [](std::vector<Track> &trs, int id) -> Clip * {
+        for (Track &t : trs)
+            for (Clip &c : t.clips)
+                if (c.id == id)
+                    return &c;
+        return nullptr;
+    };
+    auto track_of_clip = [](std::vector<Track> &trs, int id) -> Track * {
+        for (Track &t : trs)
+            for (Clip &c : t.clips)
+                if (c.id == id)
+                    return &t;
+        return nullptr;
+    };
+    auto follows = [](const Clip &c, Micros d) {
+        return c.in == 0 && ((c.source_length == 0 && c.out == d) ||
+                             (c.source_length > 0 && c.out == c.source_length));
+    };
     auto sync_tracks = [&](std::vector<Track> &trs) {
+        // Decide from the lengths present at the start of this pass. Updating
+        // one partner first must not make the other look already trimmed.
+        struct Pending {
+            Clip *clip = nullptr;
+            Micros out = 0;
+            Micros source_length = 0;
+        };
+        std::vector<Pending> pending;
         for (Track &t : trs) {
             for (Clip &c : t.clips) {
                 const int n = sequence_of(c.path);
@@ -153,17 +209,45 @@ void Project::sync_nested_lengths() {
                 // Untrimmed nest: in at the start, and out still matches the
                 // length we last followed. Legacy nests used source_length 0;
                 // those follow only while out still equals the inner duration.
-                const bool follow = c.in == 0 && ((c.source_length == 0 && c.out == d) ||
-                                                 (c.source_length > 0 && c.out == c.source_length));
-                if (follow) {
-                    c.out = d;
-                    c.source_length = d;
+                if (follows(c, d)) {
+                    Micros new_out = d;
+                    Micros new_dur = clip_duration_for_out(c, new_out);
+                    // Growing must not overlap the next clip on this track.
+                    // Leave later clips where they are. Moving the neighbour
+                    // away does not grow the nest again: out no longer equals
+                    // source_length, so a later sync treats it as trimmed.
+                    Micros room = room_after(t, c);
+                    if (c.link) {
+                        if (Clip *partner = find_clip(trs, c.link)) {
+                            // Only a partner that is following the same nest
+                            // shares this growth limit. A partner the user
+                            // trimmed on its own does not cap or shrink it.
+                            if (sequence_of(partner->path) == n && follows(*partner, d)) {
+                                if (Track *pt = track_of_clip(trs, partner->id)) {
+                                    const Micros partner_room = room_after(*pt, *partner);
+                                    if (partner_room >= 0) {
+                                        const Micros partner_limit = std::max(partner_room, c.duration());
+                                        if (room < 0 || partner_limit < room)
+                                            room = partner_limit;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (room >= 0 && new_dur > room && room > 0)
+                        new_out = out_for_duration(c, room);
+                    if (new_out > c.in)
+                        pending.push_back({&c, new_out, d});
                 } else if (c.source_length == 0) {
                     // Remember the inner length so a later growth is not
                     // mistaken for an untrimmed nest.
-                    c.source_length = d;
+                    pending.push_back({&c, c.out, d});
                 }
             }
+        }
+        for (const Pending &p : pending) {
+            p.clip->out = p.out;
+            p.clip->source_length = p.source_length;
         }
     };
     // Nested sequences can nest further; a few passes settle the lengths.

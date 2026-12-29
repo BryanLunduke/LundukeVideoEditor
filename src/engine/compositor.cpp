@@ -1013,6 +1013,10 @@ const AVFrame *Compositor::preconvert(LayerInput &in, const AVFrame *f) {
         return in.conv.get();
     if (!in.conv_graph || in.conv_w != f->width || in.conv_h != f->height) {
         in.conv_graph.reset(avfilter_graph_alloc(), [](AVFilterGraph *g) { avfilter_graph_free(&g); });
+        // libavfilter copies graph->nb_threads into each filter while parsing,
+        // so this has to be set before avfilter_graph_parse_ptr. Stills convert
+        // once; per-core slice pools would otherwise stay alive with the graph.
+        in.conv_graph->nb_threads = 1;
         char desc[1024];
         std::snprintf(desc, sizeof desc,
                       "buffer@c=video_size=%dx%d:pix_fmt=%d:time_base=1/25:pixel_aspect=1/1,%s,format=%s,buffersink@k",

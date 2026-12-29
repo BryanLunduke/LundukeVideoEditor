@@ -13,9 +13,12 @@
 
 #include <glib/gstdio.h>
 
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <iomanip>
 #include <memory>
 #include <mutex>
@@ -142,7 +145,10 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
     // width can exceed the default size, so clamp again after the first map
     // and whenever an allocation grows past the screen.
     auto fitting = std::make_shared<bool>(false);
-    auto fit_to_workarea = [this, fitting] {
+    auto fit_alive = alive_;
+    auto fit_to_workarea = [this, fitting, fit_alive] {
+        if (!fit_alive || !*fit_alive)
+            return;
         if (*fitting)
             return;
         auto display = get_display();
@@ -182,9 +188,13 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
         set_size_request(std::min(480, max_w), std::min(360, max_h));
     };
     signal_realize().connect(fit_to_workarea);
-    signal_map().connect([fit_to_workarea] {
+    signal_map().connect([this, fit_to_workarea] {
         fit_to_workarea();
-        Glib::signal_idle().connect_once(fit_to_workarea);
+        fit_idle_.disconnect();
+        fit_idle_ = Glib::signal_idle().connect([fit_to_workarea] {
+            fit_to_workarea();
+            return false;
+        });
     });
     signal_size_allocate().connect([fit_to_workarea](Gtk::Allocation &) { fit_to_workarea(); });
     get_style_context()->add_class("lve-export");
@@ -389,7 +399,10 @@ ExportDialog::ExportDialog(Gtk::Window &parent, Editor &editor)
     advanced_.property_expanded().signal_changed().connect([this, rsc] {
         if (!advanced_.get_expanded())
             return;
-        Glib::signal_idle().connect_once([rsc] {
+        auto alive = alive_;
+        Glib::signal_idle().connect_once([alive, rsc] {
+            if (!alive || !*alive)
+                return;
             auto adj = rsc->get_vadjustment();
             adj->set_value(adj->get_upper() - adj->get_page_size());
         });
@@ -608,7 +621,15 @@ Gtk::Widget *ExportDialog::make_thumb(int w, int h) {
 }
 
 ExportDialog::~ExportDialog() {
+    if (alive_)
+        *alive_ = false;
     poll_.disconnect();
+    fit_idle_.disconnect();
+    queue_timer_.disconnect();
+    if (queue_win_) {
+        delete queue_win_;
+        queue_win_ = nullptr;
+    }
     cancel_ = true;
     thumb_quit_ = true;
     ++thumb_gen_;
@@ -866,9 +887,24 @@ void ExportDialog::start() {
     }
     std::string probe_path = s.path;
     if (s.video && is_sequence_codec(s.video_codec)) {
-        char buf[4096];
-        std::snprintf(buf, sizeof buf, sequence_pattern(s.path).c_str(), 1);
-        probe_path = buf;
+        std::string pat = sequence_pattern(s.path);
+        std::string raw;
+        for (std::size_t i = 0; i < pat.size(); ++i) {
+            if (pat[i] == '%' && i + 1 < pat.size() && pat[i + 1] == '%') {
+                raw += '%';
+                ++i;
+            } else {
+                raw += pat[i];
+            }
+        }
+        const auto pos = raw.find("%06d");
+        if (pos != std::string::npos)
+            raw.replace(pos, 4, "000001");
+        probe_path = raw;
+    }
+    if (std::string hit = export_media_conflict(snapshot_, s); !hit.empty()) {
+        status_.set_text("This would overwrite source media used by the project: " + Glib::path_get_basename(hit));
+        return;
     }
     if (Glib::file_test(probe_path, Glib::FILE_TEST_EXISTS)) {
         Gtk::MessageDialog d(*this, "Replace \u201c" + Glib::path_get_basename(s.path) + "\u201d?", false,
@@ -1061,11 +1097,25 @@ void ExportDialog::show_queue() {
     box->pack_start(*close, Gtk::PACK_SHRINK);
     queue_win_->add(*box);
     queue_win_->signal_hide().connect([this] {
-        delete queue_win_;
+        Gtk::Window *win = queue_win_;
         queue_win_ = nullptr;
+        queue_timer_.disconnect();
+        if (!win)
+            return;
+        auto alive = alive_;
+        Glib::signal_idle().connect_once([alive, win] {
+            // Delete after hide returns so the hide handler is not running
+            // on a freed window. If the dialog is already gone, still free it.
+            (void)alive;
+            delete win;
+        });
     });
-    Glib::signal_timeout().connect(
-        [this, refresh] {
+    queue_timer_.disconnect();
+    auto queue_alive = alive_;
+    queue_timer_ = Glib::signal_timeout().connect(
+        [this, queue_alive, refresh] {
+            if (!queue_alive || !*queue_alive)
+                return false;
             if (!queue_win_ || !queue_win_->get_visible())
                 return false;
             refresh();

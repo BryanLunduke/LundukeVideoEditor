@@ -318,6 +318,7 @@ private:
     std::map<std::string, std::shared_ptr<const std::vector<std::uint8_t>>> peaks_;
     sigc::connection playhead_conn_, changed_conn_, media_conn_, selection_conn_, render_tick_;
     sigc::connection focus_conn_;
+    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
     mutable std::map<std::string, bool> offline_;  // path -> missing
     bool is_offline(const std::string &path) const;
     double last_playhead_x_ = -1;

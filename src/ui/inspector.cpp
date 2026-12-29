@@ -114,7 +114,7 @@ const std::uint32_t kSwatches[] = {0xff39ff14, 0xff2fb344, 0xffffffff, 0xfff5d76
 Inspector::Inspector(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8), editor_(editor) {
     thumb_dispatch_.connect(sigc::mem_fun(*this, &Inspector::thumbs_ready));
     get_style_context()->add_class("lve-inspector");
-    set_size_request(140, -1);
+    set_size_request(250, -1);
     tabs_.add_item("clip", "Clip", "Size, position, sound and how the clip starts");
     text_tab_ = tabs_.add_item("text", "Text", "The title's words, look and animation");
     tabs_.add_item("effects", "Effects", "Colour, blur and sound effects for this clip");
@@ -180,9 +180,9 @@ Inspector::Inspector(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8), e
 }
 
 void Inspector::set_compact(bool on) {
-    set_size_request(on ? 140 : 180, -1);
-    tabs_.set_margin_start(on ? 4 : 10);
-    tabs_.set_margin_end(on ? 4 : 10);
+    set_size_request(on ? 200 : 250, -1);
+    tabs_.set_margin_start(on ? 4 : 8);
+    tabs_.set_margin_end(on ? 4 : 8);
 }
 
 void Inspector::set_simple_mode(bool on) {
@@ -493,13 +493,15 @@ void Inspector::build_clip_tab() {
     ei->set_color(0.6, 0.65, 0.72);
     clip_empty_.pack_start(*ei, Gtk::PACK_SHRINK);
     auto *eh = Gtk::manage(new Gtk::Label("Nothing selected"));
-    eh->set_ellipsize(Pango::ELLIPSIZE_END);
-    eh->set_max_width_chars(16);
+    eh->set_ellipsize(Pango::ELLIPSIZE_NONE);
+    eh->set_line_wrap(true);
+    eh->set_justify(Gtk::JUSTIFY_CENTER);
     eh->get_style_context()->add_class("h2");
     clip_empty_.pack_start(*eh, Gtk::PACK_SHRINK);
     auto *ed = dim_text("Click a clip on the timeline to change its size, sound and how it starts.", true);
     ed->set_justify(Gtk::JUSTIFY_CENTER);
-    ed->set_max_width_chars(28);
+    ed->set_line_wrap(true);
+    ed->set_max_width_chars(22);
     clip_empty_.pack_start(*ed, Gtk::PACK_SHRINK);
     clip_box_.pack_start(clip_empty_, Gtk::PACK_SHRINK);
 
@@ -1333,7 +1335,11 @@ void Inspector::sync_gallery() {
                 ev->set_tooltip_text(have ? info.name + " is already on this clip" : "Add " + info.name);
                 const std::string type = info.type;
                 ev->signal_clicked().connect([this, type] {
-                    Glib::signal_idle().connect_once([this, type] { add_effect(type); });
+                    auto alive = alive_;
+                    Glib::signal_idle().connect_once([this, alive, type] {
+                        if (alive && *alive)
+                            add_effect(type);
+                    });
                 });
                 gallery_.add(*ev);
                 if (img)
@@ -1491,7 +1497,10 @@ void Inspector::thumbs_ready() {
 }
 
 Inspector::~Inspector() {
+    if (alive_)
+        *alive_ = false;
     title_flush_.disconnect();
+    thumb_idle_.disconnect();
     {
         std::lock_guard<std::mutex> lock(thumb_mutex_);
         thumb_quit_ = true;
@@ -1604,7 +1613,10 @@ void Inspector::sync_effects() {
         });
         rm->signal_clicked().connect([this, type] {
             // Deferred: this button is destroyed by the rebuild.
-            Glib::signal_idle().connect_once([this, type] {
+            auto alive = alive_;
+            Glib::signal_idle().connect_once([this, alive, type] {
+                if (!alive || !*alive)
+                    return;
                 change("Remove effect", [type](Project &, Clip &cl) {
                     cl.effects.erase(std::remove_if(cl.effects.begin(), cl.effects.end(),
                                                     [&](const Effect &x) { return x.type == type; }),

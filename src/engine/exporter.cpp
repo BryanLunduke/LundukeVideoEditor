@@ -37,7 +37,9 @@ extern "C" {
 #include <thread>
 #include <cmath>
 #include <cstdio>
+#include <limits.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -191,7 +193,13 @@ std::string sequence_pattern(const std::string &path) {
         if (ch == '%')
             esc += '%';
     }
-    return esc + "_%06d" + ext;
+    std::string esc_ext;
+    for (char ch : ext) {
+        esc_ext += ch;
+        if (ch == '%')
+            esc_ext += '%';
+    }
+    return esc + "_%06d" + esc_ext;
 }
 
 AVPixelFormat export_pix_fmt(const ExportSettings &s) {
@@ -346,7 +354,7 @@ const SourceProbe *probe_source(const std::string &path) {
     auto probe = std::make_unique<SourceProbe>();
     probe->key = key;
     AVFormatContext *fmt = nullptr;
-    if (avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0)
+    if (open_media_input(&fmt, path) < 0)
         return nullptr;
     if (avformat_find_stream_info(fmt, nullptr) < 0) {
         avformat_close_input(&fmt);
@@ -689,7 +697,7 @@ void force_monotonic(AVPacket *pkt, std::int64_t &last_dts) {
 bool copy_video_range(CopyMuxer &mux, const std::string &path, Micros from, Micros to, Micros src_origin, Micros timeline,
                       const AVCodecParameters *src_par, bool inject_params, std::int64_t &last_dts, std::int64_t &frames) {
     AVFormatContext *in = nullptr;
-    check(avformat_open_input(&in, path.c_str(), nullptr, nullptr), "smart copy open");
+    check(open_media_input(&in, path), "smart copy open");
     check(avformat_find_stream_info(in, nullptr), "smart copy probe");
     const int vs = av_find_best_stream(in, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
     if (vs < 0) {
@@ -860,7 +868,7 @@ bool encode_video_range(CopyMuxer &mux, const std::string &path, Micros from, Mi
 
 bool copy_aac_range(CopyMuxer &mux, const AudioCopyPlan &plan, Micros start, Micros end, std::int64_t &last_dts) {
     AVFormatContext *in = nullptr;
-    check(avformat_open_input(&in, plan.path.c_str(), nullptr, nullptr), "smart copy audio open");
+    check(open_media_input(&in, plan.path), "smart copy audio open");
     check(avformat_find_stream_info(in, nullptr), "smart copy audio probe");
     const int as = av_find_best_stream(in, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
     if (as < 0) {
@@ -1651,6 +1659,180 @@ void apply_audio_only_codec(ExportSettings &s) {
 
 }  // namespace
 
+namespace {
+
+std::string resolved_path(const std::string &path) {
+    char buf[PATH_MAX];
+    if (realpath(path.c_str(), buf))
+        return buf;
+    gchar *c = g_canonicalize_filename(path.c_str(), nullptr);
+    std::string out = c ? c : path;
+    g_free(c);
+    return out;
+}
+
+bool same_media_file(const std::string &a, const std::string &b) {
+    if (a.empty() || b.empty())
+        return false;
+    struct stat sa {}, sb {};
+    const bool a_ok = ::stat(a.c_str(), &sa) == 0;
+    const bool b_ok = ::stat(b.c_str(), &sb) == 0;
+    if (a_ok && b_ok && sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino)
+        return true;
+    return resolved_path(a) == resolved_path(b);
+}
+
+std::string export_overwrites_media(const Project &project, const std::string &target) {
+    auto hit = [&](const std::string &media) -> std::string {
+        if (media.empty() || is_sequence_path(media))
+            return {};
+        if (same_media_file(target, media))
+            return media;
+        return {};
+    };
+    for (const auto &m : project.media)
+        if (std::string h = hit(m.path); !h.empty())
+            return h;
+    auto scan = [&](const std::vector<Track> &trs) -> std::string {
+        for (const Track &t : trs)
+            for (const Clip &c : t.clips)
+                if (std::string h = hit(c.path); !h.empty())
+                    return h;
+        return {};
+    };
+    if (std::string h = scan(project.tracks); !h.empty())
+        return h;
+    for (const Sequence &s : project.sequences)
+        if (std::string h = scan(s.tracks); !h.empty())
+            return h;
+    if (!project.output_lut.empty())
+        if (std::string h = hit(project.output_lut); !h.empty())
+            return h;
+    return {};
+}
+
+std::string sequence_frame_file(const std::string &path, int n) {
+    std::string b = path, ext;
+    const auto slash = b.rfind('/');
+    const auto dot = b.rfind('.');
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
+        ext = b.substr(dot);
+        b = b.substr(0, dot);
+    }
+    char num[16];
+    std::snprintf(num, sizeof num, "_%06d", n);
+    return b + num + ext;
+}
+
+std::int64_t export_frame_count(const Project &project, const ExportSettings &s) {
+    const int fps_num = s.fps_num > 0 ? s.fps_num : project.fps_num;
+    const int fps_den = std::max(1, s.fps_num > 0 ? s.fps_den : project.fps_den);
+    const Micros end = s.end < 0 ? project.duration() : std::min(s.end, project.duration());
+    const Micros start = std::clamp<Micros>(s.start, 0, std::max<Micros>(0, end));
+    if (end <= start || fps_num <= 0)
+        return 0;
+    // Same count the export loop renders, and image sequences number from 1.
+    const std::int64_t first = av_rescale(start, fps_num, kSecond * std::int64_t(fps_den));
+    const std::int64_t last = av_rescale(end, fps_num, kSecond * std::int64_t(fps_den));
+    return std::max<std::int64_t>(1, last - first);
+}
+
+struct MediaIdentity {
+    std::string path;
+    std::string resolved;
+    dev_t dev = 0;
+    ino_t ino = 0;
+    bool have_ino = false;
+};
+
+void add_media_identity(std::vector<MediaIdentity> &ids, const std::string &path) {
+    if (path.empty() || is_sequence_path(path))
+        return;
+    for (const MediaIdentity &have : ids)
+        if (have.path == path)
+            return;
+    MediaIdentity id;
+    id.path = path;
+    id.resolved = resolved_path(path);
+    struct stat st {};
+    if (::stat(path.c_str(), &st) == 0) {
+        id.dev = st.st_dev;
+        id.ino = st.st_ino;
+        id.have_ino = true;
+    }
+    ids.push_back(std::move(id));
+}
+
+std::vector<MediaIdentity> project_media_identities(const Project &project) {
+    std::vector<MediaIdentity> ids;
+    for (const auto &m : project.media)
+        add_media_identity(ids, m.path);
+    auto scan = [&](const std::vector<Track> &trs) {
+        for (const Track &t : trs)
+            for (const Clip &c : t.clips)
+                add_media_identity(ids, c.path);
+    };
+    scan(project.tracks);
+    for (const Sequence &s : project.sequences)
+        scan(s.tracks);
+    add_media_identity(ids, project.output_lut);
+    return ids;
+}
+
+// A destination can replace media only when that directory entry already
+// exists. Missing frame names are created, not overwritten.
+std::string existing_media_conflict(const std::vector<MediaIdentity> &ids, const std::string &target) {
+    struct stat lst {};
+    if (target.empty() || ::lstat(target.c_str(), &lst) != 0)
+        return {};
+    struct stat st {};
+    const bool have_ino = ::stat(target.c_str(), &st) == 0;
+    const std::string resolved = resolved_path(target);
+    for (const MediaIdentity &m : ids) {
+        if (have_ino && m.have_ino && m.dev == st.st_dev && m.ino == st.st_ino)
+            return m.path;
+        if (!resolved.empty() && resolved == m.resolved)
+            return m.path;
+    }
+    return {};
+}
+
+}  // namespace
+
+std::string export_media_conflict(const Project &project, const ExportSettings &settings) {
+    ExportSettings adjusted = settings;
+    apply_audio_only_codec(adjusted);
+    const ExportSettings &s = adjusted;
+    const std::vector<MediaIdentity> ids = project_media_identities(project);
+    if (std::string hit = existing_media_conflict(ids, s.path); !hit.empty())
+        return hit;
+    // A path that does not exist yet can still name the same media file.
+    if (std::string hit = export_overwrites_media(project, s.path); !hit.empty())
+        return hit;
+    if (!(s.video && is_sequence_codec(s.video_codec)))
+        return {};
+    gchar *dir = g_path_get_dirname(s.path.c_str());
+    gchar *base = g_path_get_basename(s.path.c_str());
+    std::string stem = base;
+    g_free(base);
+    if (auto dot = stem.rfind('.'); dot != std::string::npos)
+        stem = stem.substr(0, dot);
+    const std::string wav = std::string(dir) + "/" + stem + ".wav";
+    g_free(dir);
+    if (s.audio) {
+        if (std::string hit = existing_media_conflict(ids, wav); !hit.empty())
+            return hit;
+        if (std::string hit = export_overwrites_media(project, wav); !hit.empty())
+            return hit;
+    }
+    // These are the names moved from the partial folder into the export folder.
+    const std::int64_t frames = export_frame_count(project, s);
+    for (std::int64_t i = 1; i <= frames; ++i)
+        if (std::string hit = existing_media_conflict(ids, sequence_frame_file(s.path, int(i))); !hit.empty())
+            return hit;
+    return {};
+}
+
 ExportResult export_project(const Project &project, const ExportSettings &settings) {
     ExportSettings adjusted = settings;
     apply_audio_only_codec(adjusted);
@@ -1681,6 +1863,14 @@ ExportResult export_project(const Project &project, const ExportSettings &settin
         }
     } else {
         tmp = temp_path_for(s.path);
+    }
+    {
+        const std::string conflict = export_media_conflict(project, s);
+        if (!conflict.empty()) {
+            r.error = "export would overwrite source media used by this project: " + conflict;
+            r.wall_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            return r;
+        }
     }
     auto discard = [&] {
         if (seq) {

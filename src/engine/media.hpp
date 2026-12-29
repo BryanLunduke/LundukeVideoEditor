@@ -147,6 +147,7 @@ private:
     std::uint64_t cache_tick_ = 0;
     int cache_hits_ = 0;
     SharedFrameCache *shared_ = nullptr;
+    mutable FramePtr shared_hit_;
     int cache_pw_ = 0, cache_ph_ = 0;
     SwsContext *cache_sws_ = nullptr;
     AVBufferRef *hw_device_ = nullptr;
@@ -213,6 +214,11 @@ private:
 // Clockwise degrees (0, 90, 180, 270) a stream asks to be turned on
 // playback (its display matrix), the way ffmpeg's autorotate reads it.
 int stream_rotation(const AVStream *st);
+
+// True when `path` is a local filesystem path, not an FFmpeg protocol URL.
+bool local_media_path(const std::string &path);
+// Open a local media file with FFmpeg limited to the file protocol.
+int open_media_input(AVFormatContext **fmt, const std::string &path);
 
 // Probe a file for the media bin. Returns false (and sets error) if it is
 // not something we can use.

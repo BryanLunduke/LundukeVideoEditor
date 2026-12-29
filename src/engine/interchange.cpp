@@ -6,11 +6,12 @@
 #include <glib.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <numeric>
-#include <regex>
 #include <set>
 #include <sstream>
 #include <tuple>
@@ -704,47 +705,133 @@ struct Event {
 
 }  // namespace
 
+namespace {
+
+constexpr std::size_t kMaxEdlLine = 4096;
+
+bool edl_timecode(const std::string &s) {
+    if (s.size() != 11)
+        return false;
+    auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    return digit(s[0]) && digit(s[1]) && (s[2] == ':' || s[2] == ';') && digit(s[3]) && digit(s[4]) &&
+           (s[5] == ':' || s[5] == ';') && digit(s[6]) && digit(s[7]) &&
+           (s[8] == ':' || s[8] == ';' || s[8] == '.' || s[8] == ',') && digit(s[9]) && digit(s[10]);
+}
+
+bool edl_kind(const std::string &s) {
+    if (s == "C" || s == "D" || s == "K" || s == "KB" || s == "KO")
+        return true;
+    if (s.size() >= 2 && s[0] == 'W') {
+        for (std::size_t i = 1; i < s.size(); ++i)
+            if (s[i] < '0' || s[i] > '9')
+                return false;
+        return true;
+    }
+    return false;
+}
+
+bool all_digits(const std::string &s) {
+    if (s.empty())
+        return false;
+    for (char c : s)
+        if (c < '0' || c > '9')
+            return false;
+    return true;
+}
+
+std::vector<std::string> edl_tokens(const std::string &line) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (char c : line) {
+        if (c == ' ' || c == '\t') {
+            if (!cur.empty()) {
+                out.push_back(cur);
+                cur.clear();
+            }
+        } else {
+            cur += c;
+        }
+    }
+    if (!cur.empty())
+        out.push_back(cur);
+    return out;
+}
+
+bool read_edl_line(std::istream &in, std::string &line, bool &too_long) {
+    line.clear();
+    too_long = false;
+    char c = 0;
+    bool any = false;
+    while (in.get(c)) {
+        any = true;
+        if (c == '\n')
+            break;
+        if (line.size() < kMaxEdlLine)
+            line += c;
+        else
+            too_long = true;
+    }
+    if (!any && line.empty())
+        return false;
+    if (!line.empty() && line.back() == '\r')
+        line.pop_back();
+    return true;
+}
+
+}  // namespace
+
 bool import_edl(Project &p, const std::string &text, const std::string &edl_dir, EdlReport &rep) {
     rep = EdlReport{};
     const int rate = nominal_rate(p);
     bool drop = false;
     std::vector<Event> ev;
-    static const std::regex event_re(
-        R"(^\s*(\d+)\s+(\S+)\s+(\S+)\s+(C|D|W\d+|K[BO]?)\s+(?:(\d+)\s+)?(\d\d[:;]\d\d[:;]\d\d[:;.,]\d\d)\s+(\d\d[:;]\d\d[:;]\d\d[:;.,]\d\d)\s+(\d\d[:;]\d\d[:;]\d\d[:;.,]\d\d)\s+(\d\d[:;]\d\d[:;]\d\d[:;.,]\d\d)\s*$)");
-    static const std::regex m2_re(R"(^\s*M2\s+(\S+)\s+(-?[\d.]+)\s+(\d\d[:;]\d\d[:;]\d\d[:;.,]\d\d)\s*$)");
     std::istringstream in(text);
     std::string line;
     bool any_line = false;
-    while (std::getline(in, line)) {
-        if (!line.empty() && line.back() == '\r')
-            line.pop_back();
-        std::smatch m;
+    bool too_long = false;
+    while (read_edl_line(in, line, too_long)) {
+        if (too_long)
+            continue;
         if (line.rfind("FCM:", 0) == 0) {
             drop = line.find("NON") == std::string::npos && line.find("DROP") != std::string::npos;
             continue;
         }
-        if (std::regex_match(line, m, event_re)) {
-            any_line = true;
-            Event e;
-            e.num = std::stoi(m[1]);
-            e.reel = m[2];
-            e.channel = m[3];
-            e.kind = m[4];
-            e.len = m[5].matched ? std::stoll(m[5]) : 0;
-            e.sin = tc_to_frames(m[6], rate, drop);
-            e.sout = tc_to_frames(m[7], rate, drop);
-            e.rin = tc_to_frames(m[8], rate, drop);
-            e.rout = tc_to_frames(m[9], rate, drop);
-            ev.push_back(e);
-            continue;
+        const auto tok = edl_tokens(line);
+        if (tok.size() >= 8 && all_digits(tok[0]) && edl_kind(tok[3])) {
+            std::size_t i = 4;
+            long long len = 0;
+            if (i < tok.size() && all_digits(tok[i]) && i + 4 < tok.size() && edl_timecode(tok[i + 1])) {
+                len = std::stoll(tok[i]);
+                ++i;
+            }
+            if (i + 3 < tok.size() && edl_timecode(tok[i]) && edl_timecode(tok[i + 1]) && edl_timecode(tok[i + 2]) &&
+                edl_timecode(tok[i + 3]) && i + 4 == tok.size()) {
+                any_line = true;
+                Event e;
+                e.num = std::stoi(tok[0]);
+                e.reel = tok[1];
+                e.channel = tok[2];
+                e.kind = tok[3];
+                e.len = len;
+                e.sin = tc_to_frames(tok[i], rate, drop);
+                e.sout = tc_to_frames(tok[i + 1], rate, drop);
+                e.rin = tc_to_frames(tok[i + 2], rate, drop);
+                e.rout = tc_to_frames(tok[i + 3], rate, drop);
+                ev.push_back(e);
+                continue;
+            }
         }
-        if (std::regex_match(line, m, m2_re)) {
-            for (auto it = ev.rbegin(); it != ev.rend(); ++it)
-                if (it->reel == m[1].str()) {
-                    it->m2 = std::stod(m[2]);
-                    break;
-                }
-            continue;
+        if (tok.size() == 4 && tok[0] == "M2" && edl_timecode(tok[3])) {
+            char *end = nullptr;
+            const double speed = std::strtod(tok[2].c_str(), &end);
+            if (end && end != tok[2].c_str()) {
+                for (auto it = ev.rbegin(); it != ev.rend(); ++it)
+                    if (it->reel == tok[1]) {
+                        it->m2 = speed;
+                        break;
+                    }
+                continue;
+            }
         }
         auto comment = [&](const char *key, std::string &out) {
             const std::string k = key;

@@ -3,6 +3,7 @@
 #include "media.hpp"
 
 extern "C" {
+#include <libavutil/dict.h>
 #include <libavutil/display.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
@@ -22,7 +23,7 @@ namespace lve {
 namespace {
 
 void open_input(const std::string &path, AVFormatContext **fmt) {
-    check(avformat_open_input(fmt, path.c_str(), nullptr, nullptr), "open " + path);
+    check(open_media_input(fmt, path), "open " + path);
     check(avformat_find_stream_info(*fmt, nullptr), "probe " + path);
 }
 
@@ -325,8 +326,10 @@ void VideoSource::fill_reverse_gop(Micros t) {
 const AVFrame *VideoSource::cached_at(Micros t) const {
     if (const AVFrame *r = ring_at(t))
         return r;
-    if (shared_)
-        return shared_->lookup(this, t);
+    if (shared_) {
+        shared_hit_ = shared_->lookup(this, t);
+        return shared_hit_.get();
+    }
     if (cache_.empty())
         return nullptr;
     auto it = cache_.upper_bound(t);
@@ -935,9 +938,33 @@ std::string base_name(const std::string &path) {
 
 }  // namespace
 
+bool local_media_path(const std::string &path) {
+    if (path.empty())
+        return false;
+    if (path.find("://") != std::string::npos)
+        return false;
+    const auto colon = path.find(':');
+    if (colon != std::string::npos) {
+        const auto slash = path.find('/');
+        if (slash == std::string::npos || colon < slash)
+            return false;
+    }
+    return true;
+}
+
+int open_media_input(AVFormatContext **fmt, const std::string &path) {
+    if (!local_media_path(path))
+        return AVERROR(EINVAL);
+    AVDictionary *opts = nullptr;
+    av_dict_set(&opts, "protocol_whitelist", "file", 0);
+    const int ret = avformat_open_input(fmt, path.c_str(), nullptr, &opts);
+    av_dict_free(&opts);
+    return ret;
+}
+
 bool probe_media(const std::string &path, MediaItem &out, std::string *error) {
     AVFormatContext *fmt = nullptr;
-    int ret = avformat_open_input(&fmt, path.c_str(), nullptr, nullptr);
+    int ret = open_media_input(&fmt, path);
     if (ret < 0) {
         if (error)
             *error = av_error(ret);
@@ -1008,7 +1035,7 @@ bool probe_media(const std::string &path, MediaItem &out, std::string *error) {
 
 FramePtr load_image(const std::string &path, double scale, int tw, int th) {
     AVFormatContext *fmt = nullptr;
-    check(avformat_open_input(&fmt, path.c_str(), nullptr, nullptr), "open image " + path);
+    check(open_media_input(&fmt, path), "open image " + path);
     struct Closer {
         AVFormatContext **f;
         ~Closer() { avformat_close_input(f); }
@@ -1059,7 +1086,7 @@ FramePtr load_image(const std::string &path, double scale, int tw, int th) {
 
 bool image_size(const std::string &path, int &w, int &h) {
     AVFormatContext *fmt = nullptr;
-    if (avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0)
+    if (open_media_input(&fmt, path) < 0)
         return false;
     bool ok = avformat_find_stream_info(fmt, nullptr) >= 0;
     const int s = ok ? av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0) : -1;

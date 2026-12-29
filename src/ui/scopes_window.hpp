@@ -17,6 +17,7 @@
 class ScopesWindow : public Gtk::Window {
 public:
     explicit ScopesWindow(Gtk::Window &parent);
+    ~ScopesWindow() override;
     // A new preview picture (RGBA). Cheap when hidden; throttled to ~20/s.
     void show_picture(const AVFrame *rgba);
     // Loudness to show, polled while visible.
