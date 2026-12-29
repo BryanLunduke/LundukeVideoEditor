@@ -5,6 +5,7 @@
 #include "../engine/grade.hpp"
 #include "glyphs.hpp"
 #include "theme.hpp"
+#include "ui_util.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -83,7 +84,10 @@ void hue_rgb(double a, double &r, double &g, double &b) {
 // ---------------------------------------------------------------- wheel
 
 ColourWheel::ColourWheel() {
-    set_size_request(84, 84);
+    // 72 px is the floor; the row is homogeneous so the wheels grow with the
+    // inspector. Three 84 px wheels plus card padding used to force a 302 px page.
+    set_size_request(72, 72);
+    set_hexpand(true);
     add_events(Gdk::BUTTON_PRESS_MASK | Gdk::BUTTON_RELEASE_MASK | Gdk::POINTER_MOTION_MASK);
 }
 
@@ -340,9 +344,6 @@ ColourPanel::ColourPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 1
     // FW2: interpret footage.
     {
         auto &b = interp_card_.body();
-        auto *g = Gtk::manage(new Gtk::Grid());
-        g->set_row_spacing(6);
-        g->set_column_spacing(8);
         space_.append("0", "From the file");
         space_.append("1", "BT.709 (HD)");
         space_.append("2", "BT.601 (SD)");
@@ -379,14 +380,22 @@ ColourPanel::ColourPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 1
         frow->pack_start(field_, Gtk::PACK_EXPAND_WIDGET);
         frow->pack_start(detect_, Gtk::PACK_SHRINK);
         field_.set_hexpand(true);
-        int row = 0;
-        for (auto pr : {std::pair<const char *, Gtk::Widget *>{"Colours", &space_}, {"Range", &range_},
-                        {"Fields", frow}, {"Frame rate", rrow}, {"Rate mismatch", &motion_}}) {
-            g->attach(*row_label(pr.first), 0, row);
-            pr.second->set_hexpand(true);
-            g->attach(*pr.second, 1, row++);
-        }
-        b.pack_start(*g, Gtk::PACK_SHRINK);
+        // Labels sit above the controls so Fields+Detect and the frame-rate
+        // row stay readable in the inspector without a 400 px page.
+        fit_combo(space_, 13);
+        fit_combo(range_, 13);
+        fit_combo(field_, 13);
+        fit_combo(motion_, 13);
+        auto add_interp = [&](const char *label, Gtk::Widget &ctrl) {
+            b.pack_start(*row_label(label), Gtk::PACK_SHRINK);
+            ctrl.set_hexpand(true);
+            b.pack_start(ctrl, Gtk::PACK_SHRINK);
+        };
+        add_interp("Colours", space_);
+        add_interp("Range", range_);
+        add_interp("Fields", *frow);
+        add_interp("Frame rate", *rrow);
+        add_interp("Rate mismatch", motion_);
         interp_note_.set_xalign(0);
         interp_note_.set_line_wrap(true);
         interp_note_.set_max_width_chars(24);
@@ -522,6 +531,7 @@ ColourPanel::ColourPanel(Editor &editor) : Gtk::Box(Gtk::ORIENTATION_VERTICAL, 1
             l->get_style_context()->add_class("dim-label");
             col->pack_start(*l, Gtk::PACK_SHRINK);
             wheels_[i].set_tooltip_text(std::string(kWheelTips[i]) + ". Shift-drag for fine moves; double-click to reset.");
+            wheels_[i].set_halign(Gtk::ALIGN_FILL);
             col->pack_start(wheels_[i], Gtk::PACK_SHRINK);
             wrow->pack_start(*col);
             const std::string name = kWheelNames[i];
