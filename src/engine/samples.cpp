@@ -487,13 +487,13 @@ std::string make_demo(const std::string &dir, bool verbose) {
 
     Clip title;
     title.kind = ClipKind::Text;
-    title.name = "LCOS 1.1 Beta 1";
+    title.name = "LCOS 1.1";
     title.fit = false;
     title.out = 7 * kSecond;
     title.start = 6 * kSecond;
     title.xf.x = 90;
     title.xf.y = 820;
-    title.text.text = "LCOS 1.1 Beta 1\nNow with a better Command Center";
+    title.text.text = "LCOS 1.1\nNow with a better Command Center";
     title.text.anim_in = TextAnim::SlideUp;
     p.add_clip(t1, title);
     Clip t2c = title;

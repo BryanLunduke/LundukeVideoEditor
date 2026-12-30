@@ -1,3 +1,11 @@
+lunduke-video-editor (1.1.0-7) unstable; urgency=medium
+
+  * Sample project ("Try a sample"): the title card and its clip name
+    read "LCOS 1.1" instead of "LCOS 1.1 Beta 1", matching the final
+    1.1 version shown everywhere else.
+
+ -- LCOS <lcos@lunduke.com>  Tue, 29 Dec 2026 21:40:00 -0600
+
 lunduke-video-editor (1.1.0-6) unstable; urgency=medium
 
   * Fit the inspector Clip, Text, Effects and Colour pages to the pane
